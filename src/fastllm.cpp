@@ -5,6 +5,9 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/linear/packed-half-weights.h"
+#endif
 #include "utils/inference_trace.h"
 #include "exl3.h"
 #include "kvmem.h"
@@ -12,6 +15,7 @@
 #include "utils/load_stage_timing.h"
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #endif
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
@@ -75,6 +79,16 @@ namespace fastllm {
     extern BF16ToFP32Manager bf16tofp32;
 
     namespace {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void ReleaseCudaMoeWeightCaches(Data &weight) {
+            if (weight.dataType == DATA_GGUF_FORMAT || weight.dataType == NVFP4) {
+                FastllmCudaReleaseMoeGGUFResident(&weight);
+            } else if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED && !weight.isFake) {
+                ReleaseCudaPackedNvfp4Slots(weight);
+            }
+        }
+#endif
+
         bool IsEnvValueTrueIgnoreCase(const char *env) {
             if (env == nullptr) {
                 return false;
@@ -658,6 +672,8 @@ namespace fastllm {
     };
 
     std::string GetDataTypeName(DataType type) {
+        // This is a resident CUDA layout, so omit it from checkpoint dtype overrides.
+        if (type == NVFP4_BLOCK_16_S884) return "nvfp4_block_16_s884";
         if (dataTypeNames.find(type) != dataTypeNames.end()) {
             return dataTypeNames[type][0];
         } else if (type >= DataType::DATA_GGUF_FORMAT && type < DataType::DATA_GGUF_FORMAT_END) {
@@ -863,6 +879,8 @@ namespace fastllm {
         } else if (type == DataType::NVFP4_BLOCK_16 || type == DataType::NVFP4_BLOCK_16_PLANAR) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(float));
+        } else if (type == DataType::NVFP4_BLOCK_16_S884) {
+            return rows * (columns / 16) * (8 + sizeof(uint16_t));
         } else if (type == DataType::NVFP4_BLOCK_16_E8M0) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(uint8_t));
@@ -1201,6 +1219,11 @@ namespace fastllm {
         this->cudaNativeNvfp4Layout = false;
         this->dataType = ori.dataType;
         this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
+        this->isGGUFData = ori.isGGUFData || ori.dataType == DataType::DATA_GGUF_FORMAT;
+        this->ggmlType = ori.ggmlType;
+        this->IsRepacked = ori.IsRepacked;
+        this->disableGGUFRepack = ori.disableGGUFRepack;
+        this->forceGGUFFp32Dequant = ori.forceGGUFFp32Dequant;
         this->UpdateUnitSize();
         this->isFake = true;
         this->dataDevice = ori.dataDevice;
@@ -1220,11 +1243,15 @@ namespace fastllm {
     void Data::CopyFrom(const Data &ori) {
         if (this == &ori) return;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (dataType == NVFP4_BLOCK_16_E4M3_PACKED && !isFake) ReleaseCudaPackedNvfp4Slots(*this);
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
         if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
@@ -1232,25 +1259,30 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
-        // A clone belongs to the source device. The executor may currently
-        // point at another pipeline stage while saving an MTP checkpoint.
-        const int callerDevice = FastllmCudaGetDevice();
-        struct RestoreCopyDevice {
-            int device;
-            ~RestoreCopyDevice() { FastllmCudaSetDevice(device); }
-        } restoreDevice{callerDevice};
-        if (ori.dataDevice == DataDevice::CUDA) {
-            int sourceDevice = ori.dataDeviceIds.empty() ? callerDevice : ori.dataDeviceIds[0];
-            if (ori.cudaData != nullptr && !FastllmCudaGraphIsCapturingFast()) {
-                const int actualDevice = GetPointerDeviceId(ori.cudaData);
-                if (actualDevice >= 0) sourceDevice = actualDevice;
-            }
-            FastllmCudaSetDevice(sourceDevice);
-            this->ToDevice(DataDevice::CUDA, {sourceDevice}, false);
-            this->dataDeviceIds = {sourceDevice};
-        } else {
-            this->ToDevice(ori.dataDevice);
+        if (this->dataDevice == DataDevice::CPU && ori.dataDevice == DataDevice::CPU &&
+            this->cudaData == nullptr && !this->multiDeviceData) {
             this->dataDeviceIds = ori.dataDeviceIds;
+        } else {
+            // A clone belongs to the source device. The executor may currently
+            // point at another pipeline stage while saving an MTP checkpoint.
+            const int callerDevice = FastllmCudaGetDevice();
+            struct RestoreCopyDevice {
+                int device;
+                ~RestoreCopyDevice() { FastllmCudaSetDevice(device); }
+            } restoreDevice{callerDevice};
+            if (ori.dataDevice == DataDevice::CUDA) {
+                int sourceDevice = ori.dataDeviceIds.empty() ? callerDevice : ori.dataDeviceIds[0];
+                if (ori.cudaData != nullptr && !FastllmCudaGraphIsCapturingFast()) {
+                    const int actualDevice = GetPointerDeviceId(ori.cudaData);
+                    if (actualDevice >= 0) sourceDevice = actualDevice;
+                }
+                FastllmCudaSetDevice(sourceDevice);
+                this->ToDevice(DataDevice::CUDA, {sourceDevice}, false);
+                this->dataDeviceIds = {sourceDevice};
+            } else {
+                this->ToDevice(ori.dataDevice);
+                this->dataDeviceIds = ori.dataDeviceIds;
+            }
         }
 #else
         this->ToDevice(ori.dataDevice);
@@ -2050,6 +2082,9 @@ namespace fastllm {
         } else if (this->dataType == DataType::NVFP4) {
             this->unitSize = 1;
             this->unitSizeDiv = 2;
+        } else if (this->dataType == DataType::NVFP4_BLOCK_16_S884) {
+            this->unitSize = 10;
+            this->unitSizeDiv = 16;
         } else if (this->dataType == DataType::FP4_E2M1) {
             this->unitSize = 9;
             this->unitSizeDiv = 16;
@@ -2410,14 +2445,15 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
         if (this->cudaNativeNvfp4Layout) { this->cudaNativeNvfp4Layout = false; this->IsRepacked = false; }
         this->expansionSize = 0;
@@ -2623,9 +2659,7 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
         // Hash-route tables keep per-device CUDA replicas while the owning
         // Data is alive. Retire them before either this object or its CPU
@@ -2658,8 +2692,11 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
         if (!this->kvMemCache && this->isPagedKVCache && !this->pageIndex.empty()) {
             this->pagedKVCacheData->ReleasePageIndices(this->pageIndex);
@@ -3035,14 +3072,15 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
 
         if (this->expansionBytes != 0) {
@@ -3776,6 +3814,11 @@ namespace fastllm {
             fallbackConfig.tool_call_allowed_token_ids.clear();
             return LLMSampling(logits, outerOffset, fallbackConfig, tokens);
         }
+        return LLMSamplingSortedCandidates(v, topk, config.top_p);
+    }
+
+    int LLMSamplingSortedCandidates(const std::vector<std::pair<float, int>> &v, int topk, float topP) {
+        AssertInFastLLM(topk > 0 && !v.empty(), "Sampling requires at least one candidate.");
         topk = std::min(topk, (int)v.size());
         float psum = 0.0, maxValue = v.begin()->first;
         std::vector <float> ps;
@@ -3787,7 +3830,7 @@ namespace fastllm {
         for (int i = 0; i < topk; i++) {
             ps[i] /= psum;
             curSum += ps[i];
-            if (curSum > config.top_p) {
+            if (curSum > topP) {
                 topk = i + 1;
                 break;
             }
@@ -4610,9 +4653,19 @@ namespace fastllm {
              {"biass___batch", (int)biass.size()}});
     }
 
-    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass, 
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
                 Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
                 float sharedScale, Data &output, int layer, MoeGateType gateType,
+                bool expertParallel, float swigluLimit, bool deepSeekV4Mode,
+                Data *pairedReduceInput, int activationQuantBlock, bool quantizeSharedExpert) {
+        MergeMOE(input, index, score, weights, biass, w1, w2, w3, curInput, curOutput, sharedScale, output,
+                 layer, MoeActivationPrecision::Preserve, gateType, expertParallel, swigluLimit, deepSeekV4Mode,
+                 pairedReduceInput, activationQuantBlock, quantizeSharedExpert);
+    }
+
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
+                Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
+                float sharedScale, Data &output, int layer, MoeActivationPrecision precision, MoeGateType gateType,
                 bool expertParallel, float swigluLimit, bool deepSeekV4Mode,
                 Data *pairedReduceInput, int activationQuantBlock, bool quantizeSharedExpert) {
         DataDict datas = {
@@ -4625,14 +4678,13 @@ namespace fastllm {
         if (pairedReduceInput != nullptr) {
             datas["pairedReduceInput"] = pairedReduceInput;
         }
-        curExecutor->Run("MergeMOE", datas,
-                                        {{"sharedScale", sharedScale}, {"swigluLimit", swigluLimit}},
-                                        {{"weights___batch", (int)weights.size()}, {"biass___batch", (int)biass.size()},
-                                         {"layer", layer}, {"gateType", (int)gateType},
-                                         {"expertParallel", expertParallel ? 1 : 0},
-                                         {"deepSeekV4Mode", deepSeekV4Mode ? 1 : 0},
-                                         {"activationQuantBlock", activationQuantBlock},
-                                         {"quantizeSharedExpert", quantizeSharedExpert ? 1 : 0}});
+        IntDict options = {{"weights___batch", (int)weights.size()}, {"biass___batch", (int)biass.size()},
+                           {"layer", layer}, {"gateType", (int)gateType}, {"expertParallel", expertParallel},
+                           {"deepSeekV4Mode", deepSeekV4Mode}, {"activationQuantBlock", activationQuantBlock},
+                           {"quantizeSharedExpert", quantizeSharedExpert}};
+        if (precision == MoeActivationPrecision::AllowQuantized)
+            options.emplace("allowQuantizedExpertActivations", 1);
+        curExecutor->Run("MergeMOE", datas, {{"sharedScale", sharedScale}, {"swigluLimit", swigluLimit}}, options);
     }
 
     void FusedMOE(const Data &input, const Data &index, const Data &score,

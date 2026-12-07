@@ -1771,10 +1771,24 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
   // stopping condition
   // - f(low) >= p, f(min_gt_low) == f(max_le_high) == f(high) < p
   do {
-    // Use IEEE-754 arithmetic (no FTZ) to prevent -use_fast_math from flushing
-    // subnormal pivots to zero, which would stall the search (#769, #774).
+    // Use IEEE-754 uint32 bit-space trisection for strictly positive probability
+    // ranges (logarithmic convergence across multi-decade softmax distributions),
+    // falling back to IEEE-754 linear trisection whenever the range is tiny.
     float pivot_0 = ieee_div(ieee_add(high, ieee_mul(2.f, low)), 3.f);
     float pivot_1 = ieee_div(ieee_add(ieee_mul(2.f, high), low), 3.f);
+    if (low >= 0.f && high > low) {
+      const uint32_t u_lo = (low == 0.f && high > 1e-9f) ? __float_as_uint(1e-9f) : __float_as_uint(low);
+      const uint32_t u_hi = __float_as_uint(high);
+      if (u_hi > u_lo + 2u) {
+        const uint32_t step = (u_hi - u_lo) / 3u;
+        const float b0 = __uint_as_float(u_lo + step);
+        const float b1 = __uint_as_float(u_lo + step * 2u);
+        if (b0 > low && b1 > b0 && b1 < high) {
+          pivot_0 = b0;
+          pivot_1 = b1;
+        }
+      }
+    }
 
     float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
     min_gt_low = high;
@@ -1893,7 +1907,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     DType* draft_probs, IdType* draft_token_ids, DType* target_probs, IdType* output_token_ids,
     IdType* output_accepted_token_num, IdType* output_emitted_draft_token_num,
     uint32_t num_speculative_tokens, uint32_t d, uint64_t* seed_arr, uint64_t seed_val,
-    uint64_t* offset_arr, uint64_t offset_val) {
+    uint64_t* offset_arr, uint64_t offset_val, const DType* lazy_fallback, const float2* top_p_cuts,
+    uint32_t request_base) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
   const uint32_t row_idx = bx;
 
@@ -1902,7 +1917,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint64_t philox_offset = offset_arr ? offset_arr[0] : offset_val;
 
   curandStatePhilox4_32_10_t curand_state;
-  curand_init(philox_seed, bx, philox_offset, &curand_state);
+  curand_init(philox_seed, uint64_t(request_base) + bx, philox_offset, &curand_state);
 
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
@@ -1912,8 +1927,21 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
           smem_sampling);
 
   auto accept_draft = [&](uint32_t i, IdType draft_id) {
-    const float target = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id];
-    const float proposal = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    const size_t target_row = size_t(row_idx) * (num_speculative_tokens + 1) + i;
+    float target;
+    if (top_p_cuts) {
+      const float2 cut = top_p_cuts[target_row];
+      if (cut.x > 0.f && isfinite(cut.x)) {
+        const float raw = static_cast<float>(target_probs[target_row * d + draft_id]);
+        target = raw >= cut.x ? (cut.y == 0.f ? 1.f : raw * cut.y) : 0.f;
+      } else {
+        const DType* src = lazy_fallback ? lazy_fallback : target_probs;
+        target = static_cast<float>(src[target_row * d + draft_id]);
+      }
+    } else {
+      target = static_cast<float>(target_probs[target_row * d + draft_id]);
+    }
+    const float proposal = draft_probs[(size_t(row_idx) * num_speculative_tokens + i) * d + draft_id];
     const float u = curand_uniform(&curand_state);
     // The draw can be 1 and a rounded proposal can exceed 1 at a point mass.
     return target > 0.f && (target >= proposal || (target == 1.f && isfinite(proposal)) ||
@@ -1944,31 +1972,48 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   }
 
   // sample from relu(target_probs - draft_probs)
-  float sum_relu_q_minus_p = 0;
+  const size_t pos_row = size_t(row_idx) * (num_speculative_tokens + 1) + pos;
+  const float2 pos_cut = top_p_cuts ? top_p_cuts[pos_row] : make_float2(0.f, 0.f);
+  const bool apply_cut = top_p_cuts && pos_cut.x > 0.f && isfinite(pos_cut.x);
+  const DType* q_row_ptr =
+      (!apply_cut && top_p_cuts && lazy_fallback) ? (lazy_fallback + pos_row * d) : (target_probs + pos_row * d);
+  const DType* p_row_ptr = draft_probs + (size_t(row_idx) * num_speculative_tokens + pos) * d;
+  // Single-reduction Pass 1 + 64-bit non-zero chunk mask to skip zero chunks in Pass 2.
+  __shared__ unsigned long long s_nz_mask;
+  if (tx == 0) {
+    s_nz_mask = 0ull;
+  }
+  __syncthreads();
+  float thread_sum = 0.0f;
   vec_t<float, VEC_SIZE> q_vec, p_vec;
-  float relu_q_minus_p[VEC_SIZE];
+  const uint32_t num_chunks = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < num_chunks; ++i) {
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
-                      i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      q_vec.cast_load(q_row_ptr + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
-                        i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        p_vec.cast_load(p_row_ptr + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
+    bool chunk_nz = false;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], 0.0f);
+      float qv = q_vec[j];
+      if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+      const float r = max(qv - p_vec[j], 0.0f);
+      thread_sum += r;
+      if (r > 0.0f) chunk_nz = true;
     }
-    sum_relu_q_minus_p +=
-        BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-            .Sum<VEC_SIZE>(relu_q_minus_p);
-    __syncthreads();
+    if (i < 64 && __any_sync(0xffffffffu, chunk_nz)) {
+      if ((tx & 31) == 0) atomicOr(&s_nz_mask, 1ull << i);
+    }
   }
+  float sum_relu_q_minus_p =
+      BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+          .Sum(thread_sum);
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
   }
@@ -1977,27 +2022,31 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   temp_storage.last_valid_id = -1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+  const unsigned long long nz_mask = s_nz_mask;
   float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;
 
   float aggregate_relu_q_minus_p(0);
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < num_chunks; ++i) {
+    if (i < 64 && !(nz_mask & (1ull << i))) {
+      continue;
+    }
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
-                      i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      q_vec.cast_load(q_row_ptr + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
-                        i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        p_vec.cast_load(p_row_ptr + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
 
     vec_t<float, VEC_SIZE> relu_q_minus_p_vec;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], 0.0f);
+      float qv = q_vec[j];
+      if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+      relu_q_minus_p_vec[j] = max(qv - p_vec[j], 0.0f);
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -2032,7 +2081,8 @@ cudaError_t ChainSpeculativeSampling(
     DType* draft_probs, IdType* draft_token_ids, DType* target_probs, IdType* output_token_ids,
     IdType* output_accepted_token_num, IdType* output_emitted_draft_token_num, uint32_t batch_size,
     uint32_t num_speculative_tokens, uint32_t d, bool deterministic, uint64_t* seed_arr,
-    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0) {
+    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
+    const DType* lazy_fallback = nullptr, const float2* top_p_cuts = nullptr, uint32_t request_base = 0) {
   const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -2051,7 +2101,10 @@ cudaError_t ChainSpeculativeSampling(
                     &seed_arr,
                     &seed_val,
                     &offset_arr,
-                    &offset_val};
+                    &offset_val,
+                    &lazy_fallback,
+                    &top_p_cuts,
+                    &request_base};
     DISPATCH_16B_VEC_SIZE(DType, vec_size, VEC_SIZE, {
       return DispatchSamplingBool<DETERMINISTIC_POLICY>(deterministic, [&](auto policy) {
         constexpr bool DETERMINISTIC = decltype(policy)::value;

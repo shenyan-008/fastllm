@@ -39,6 +39,10 @@ struct CudaGroupedMxfp8Moe {
 };
 std::unique_ptr<CudaGroupedMxfp8Moe> PrepareCudaGroupedMxfp8Moe(Data **weights, int count);
 
+bool RunCudaNvfp4MarlinMoe(const Data &input, Data &gateUp, Data &middle, Data &output,
+                           Data **weights, int count, const Data &indices, const Data &scores,
+                           int rows, int topK, float swigluLimit, MoeActivationPrecision precision);
+
 bool PrepareCudaMergeMOE(Data **weights, int weightsBatch);
 void ReleaseCudaMergeMOE(Data **weights, int weightsBatch);
 void DoCudaMergeMOE(const Data &input, Data &output, const Data &indices, const Data &scores,
@@ -72,7 +76,29 @@ bool RunCudaIndexedMoeSlots(const CudaIndexedMoeSlots &slots, const Data &input,
 bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data &indices,
                                      const Data &scores, Data &gateUp, Data &middle, Data **weights,
                                      int weightsBatch, const CudaMoeActivation &activation);
+bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Data &scores,
+                               Data &scratch, Data &output, Data **weights, int count);
+bool RunCudaPackedNvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count);
+void ReleaseCudaPackedNvfp4Slots(const Data &owner);
+bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                            Data &middle, Data &output, Data **weights, int count, float sharedScale);
+void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,
+                         Data &activation, Data &projected, Data &metadata, Data **weights, int count);
+bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count);
 bool GetCudaIndexedMoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
+bool GetCudaVectorizedFp8MoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
 bool PrepareCudaIndexedMoeWeights(Data **weights, int weightsBatch);
 void ReleaseCudaIndexedMoeWeights(Data **weights);
+void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device);
+// A pointer table becomes invalid when any of its expert weights moves.
+inline void RetireCudaNvfp4ExpertTable(const Data &owner) {
+    if (owner.dataDevice == CUDA && owner.cudaData && !owner.isFake &&
+        (owner.dataType == NVFP4_BLOCK_16_S884 || owner.dataType == NVFP4_BLOCK_16 ||
+         owner.dataType == NVFP4_BLOCK_16_E4M3_PACKED || owner.dataType == NVFP4_BLOCK_16_E8M0 ||
+         owner.dataType == NVFP4)) {
+        ReleaseCudaNvfp4ExpertTables(&owner, owner.dataDeviceIds.empty() ? -1 : owner.dataDeviceIds.front());
+    }
+}
 }

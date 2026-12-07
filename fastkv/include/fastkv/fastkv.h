@@ -78,6 +78,8 @@ class Buffer {
     void Read(void *host, size_t at, size_t bytes) const;
     void Write(const void *host, size_t at, size_t bytes) const;
     void CopyFrom(const Buffer &source, size_t sourceOffset, size_t targetOffset, size_t bytes) const;
+    // Transport staging owns the destination and the producer has finished writing the source.
+    void CopyFromReady(const Buffer &source, size_t sourceOffset, size_t targetOffset, size_t bytes) const;
     void MakeRemoteWritesVisible() const;
     bool Preallocated() const;
     bool HostPinned() const;
@@ -146,6 +148,8 @@ class BufferPool {
     std::vector<Buffer> AcquirePeerPackedLayout(const PackedLayout &layout);
     void Clear();
     size_t Limit(int device) const;
+    // Physical bytes charged for a fresh arena, including allocator rounding.
+    static size_t AllocationBytes(size_t payload, size_t limit = SIZE_MAX);
     void CheckCapacity(const std::vector<std::pair<int, size_t>> &allocations) const;
     void WaitForRelease();
   private:
@@ -173,6 +177,10 @@ using ReceivePlacement = std::function<std::vector<int>(const Bytes &, const std
 using ReceiveTarget = std::function<std::vector<std::vector<Buffer>>(
     const Bytes &, const std::vector<size_t> &)>;
 
+// A caller that owns the direct receive destinations can consume just the
+// metadata. Transport spans are then released on the I/O worker after staging.
+enum class TargetReply { Spans, MetadataOnly };
+
 // Cancellation is cooperative: GPU work finishes its current step, and
 // transport buffers remain pinned until I/O has stopped and QPs are retired.
 class Cancellation {
@@ -193,6 +201,8 @@ struct Options {
     std::vector<std::string> rdmaDevices;
     int rdmaPort = 1;
     int gidIndex = -1;      // discover an IPv4 RoCE-v2 GID, or use an explicit index
+    bool rdmaCrossRail = true; // connect N*M QPs across local/remote rails when fabric permits
+    bool rdmaSerializePerDevice = false; // opt-in per-GPU receive serialization (trades burst aggregate BW for lower same-GPU TTFT)
     int receiveDevice = -1; // -1: host; otherwise receive into this CUDA device
     // Receiver-owned placement, resolved from bounded logical metadata. The
     // callback never allocates or mutates live model state; an empty result
@@ -255,6 +265,15 @@ class Service {
     bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
                    std::shared_ptr<Cancellation> cancellation = {}, std::shared_ptr<void> lifetime = {},
                    ReceiveTarget target = {}, ReceivePlacement placement = {});
+    // Finish private response storage on the receiving worker, after transport
+    // completion and before publishing the result. Exceptions fail this request.
+    bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
+                   std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
+                   ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive);
+    bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
+                   std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
+                   ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive,
+                   TargetReply reply);
     Metrics Stats() const;
     static bool HasRdma();
     static bool HasCuda();

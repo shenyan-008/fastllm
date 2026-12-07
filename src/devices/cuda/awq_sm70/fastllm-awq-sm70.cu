@@ -8,6 +8,9 @@
 //
 
 #include "devices/cuda/fastllm-awq-sm70.cuh"
+#include "devices/cuda/fastllm-nvfp4-prefill.h"
+#include "fastllm.h"
+#include "utils/utils.h"
 
 #include <algorithm>
 #include <climits>
@@ -20,6 +23,7 @@
 #include <unordered_map>
 
 #include "src/turbomind/core/data_type.h"
+#include "src/turbomind/kernels/gemm/arch.h"
 #include "src/turbomind/kernels/gemm/cast.h"
 #include "src/turbomind/kernels/gemm/convert.h"
 #include "src/turbomind/kernels/gemm/gemm.h"
@@ -237,38 +241,6 @@ __global__ void PrepareFp8SourcesKernel(const uint8_t *sourceWeight,
     }
 }
 
-// 把当前二进制在该 device 上实际执行的内核编译期 __CUDA_ARCH__ 写回主机。
-// 与 TurboMind s884 GEMM 内核走相同编译路径：若用 -DCUDA_ARCH=60 之类未包含 sm_70
-// 的目标编译，运行在 7.0 设备上时此处取到的也是 600，恰好对应 GEMM 内核被
-// if constexpr (is_compatible(__CUDA_ARCH__)) 编译为空壳的情况。
-__global__ void DetectCompiledArchKernel(int *out) {
-#if defined(__CUDA_ARCH__)
-    *out = __CUDA_ARCH__;
-#else
-    *out = 0;
-#endif
-}
-
-// 返回当前 device 上实际执行内核的编译 arch（如 700）。失败返回 0。
-int CompiledArchOnCurrentDevice() {
-    int *d = nullptr;
-    if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) {
-        return 0;
-    }
-    int h = 0;
-    DetectCompiledArchKernel<<<1, 1>>>(d);
-    cudaError_t e = cudaDeviceSynchronize();
-    if (e == cudaSuccess) {
-        if (cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            h = 0;
-        }
-    } else {
-        h = 0;
-    }
-    cudaFree(d);
-    return h;
-}
-
 struct PackedLayouts {
     const tm::LayoutConverter *weightConverter = nullptr;
     const tm::LayoutConverter *scaleConverter = nullptr;
@@ -376,24 +348,29 @@ bool Supported() {
     int major = 0, minor = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        supportedByDevice[dev] = false;
         return false;
     }
     if (major != 7 || minor != 0) {
         supportedByDevice[dev] = false;
         return false;
     }
-    // 设备算力为 7.0 还不够：必须确认当前二进制确实为 sm_70 编译了 tensor core 内核。
-    // 若用未包含 sm_70 的目标（如 -DCUDA_ARCH=60）编译，TurboMind s884 内核体会被
-    // if constexpr (is_compatible(__CUDA_ARCH__)) 整段编译为空，GEMM 不写输出 -> 乱码。
-    // 这里运行时探测实际编译的 __CUDA_ARCH__，<700 则禁用本路径、退回原生实现。
-    const int compiledArch = CompiledArchOnCurrentDevice();
-    if (compiledArch < 700) {
+    cudaFuncAttributes attributes{};
+    // This converter shares TurboMind's build target. Its virtual architecture
+    // can be queried even on first use during capture, without submitting work.
+    const auto status = cudaFuncGetAttributes(&attributes, PrepareFp8SourcesKernel);
+    if (status == cudaErrorNoKernelImageForDevice || status == cudaErrorInvalidDeviceFunction) {
+        cudaGetLastError();
+        supportedByDevice[dev] = false;
+        return false;
+    }
+    if (status != cudaSuccess) {
+        return false;
+    }
+    if (!tm::Sm70::is_compatible(attributes.ptxVersion * 10)) {
         static std::once_flag warning;
-        std::call_once(warning, [compiledArch]() {
-            printf("[Fastllm] SM70 TurboMind kernels disabled: binary not compiled for sm_70 "
-                   "(detected __CUDA_ARCH__=%d). Falling back to native paths.\n",
-                   compiledArch);
+        std::call_once(warning, [&]() {
+            printf("[Fastllm] SM70 TurboMind kernels disabled: incompatible virtual "
+                   "architecture sm_%d. Falling back to native paths.\n", attributes.ptxVersion);
         });
         supportedByDevice[dev] = false;
         return false;
@@ -1108,6 +1085,73 @@ static __global__ void groupedOperands(tm::StridedPtr *weights, tm::StridedPtr *
     }
 }
 
+static bool RunGroupedNvfp4(PackedLayouts layouts, int experts, int *local, int rows, int K, int N,
+                            const half *input, half *output, tm::StridedPtr *w, tm::StridedPtr *v,
+                            cudaStream_t stream, bool measureTiles) {
+    tm::MatrixLayout a{turbomind::kHalf, tm::kRowMajor, rows, K, K};
+    tm::MatrixLayout d{turbomind::kHalf, tm::kRowMajor, rows, N, N};
+    a.num = d.num = layouts.packedWeight.num = layouts.packedScale.num = experts;
+    a.offsets = d.offsets = local;
+    layouts.packedWeight.ld = layouts.packedScale.ld = 0;
+    tm::Operation op{};
+    op.quant_b = {tm::QuantType::kK, kNvfp4GroupSize};
+    DeviceRuntime &runtime = GetRuntime(CurrentDevice());
+    std::lock_guard<std::mutex> lock(runtime.runMutex);
+    op.dispatch = tm::DispatchPolicy::kDefault;
+    if (measureTiles || rows >= 4096) {
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone)
+            op.dispatch = tm::DispatchPolicy::kMeasure;
+    }
+    // A no-split launch needs no shared reduction workspace across streams.
+    return runtime.gemm->Run(op, 1.f, input, a, nullptr, {}, w, layouts.packedWeight,
+                             v, layouts.packedScale, 0.f, output, d, output, d, {}, stream) == 0;
+}
+
+size_t ResidentNvfp4WorkspaceBytes(int experts) {
+    return 2 * experts * sizeof(tm::StridedPtr);
+}
+
+static __global__ void residentOperands(uint8_t *const *table, tm::StridedPtr *weights, tm::StridedPtr *scales,
+                                        int experts, size_t payload, int ldw, int lds) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < experts) {
+        weights[e] = {table[e], ldw};
+        scales[e] = {table[e] + payload, lds};
+    }
+}
+
+bool PrepareResidentNvfp4Operands(uint8_t *const *weights, int experts, int K, int N,
+                                  void *operands, cudaStream_t stream) {
+    PackedLayouts layouts;
+    if (!weights || !operands || experts <= 0 || !MakeNvfp4Layouts(K, N, layouts)) return false;
+    auto *w = static_cast<tm::StridedPtr *>(operands);
+    auto *v = w + experts;
+    residentOperands<<<(experts + 255) / 256, 256, 0, stream>>>(
+        weights, w, v, experts, size_t(K) * N / 2, layouts.packedWeight.ld, layouts.packedScale.ld);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool GroupedResidentNvfp4Prepared(void *operands, int experts, int *offsets, int rows,
+                                  int K, int N, const half *input, half *output, cudaStream_t stream) {
+    PackedLayouts layouts;
+    if (!operands || !MakeNvfp4Layouts(K, N, layouts)) return false;
+    auto *w = static_cast<tm::StridedPtr *>(operands);
+    auto *v = w + experts;
+    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false);
+}
+
+bool GroupedResidentNvfp4(uint8_t *const *weights, int experts, int *offsets, int rows,
+                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream) {
+    PackedLayouts layouts;
+    if (!MakeNvfp4Layouts(K, N, layouts)) return false;
+    auto *w = static_cast<tm::StridedPtr *>(workspace);
+    auto *v = w + experts;
+    residentOperands<<<(experts + 255) / 256, 256, 0, stream>>>(
+        weights, w, v, experts, size_t(K) * N / 2, layouts.packedWeight.ld, layouts.packedScale.ld);
+    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false);
+}
+
 bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets,
                   int firstRow, int rows, int K, int N, const half *input,
                   half *output, void *workspace, cudaStream_t stream, bool measureTiles) {
@@ -1127,20 +1171,69 @@ bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets
     groupedOperands<<<(experts + 256) / 256, 256, 0, stream>>>(
             w, v, local, offsets, firstRow, experts, packed, payload, stride,
             layouts.packedWeight.ld, layouts.packedScale.ld);
-    tm::MatrixLayout a{turbomind::kHalf, tm::kRowMajor, rows, K, K};
-    tm::MatrixLayout d{turbomind::kHalf, tm::kRowMajor, rows, N, N};
-    a.num = d.num = layouts.packedWeight.num = layouts.packedScale.num = experts;
-    a.offsets = d.offsets = local;
-    layouts.packedWeight.ld = layouts.packedScale.ld = 0;
-    tm::Operation op{};
-    op.quant_b = {tm::QuantType::kK, kNvfp4GroupSize};
-    op.dispatch = measureTiles ? tm::DispatchPolicy::kMeasure : tm::DispatchPolicy::kReuse;
-    DeviceRuntime &runtime = GetRuntime(CurrentDevice());
-    std::lock_guard<std::mutex> lock(runtime.runMutex);
-    // A no-split launch needs no shared reduction workspace across streams.
-    return runtime.gemm->Run(op, 1.f, input, a, nullptr, {}, w, layouts.packedWeight,
-                             v, layouts.packedScale, 0.f, output, d, output, d, {}, stream) == 0;
+    return RunGroupedNvfp4(layouts, experts, local, rows, K, N, input, output, w, v, stream, measureTiles);
 }
 
 }  // namespace awq_sm70
 }  // namespace fastllm
+
+bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &modelType,
+                                   const std::string &name, int device) {
+    using namespace fastllm;
+    const bool compact = weight.dataType == NVFP4_BLOCK_16_E4M3;
+    if ((!compact && weight.dataType != NVFP4_BLOCK_16) || weight.dataDevice != CPU || !weight.cpuData ||
+        weight.isFake || weight.isDiskWeight || weight.IsRepacked || weight.multiDeviceData || !weight.numasData.empty() ||
+        weight.dims.size() != 2 || weight.dims[0] <= 0 || weight.dims[1] <= 0 ||
+        weight.dims[0] % 32 || weight.dims[1] % 32 || weight.blockM != 16 ||
+        (compact ? weight.blockK <= 0 : weight.blockK != 1)) return false;
+    if (modelType != "qwen4_exp" || name.find(".mlp.experts.") == std::string::npos ||
+        !(StringEndWith(name, ".down_proj.weight") ||
+          (StringEndWith(name, ".gateup_proj.weight") && weight.dims[0] % 64 == 0))) return false;
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess ||
+        (device != previous && cudaSetDevice(device) != cudaSuccess)) return false;
+    const bool supported = awq_sm70::Nvfp4Supported();
+    if (previous != device) cudaSetDevice(previous);
+    if (!supported) return false;
+    const int N = weight.dims[0], groups = weight.dims[1] / 16;
+    const uint8_t *rawScales = compact ? GetNVFP4ScaleData(weight) : nullptr;
+    if (compact && (!rawScales || weight.scales.empty())) return false;
+    static const FP8E4M3ToFP32Manager e4m3;
+    const int scaleRows = (N - 1) / weight.blockK + 1;
+    const size_t bytes = GetDataBytes(NVFP4_BLOCK_16_S884, N, weight.dims[1]);
+    std::unique_ptr<uint8_t[]> packed(new uint8_t[bytes]);
+    auto *words = reinterpret_cast<uint32_t *>(packed.get());
+    auto *scales = reinterpret_cast<half *>(words + size_t(N) * groups * 2);
+    for (int n = 0; n < N; ++n) {
+        const int scaleRow = n / weight.blockK;
+        const float global = compact ? weight.scales[size_t(scaleRow) * weight.scales.size() / scaleRows] : 1.f;
+        for (int g = 0; g < groups; ++g) {
+            const uint8_t *block = weight.cpuData + (size_t(n) * groups + g) * (compact ? 8 : 12);
+            auto *dst = words + (size_t(n / 32) * groups + g) * 64 + n % 32;
+            for (int i = 0; i < 2; ++i) {
+                const uint8_t *x = block + i * 4;
+                uint32_t lo = 0, hi = 0;
+                for (int j = 0; j < 4; ++j) {
+                    lo |= uint32_t(x[j] & 15) << (4 * j);
+                    hi |= uint32_t(x[j] >> 4) << (4 * j);
+                }
+                dst[32 * i] = lo | (hi << 16);
+            }
+            float scale;
+            if (compact) scale = e4m3.dict[rawScales[size_t(scaleRow) * groups + g]] * global;
+            else memcpy(&scale, block + 8, sizeof(scale));
+            scales[size_t(g) * N + n] = __float2half_rn(scale);
+        }
+    }
+    weight.FreeSpace();
+    weight.mapFile.reset();
+    weight.dataType = NVFP4_BLOCK_16_S884;
+    weight.blockK = 1;
+    weight.scales.clear();
+    weight.cpuNVFP4Scales.clear();
+    weight.UpdateUnitSize();
+    weight.cpuData = packed.release();
+    weight.expansionSize = weight.Count(0);
+    weight.expansionBytes = bytes;
+    return true;
+}

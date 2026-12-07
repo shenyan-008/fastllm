@@ -12,6 +12,8 @@
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include <cuda_runtime_api.h>
+#include "../../src/devices/cuda/ernie55/kernels.h"
+#include "../../src/devices/cuda/ernie55/dispatch.h"
 #endif
 
 #ifdef USE_CUDA
@@ -6815,6 +6817,81 @@ namespace {
         std::cout << "DeepSeek-V4 multi-CUDA sparse prefill regression: PASS\n";
     }
 
+#ifndef USE_ROCM
+    void RunErnie55ProjectionSplitRegression() {
+        constexpr int width = 16, leftWidth = 8;
+        std::vector<float> identity(width * width, 0);
+        for (int i = 0; i < width; ++i) identity[i * width + i] = 1.f;
+        auto weight = MakeCudaTensor(fastllm::BFLOAT16, {width, width}, identity);
+        for (int rows : {65535, 65536, 65537}) {
+            std::vector<float> values(size_t(rows) * width);
+            for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i % 61) - 30);
+            auto input = MakeCudaTensor(fastllm::BFLOAT16, {rows, width}, values);
+            fastllm::Data left, right;
+            fastllm::ernie55::ProjectSplit(input, weight, leftWidth, left, right);
+            Expect(cudaGetLastError() == cudaSuccess, "ERNIE projection split launch");
+            auto a = ToFloatVector(left), b = ToFloatVector(right);
+            for (int r = 0; r < rows; ++r) for (int c = 0; c < leftWidth; ++c) {
+                if (a[r * leftWidth + c] != values[r * width + c] ||
+                    b[r * leftWidth + c] != values[r * width + leftWidth + c])
+                    throw std::runtime_error("ERNIE projection split row or column mismatch");
+            }
+        }
+    }
+
+    void RunCudaDeepSeekV4HcaPrefillRegression() {
+        constexpr int rows = 129, heads = 16, dim = 512, prefix = 127, start = 16255;
+        constexpr int raw = prefix + rows, compressed = (start + rows) / 128;
+        std::vector<float> q(rows * heads * dim), kv((raw + compressed) * dim), sink(heads);
+        for (int h = 0; h < heads; ++h) {
+            sink[h] = float(h - 8);
+            for (int r = 0; r < rows; ++r) q[(r * heads + h) * dim] = float(h - 4) / 8;
+        }
+        for (int k = 0; k < raw + compressed; ++k) {
+            kv[k * dim] = float(k % 7 - 3);
+            kv[k * dim + 448] = k < raw ? float(k % 5 - 2) : 4.f;
+            kv[k * dim + 449] = k < raw ? -1.f : float(k % 3);
+        }
+        auto query = MakeCudaTensor(fastllm::BFLOAT16, {1, rows, heads, dim}, q);
+        auto keys = MakeCudaTensor(fastllm::BFLOAT16, {1, raw + compressed, dim}, kv);
+        auto sinks = MakeCudaTensor(fastllm::FLOAT32, {heads}, sink);
+        fastllm::Data output;
+        constexpr float scale = 0.125f;
+        fastllm::ernie55::ScopedDispatch dispatch;
+        Expect(FastllmCudaDeepSeekV4SparseAttentionPrefill(query, keys, sinks, 128, start, 128,
+                   64, 160000.f, 0, 1.f, 32, 1, scale, output, prefix), "HCA prefill dispatch");
+        const auto result = ToFloatVector(output);
+        auto bf16 = [](float x) {
+            return fastllm::BFloat16BitsToFloat32(fastllm::Float32ToBFloat16RNEBits(x));
+        };
+        for (int r = 0; r < rows; ++r) {
+            const int compressedVisible = (start + r + 1) / 128;
+            for (int h : {0, 7, 15}) {
+                const int offset = (r * heads + h) * dim;
+                std::vector<double> weights(128 + compressedVisible);
+                auto key = [&](int i) { return i < 128 ? r + i : raw + i - 128; };
+                double sum = std::exp(double(sink[h]));
+                for (int i = 0; i < int(weights.size()); ++i) {
+                    weights[i] = std::exp(double(q[offset]) * kv[key(i) * dim] * scale);
+                    sum += weights[i];
+                }
+                double x = 0., y = 0.;
+                for (int i = 0; i < int(weights.size()); ++i) {
+                    const float prob = bf16(float(weights[i] / sum));
+                    x += prob * kv[key(i) * dim + 448];
+                    y += prob * kv[key(i) * dim + 449];
+                }
+                // The first rotary pair has unit frequency.
+                const double c = std::cos(double(start + r)), sn = std::sin(double(start + r));
+                Expect(std::abs(result[offset + 448] - bf16(float(x * c + y * sn))) < 0.009f &&
+                       std::abs(result[offset + 449] - bf16(float(y * c - x * sn))) < 0.009f,
+                       "HCA causal window, compressed keys, sink or inverse RoPE mismatch");
+            }
+        }
+    }
+
+#endif
+
     void RunCudaDeepSeekV4HashRouteCacheRegression() {
         FastllmCudaSetDevice(0);
         constexpr int topk = 2;
@@ -9314,6 +9391,66 @@ namespace {
             ExpectFloatNear(ToFloatVector(sequentialState), ToFloatVector(sequenceState),
                             2e-3f, 2e-3f,
                             "recurrent final state N=" + std::to_string(tokenCount));
+
+            {
+                const int baOffset = qkvDim + numVHeads * headVDim;
+                const int stride = baOffset + 2 * numVHeads;
+                auto projection = MakeRegressionValues(tokenCount * stride, 0.7f, 1.2f);
+                for (int t = 0; t < tokenCount; ++t)
+                    std::copy_n(baValues.data() + t * 2 * numVHeads, 2 * numVHeads,
+                                projection.data() + t * stride + baOffset);
+                auto merged = MakeCudaTensor(fastllm::FLOAT16, {1, tokenCount, stride}, projection);
+                auto gatedState = MakeCudaTensor(fastllm::FLOAT16, sequenceState.dims, initialStateValues);
+                gatedState.isLinearAttentionTransposed = true;
+                fastllm::Data gated;
+                std::vector<fastllm::Data> prefixes(snapshotCount);
+                std::vector<fastllm::Data*> prefixPtrs(snapshotCount);
+                for (int t = 0; t < snapshotCount; ++t) prefixPtrs[t] = &prefixes[t];
+                FastllmGdnSequenceOutputGate gate{merged, normWeight, qkvDim};
+                const bool packed = tokenCount > 2;
+                Expect(FastllmCudaGdnVerifySequenceWithGate(
+                    convSequence, packed ? merged : baSequence, normWeight, aLog, dtBias, gatedState, gated,
+                    prefixPtrs.data(), snapshotCount, numKHeads, numVHeads, headKDim, headVDim, eps, qScale,
+                    headVDim == 128 ? &gate : nullptr, packed ? baOffset : 0),
+                    "gated verify sequence failed");
+                if (gate.applied) {
+                    Expect(FastllmCudaRMSNormSiluMulFloat16CombinedGate(sequenceOutput, normWeight, merged,
+                        qkvDim, numVHeads, sequenceOutput, eps), "verify reference output gate failed");
+                }
+                Expect(ToFloatVector(gated) == ToFloatVector(sequenceOutput), "verify gate output differs");
+                Expect(ToFloatVector(gatedState) == ToFloatVector(sequenceState), "verify gate changed final state");
+                for (int t = 0; t < snapshotCount; ++t) {
+                    Expect(ToFloatVector(prefixes[t]) == ToFloatVector(snapshots[t]),
+                           "verify gate changed a rejection prefix");
+                }
+                // The verifier may retain one dense checkpoint plus compact updates.
+                // Every allowed rejection position must reproduce the original dense state.
+                if (packed && snapshotCount >= 2 && headVDim == 128) {
+                    auto state = MakeCudaTensor(fastllm::FLOAT16, gatedState.dims, initialStateValues);
+                    state.isLinearAttentionTransposed = true;
+                    fastllm::Data output;
+                    FastllmGdnSequenceOutputGate compactGate{merged, normWeight, qkvDim};
+                    compactGate.recordPrefixUpdates = true;
+                    Expect(FastllmCudaGdnVerifySequenceWithGate(
+                        convSequence, merged, normWeight, aLog, dtBias, state, output, prefixPtrs.data(),
+                        snapshotCount, numKHeads, numVHeads, headKDim, headVDim, eps, qScale, &compactGate, baOffset),
+                        "compact GDN verify failed");
+                    Expect(ToFloatVector(output) == ToFloatVector(gated), "compact GDN changed output");
+                    Expect(ToFloatVector(state) == ToFloatVector(gatedState), "compact GDN changed final state");
+                    FastllmGdnPrefixCommit commit{&prefixes.front(), &state, {}};
+                    for (int t = 0; t < snapshotCount; ++t) {
+                        if (t && compactGate.applied) {
+                            ExpectCudaTensorMeta(prefixes[t], fastllm::FLOAT32, {numVHeads, 2 * headKDim + 1},
+                                                 "compact GDN update");
+                            commit.updates.push_back(&prefixes[t]);
+                            Expect(FastllmCudaCommitGdnPrefixes({commit}), "compact GDN commit failed");
+                            Expect(ToFloatVector(state) == ToFloatVector(snapshots[t]), "GDN restored prefix differs");
+                        } else {
+                            Expect(ToFloatVector(prefixes[t]) == ToFloatVector(snapshots[t]), "GDN dense prefix differs");
+                        }
+                    }
+                }
+            }
         }
 
         std::vector<float> oneConvValues = MakeRegressionValues(qkvDim, 5.2f, 0.12f);
@@ -9558,6 +9695,54 @@ namespace {
     }
 
 #ifdef USE_CUDA
+    void CheckQwen35FusedPageWrites(FastllmPackedPageTable pages, int tokens, int pageCount, int dim) {
+        using namespace fastllm;
+        constexpr int qHeads = 4, kvHeads = 2;
+        auto tensor = [](DataType type, const std::vector<int> &shape, float base, bool vary = false) {
+            size_t elements = 1;
+            for (int n : shape) elements *= n;
+            std::vector<float> data(elements, base);
+            if (vary) {
+                for (size_t i = 0; i < elements; ++i) data[i] += float(int(i % 113) - 56) / 32.f;
+            }
+            return MakeCudaTensor(type, shape, data);
+        };
+        auto input = tensor(FLOAT16, {1, tokens, 2 * (qHeads + kvHeads) * dim}, .25f, true);
+        auto norm = tensor(FLOAT32, {dim}, 1, true);
+        auto pos = tensor(FLOAT32, {3, tokens}, 12, true);
+        const std::vector<int> cacheShape{pageCount, pages.pageLen, kvHeads, dim};
+        auto run = [&](bool direct) {
+            auto q = tensor(FLOAT16, {qHeads, tokens, dim}, -9);
+            auto gate = tensor(FLOAT16, {1, tokens, qHeads * dim}, -9);
+            auto k = tensor(FLOAT16, {kvHeads, tokens, dim}, -9);
+            auto v = tensor(FLOAT16, k.dims, -9);
+            auto keys = tensor(FLOAT16, cacheShape, -13);
+            auto values = tensor(FLOAT16, cacheShape, -13);
+            Expect(FastllmCudaQwen35QGateKVPrefill(input, norm, norm, pos, q, gate,
+                       direct ? keys : k, direct ? values : v, qHeads, kvHeads, dim,
+                       64, 16, 8, 8, 1.e-6f, 10000.f, 1.f, direct ? pages : FastllmPackedPageTable{}),
+                   "Qwen3.5 fused Q/gate/K/V projection preparation failed.");
+            if (!direct) {
+                auto append = [&](Data &src, Data &dst) {
+                    return FastllmCudaPagedCacheAppendPackedBatch(
+                        (uint8_t*)dst.cudaData, pages.qSizes, pages.pageSizes, pages.pageIndices,
+                        pages.baseTokenLens, pages.batch, tokens, pages.pageLen, kvHeads, dim,
+                        FLOAT16, (const uint8_t*)src.cudaData, FLOAT16);
+                };
+                Expect(append(k, keys) && append(v, values), "Qwen3.5 reference KV append failed.");
+            }
+            std::vector<uint16_t> result;
+            for (auto *output : {&q, &gate, &keys, &values}) {
+                size_t start = result.size(), count = output->Count(0);
+                result.resize(start + count);
+                Expect(cudaMemcpy(result.data() + start, output->cudaData, count * sizeof(uint16_t),
+                                  cudaMemcpyDeviceToHost) == cudaSuccess, "Qwen3.5 fused page readback failed.");
+            }
+            return result;
+        };
+        Expect(run(false) == run(true), "Qwen3.5 fused Q/gate and paged K/V outputs differ.");
+    }
+
     void RunCudaPagedCacheAppendPackedBatchRegression() {
         constexpr int batch = 3;
         constexpr int totalTokens = 10;
@@ -9679,6 +9864,8 @@ namespace {
                "packed paged append CUDA output copy failed.");
         Expect(actual == expected,
                "packed paged append produced an incorrect physical-page layout.");
+        FastllmPackedPageTable pages{deviceQSizes, devicePageSizes, devicePageIndexs, deviceBaseTokenLens, batch, pageLen};
+        for (int dim : {128, 256}) CheckQwen35FusedPageWrites(pages, totalTokens, maxPages, dim);
     }
 #endif
 
@@ -15435,6 +15622,8 @@ int main(int argc, char **argv) {
         if (fastllm::HasDeviceType("cuda")) {
 #ifdef USE_CUDA
 #ifndef USE_ROCM
+            RunErnie55ProjectionSplitRegression();
+            RunCudaDeepSeekV4HcaPrefillRegression();
             RunCudaFp8Sm70TurboMindRegression();
             RunCudaNVFP4Sm70TurboMindRegression();
             RunCudaNVFP4MarlinRegression();

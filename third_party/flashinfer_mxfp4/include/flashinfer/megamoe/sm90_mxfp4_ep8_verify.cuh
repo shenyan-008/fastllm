@@ -1,0 +1,55 @@
+// SM90 EP8 verification with 64 or 128 source rows and one persistent CTA per SM.
+#pragma once
+#include <flashinfer/megamoe/sm90_mxfp4_mega_moe_fused.cuh>
+
+namespace flashinfer::megamoe {
+
+template <uint32_t kNumSMs, uint32_t kHidden, uint32_t kIntermediateHidden,
+          uint32_t kNumMaxTokensPerRank, uint32_t kNumMaxPoolTokens, uint32_t kNumPaddedSFPoolTokens,
+          class Prologue>
+CUTLASS_GLOBAL __launch_bounds__(384, 1) void sm90_mxfp4_ep8_verify(
+    void* y, int* cumulative_local_expert_recv_stats, uint32_t num_tokens,
+    const __grid_constant__ layout::SymBuffer<8> sym_buffer,
+    const __grid_constant__ cute::TmaDescriptor wideA1, const __grid_constant__ cute::TmaDescriptor wideS1,
+    const __grid_constant__ cute::TmaDescriptor wideOut, const __grid_constant__ cute::TmaDescriptor wideA2,
+    const __grid_constant__ cute::TmaDescriptor wideS2, const uint8_t* __restrict__ l1_weights,
+    const uint8_t* __restrict__ l2_weights, const float* __restrict__ l1_global_scales,
+    const float* __restrict__ l2_global_scales, const __grid_constant__ typename Prologue::Argument prologue) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+  constexpr uint32_t kNumRanks = 8, kNumExperts = 256, kNumTopk = 8, kNumExpertsPerWave = 32;
+  constexpr uint32_t BLOCK_N = 256, kLocalMaxRows = 0;
+  constexpr bool kFastMath = true, kUseMode2RowDecoder = true, kUseInterleavedScheduler = true;
+  constexpr bool kPhaseStamps = false, kGroupLocalRows = false, kLanePackedWeights = true;
+  constexpr bool kSingleActiveDispatchWarp = false, kRoutesPublished = true;
+  constexpr float kActivationClamp = cute::numeric_limits<float>::infinity();
+  constexpr unsigned threads = 384, publishWarps = 4, dispatchThreads = 64;
+  constexpr unsigned dispatchBarrier = 0, tileChoiceBarrier = 15;
+  const unsigned lane = threadIdx.x % 32;
+  const auto buffers = layout::MegaMoEBuffers(sym_buffer.get_base_ptr(), kNumRanks, kNumExperts,
+      kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kNumMaxPoolTokens, kNumPaddedSFPoolTokens);
+  const auto workspace = buffers.workspace;
+  prologue.template prepareSource<threads>(buffers);
+  if (threadIdx.x < publishWarps * 32)
+    publish_ep_routes<publishWarps, kNumSMs, kNumExperts>(prologue, workspace, sym_buffer,
+                                                        blockIdx.x, threadIdx.x / 32, lane);
+  ptx::sync_aligned(threads, tileChoiceBarrier);
+  if (threadIdx.x < dispatchThreads) {
+    comm::nvlink_barrier<kNumRanks, kNumSMs, dispatchThreads, 0, 1>(workspace, sym_buffer,
+        blockIdx.x, threadIdx.x, []() { ptx::sync_aligned(dispatchThreads, dispatchBarrier); }, true, true);
+  }
+  ptx::sync_aligned(threads, tileChoiceBarrier);
+
+  // Always use BLOCK_M=64 with adaptive N_SWAP (8/16/24/32/48/64): experts with <=32 tokens
+  // execute identical N_SWAP WGMMA shapes as BM32, while 33..64-token experts halve weight reads.
+  const auto runTile = [&]<uint32_t BLOCK_M, uint32_t kNumStages, bool kSwapABRequested, bool kUseRSOperand>(
+      const cute::TmaDescriptor& tensor_map_l1_acts, const cute::TmaDescriptor& tensor_map_l1_acts_sf,
+      const cute::TmaDescriptor& tensor_map_l1_output, const cute::TmaDescriptor& tensor_map_l2_acts,
+      const cute::TmaDescriptor& tensor_map_l2_acts_sf) __attribute__((always_inline)) {
+    static_assert(sm90_mxfp4_num_threads(kSwapABRequested, kUseRSOperand, BLOCK_M) == threads);
+#include <flashinfer/megamoe/sm90_mxfp4_mega_moe_fused_body.inl>
+  };
+  runTile.template operator()<64, 6, true, true>(wideA1, wideS1, wideOut, wideA2, wideS2);
+#endif
+}
+
+}  // namespace flashinfer::megamoe

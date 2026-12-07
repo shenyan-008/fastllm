@@ -21,6 +21,15 @@ bool FastllmCudaMtpDraftSamplerRunBatchStrided(void *sampler, float *logits,
 bool FastllmCudaMtpGatherVerifyIds(float *output, int width, const float *const *rows,
     const int *strides, const int *lengths, int count, int vocab);
 
+struct FastllmMtpVerifyRow {
+    const float *ids;
+    const int *continuation; // Stable pair [anchor, committed position] on the owning device.
+    int stride, length, promptPosition, localSlot;
+};
+bool FastllmCudaMtpGatherVerifyInputs(float *ids, float *positions, int *lengths,
+    float *localPositions, int *localLengths, const FastllmMtpVerifyRow *rows,
+    int slots, int localSlots, int width, int vocab);
+
 // Reuse the host mirror and event only for sampler graphs of the same shape.
 bool FastllmCudaMtpReadDraftIdsAsync(const float *ids, std::size_t count, float *&host, void *&ready);
 
@@ -32,8 +41,14 @@ uint64_t FastllmCudaPeekDraftSamplingSeed();
 bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int rows,
     const float *anchors, const float *temperatures);
 
+// Prepare the same graph inputs without advancing the rank worker's RNG.
+bool FastllmCudaMtpPreviewDraftReplay(void *sampler, float *deviceAnchors, int rows,
+    const float *anchors, const float *temperatures, uint64_t seed, const float *continuedAnchors = nullptr);
+
 bool FastllmCudaMtpTryOwnerHead(void *sampler, const void *base, const void *embedding,
     const void *weight, float *ids, float *probabilities, int vocab, int steps);
+bool FastllmCudaMtpTryOwnerHeadBatch(void *sampler, const void *base, const void *embedding,
+    const void *weight, float *ids, float *probabilities, int vocab, int steps, int rows);
 
 // Fuse BF16 base+bias (with BF16 rounding) and temperature softmax for large
 // unfiltered draft batches. Unsupported cases return false before writing.
@@ -70,11 +85,15 @@ bool FastllmCudaMtpRejectionFromProbs(const float *targetProbs,
     const float *proposalLogits, const float *proposalLogsumexp,
     const int *deviceDraftTokens, int *output, int *accepted,
     int batch, int drafts, int vocab);
+bool FastllmCudaMtpFinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
+    int batch, int drafts, int vocab, unsigned long long seed, const int *caps = nullptr,
+    const float *fallbackP = nullptr, const void *cuts = nullptr);
 // Retry only a rejected row with an empty FP32 residual. Reuse its output slot
 // and acceptance RNG (the completed small-sampler counter, or the FlashInfer seed).
 bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
     int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
-    unsigned long long seed, const unsigned long long *counter);
+    unsigned long long seed, const unsigned long long *counter,
+    const float *fallbackP = nullptr, const void *cuts = nullptr);
 
 // Same rejection law when the proposal is already stored as probabilities.
 // Parallelizes only the first residual/bonus row over vocabulary tiles.
@@ -107,7 +126,14 @@ const int *FastllmCudaMtpSmallResultRows(const int *accepted,int batch,int draft
 bool FastllmCudaMtpRejectionFromHostProbabilities(const float *targetProbs,
     const float *proposalProbs, const int *hostDraftTokens,
     int *output, int *accepted, int batch, int drafts, int vocab,
-    void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr);
+    void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr,
+    const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr);
+// Multi-SM singleton rejection sampler writing directly into a caller-owned
+// relay output buffer (output[0..drafts] followed by accepted at output[drafts+1]).
+bool FastllmCudaMtpSingletonRelay(const float *targetProbs, const float *proposalProbs,
+    const int *hostDraftTokens, int *deviceResults, int drafts, int vocab,
+    const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr,
+    const int *caps = nullptr);
 // Request-owned target sampling, with stable normalization/scratch storage.
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;
@@ -141,13 +167,38 @@ bool FastllmCudaMtpNormalizeTargetDistribution(void *distribution,
 // Retarget only the input-reading normalization nodes; all scratch stays owned.
 bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logits);
 
-constexpr int kFastllmMtpSmallRejectionMaxBatch = 8;
+// Warm the current device's host-to-device staging and the current owner's
+// small rejection readback before traffic reaches the decode workers.
+bool FastllmCudaMtpReserveHostSnapshots(size_t maxPacketBytes);
+// Snapshot transient host inputs for eager execution; preserve the normal copy during capture.
+void FastllmCudaCopyMtpHostInput(void *dst, const void *src, size_t bytes);
+bool FastllmCudaMtpReserveSmallRejection(int vocab);
+
+constexpr int kFastllmMtpSmallRejectionMaxBatch = 1;
 inline bool FastllmMtpUsesSmallRejection(int batch, int draftTokens, int vocabSize) {
     return batch <= kFastllmMtpSmallRejectionMaxBatch && draftTokens <= 8 && vocabSize >= 16384;
 }
 
 // Submit a same-stream consumer of the accepted prefix before the regular CPU
 // result copy. The callback borrows the device pointer only for this submission.
+// The output and accepted-prefix arrays are borrowed on the owner's sampling stream.
+using FastllmMtpRelayCallback = void (*)(void *, const int *prefix, const int *output);
+// One outstanding verification per owner. Resolve covers result and cache
+// publication. It excludes the successor graph on the continuation stream.
+constexpr int kFastllmMtpMaxTargetSlotMap = 128;
+bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
+    const float *temperatures, const int *topKs, const float *topPs, const int *ids,
+    int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps = nullptr,
+    bool bf16Logits = false, const int *targetSlots = nullptr, bool compactBf16Stride = false);
+bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab);
+bool FastllmCudaMtpResolveRelay(void *ticket, int *output, int *accepted);
+void FastllmCudaMtpDestroyRelay(void *ticket);
+void FastllmCudaMtpDiscardRelay(void *ticket);
+bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
+    const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
+    int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
+    void *context, unsigned char *recovered, const int *caps = nullptr, bool bf16Logits = false,
+    const int *targetSlots = nullptr, bool compactBf16Stride = false);
 using FastllmMtpAcceptedCallback = void (*)(void *, const int *);
 bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,

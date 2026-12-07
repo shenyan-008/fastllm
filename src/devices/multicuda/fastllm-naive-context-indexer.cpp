@@ -1,5 +1,6 @@
 #include "devices/cuda/naive-n05-swa-settings.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/multicuda/fastllm-naive-context-indexer.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "utils/utils.h"
@@ -26,31 +27,76 @@ bool FastllmCudaStablePrefillReduction(parallel::CudaRuntime &runtime) {
     return FastllmCudaStablePrefillReduction(archs);
 }
 
+int FastllmCudaOwnerDraftFeatureLimit(const std::vector<int> &devices) {
+    return FastllmCudaNaiveBatchedDraftHeadGroup(devices) ? kFastllmMtpSmallRejectionMaxBatch : 1;
+}
+
+bool FastllmCudaVerifyReduceNormSupported(int rows, const std::vector<int> &devices) {
+    return rows > 0 && (rows <= 128 || FastllmCudaNaiveHopperGroup(devices));
+}
+
 NaiveVerifyAttentionPlan FastllmCudaPlanVerifyAttention(int device, int rows, int tpRanks,
         const std::vector<int> *requests, bool ringCache, bool integratedExperts, bool localDsa,
-        int capacity, int indexHeads, int indexDim, int topK, int localAttentionRanks) {
+        int capacity, int indexHeads, int indexDim, int topK, int localAttentionRanks, bool fp8KV) {
     NaiveVerifyAttentionPlan plan{};
 #ifndef USE_ROCM
     // TP attention consumes all verification rows even when EP distributes the experts.
     plan.packed = requests && requests->size() == 1 && FastllmCudaPackedVerifySupported(rows, tpRanks);
     if (localAttentionRanks == 1) {
         plan.replicaArch = FastllmCudaRuntimeArch();
-        plan.replicaLocalDsa = localDsa && (plan.replicaArch == 103 || plan.replicaArch == 120);
+        plan.replicaLocalDsa = localDsa && (plan.replicaArch == 90 || plan.replicaArch == 103 || plan.replicaArch == 120);
     }
-    if (requests && integratedExperts) {
-        plan.swa = ringCache && rows <= 16 && FastllmCudaSwaVerifyLayerSupported(device, rows);
-        plan.dsa = localDsa && FastllmCudaLocalDsaLayerSupported(*requests, rows, capacity, indexHeads, indexDim, topK);
+    const int arch = FastllmCudaRuntimeArch();
+    const bool index = indexHeads == 16 && indexDim == 128 && topK == 2048;
+    if (arch == 103 && index && capacity > topK && rows > 0 && rows <= 1024)
+        plan.packedIndexer = !requests || std::all_of(requests->begin(), requests->end(), [](int n){return n > 0 && n <= 8;});
+#ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
+    const bool hopper = arch == 90;
+    // Independent attention ranks project the padded verification group in one GEMM.
+    // Their local Q and head weights are consumed even in the short-context buckets.
+    if (hopper)
+        plan.packedIndexer = index && !requests && !integratedExperts && capacity > 0 && rows > 0 && rows <= 256;
+    // Hopper TP attention materializes its residual independently of the expert layout.
+    if (requests && hopper && !requests->empty() &&
+        std::all_of(requests->begin(), requests->end(), [](int n) { return n > 0; })) {
+        plan.hopperRing = ringCache;
+        plan.exportsRingFeature = ringCache && rows <= 8 && requests->size() == 1;
+        plan.hopperReplicated = index && localDsa && requests->size() == 1 && rows <= 8;
+        plan.hopperContext = index && capacity > 2048 && capacity <= 8192;
+        plan.packedIndexer = index && capacity > topK &&
+            std::all_of(requests->begin(), requests->end(), [](int n) { return n <= 8; });
+        return plan;
+    }
+#endif
+    if (requests && (integratedExperts || fp8KV || arch == 103)) {
+        const bool blackwell = arch == 100 || arch == 103;
+        fp8KV = fp8KV && blackwell;
+        const bool swa = ringCache && FastllmCudaSwaVerifyLayerSupported(device, rows);
+        const bool dsa = localDsa && FastllmCudaLocalDsaLayerSupported(*requests, rows, capacity, indexHeads, indexDim, topK);
+        if (integratedExperts) {
+            plan.swa = rows <= 16 && swa;
+            plan.dsa = (!blackwell || rows <= 16 || (fp8KV && rows <= 32)) && dsa;
+        }
+        // Above the residual-fused range the caller already owns a normalized
+        // activation, both with expert parallelism and with TP-sharded experts.
+        if ((fp8KV || arch == 103) && (!integratedExperts || rows > 16)) {
+            plan.normalizedSwa = ringCache && (swa || (requests->size() >= 3 && arch == 103));
+            plan.normalizedDsa = dsa;
+        }
     }
 #endif
     return plan;
 }
 NaiveVerifyAttentionPlan::Layer NaiveVerifyAttentionPlan::ForLayer(bool sliding, bool residual, bool localIndexer,
-        bool packedCache, bool ringCache, bool contextIndex) const {
-    const bool replicaSwa = replicaArch == 100 || replicaArch == 103 || replicaArch == 120;
+        int cacheRequests, bool ringCache, bool contextIndex) const {
+    const bool packedCache = cacheRequests == 1 || (cacheRequests > 1 && replicaArch == 90);
+    const bool replicaSwa = replicaArch == 90 || replicaArch == 100 || replicaArch == 103 || replicaArch == 120;
     const bool replicaDsa = replicaLocalDsa || (replicaArch == 120 && contextIndex);
+    if (!residual && (sliding ? hopperRing && ringCache :
+        localIndexer && (hopperReplicated || (hopperContext && contextIndex)))) return {true, false, false, false};
     return {packed && packedCache && (sliding ? ringCache : !residual && localIndexer && contextIndex),
-            sliding && residual && swa, !sliding && localIndexer && dsa,
-            packedCache && !residual && (sliding ? ringCache && replicaSwa : localIndexer && replicaDsa)};
+            sliding && ((residual && swa) || (!residual && normalizedSwa)), !sliding && localIndexer && (dsa || normalizedDsa),
+            (packedCache || (cacheRequests > 1 && (replicaArch == 100 || replicaArch == 103))) && !residual && (sliding ? ringCache && replicaSwa : localIndexer && replicaDsa)};
 }
 
 static void GatherContextCandidates(Data &exchange, int part, int rank, int ranks, int gpu,
@@ -75,9 +121,11 @@ void RunContextVerifyIndexer(const Data &query, const Data &weights,
     }
     // Every rank derives the same exchange width from the graph capacity,
     // including ranks whose final page is empty during replay.
-    const int directWidth = rows == 8 && ranks == 8 && page > 0 && page % ranks == 0 &&
-        capacity <= 2048 * ranks && FastllmCudaNaiveIndexerContextSupported(devices, true)
-        ? ContextCandidateWidth(capacity, page, ranks) : 0;
+    const int width = ranks > 0 && page > 0 ? ContextCandidateWidth(capacity, page, ranks) : 0;
+    const bool hopper = FastllmCudaNaiveHopperGroup(devices);
+    const int directWidth = (hopper ? (width < 2048 || rows < 16) : (rows > 0 && rows <= 8)) && ranks == 8 && page > 0 && page % ranks == 0 &&
+        (hopper || capacity <= 2048 * ranks) && (hopper || FastllmCudaNaiveIndexerContextSupported(devices, true))
+        ? width : 0;
     const int rowWords = (directWidth ? directWidth : 2048) * 2, part = rows * rowWords;
     exchange.dataType = INT32; exchange.Resize({ranks * part});
     exchange.ToDevice(query.dataDevice, query.dataDeviceIds, false); exchange.Allocate(false);

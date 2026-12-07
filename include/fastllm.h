@@ -169,6 +169,8 @@ namespace fastllm {
         // Internal scheduler marker: -1 ordinary call, 0 final prompt chunk,
         // positive means more prompt tokens remain. Never a sampling option.
         int prefill_chunk_remaining = -1;
+        // Scheduler-owned causal requests never change to arbitrary visibility masks.
+        bool causalServingCache = false;
         int last_n = 64; // 末尾last_n个token计入重复惩罚
         float repeat_penalty = 1.0f; // 重复惩罚系数，1.0代表不惩罚
         bool do_sample = false; // false表示贪心解码，保留前端的采样语义
@@ -379,6 +381,8 @@ namespace fastllm {
         // Internal CPU row layout: one FP32 global multiplier followed by
         // [8 packed E2M1 bytes, 1 raw E4M3 scale byte] per block of 16.
         NVFP4_BLOCK_16_E4M3_PACKED = 1012,
+        // Resident Volta expert matrix: TurboMind s884 E2M1 stripes followed by FP16 scales.
+        NVFP4_BLOCK_16_S884 = 1013,
         INF_INT8_PERCHANNEL = 2000, // 推理用的int8, per channel量化
         INF_INT8_GROUP128 = 2001, // 推理用的int8, per group量化，group = 128
         INF_INT8_GROUP32 = 2002, // 推理用的int8, per group量化，group = 32
@@ -816,6 +820,10 @@ namespace fastllm {
             std::unordered_set<int> freePagesSet;
             std::unordered_set<int> triePagesSet;
             std::mutex pageIndexLocker;
+
+            // Optional per-page payload. Its rows follow the same physical page
+            // IDs, references and copy-on-write operations as the primary cache.
+            std::unique_ptr<Data> auxiliaryPages;
 
             int FreePageCount() const {
                 if (deferredRecycleEnabled) {
@@ -1308,6 +1316,9 @@ namespace fastllm {
 
     void ApplyDeviceMap(const std::map <std::string, int> &deviceMap, int current, int total); // 执行到了current, 一共total，使用deviceMap切换设备
 
+    // Candidates are already temperature-scaled and ranked by score, then token ID.
+    int LLMSamplingSortedCandidates(const std::vector<std::pair<float, int>> &scores, int topK, float topP);
+
     int LLMSamplingOnly(Data &logits, int outerOffset, const GenerationConfig &config);
 
     int LLMSampling(Data &logits, int outerOffset,
@@ -1329,9 +1340,19 @@ namespace fastllm {
         MoeGateSwiglu = 0,
         MoeGateGeglu = 1
     };
-    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass, 
+    // Quantizing expert activations changes arithmetic. The ordinary overload preserves
+    // the model's existing activation path; resident callers may opt in per operation.
+    enum class MoeActivationPrecision { Preserve, AllowQuantized };
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
                 Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
                 float sharedScale, Data &output, int layer = 0, MoeGateType gateType = MoeGateSwiglu,
+                bool expertParallel = false, float swigluLimit = 0.0f,
+                bool deepSeekV4Mode = false,
+                Data *pairedReduceInput = nullptr, int activationQuantBlock = 128,
+                bool quantizeSharedExpert = false);
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
+                Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
+                float sharedScale, Data &output, int layer, MoeActivationPrecision precision, MoeGateType gateType = MoeGateSwiglu,
                 bool expertParallel = false, float swigluLimit = 0.0f,
                 bool deepSeekV4Mode = false,
                 Data *pairedReduceInput = nullptr, int activationQuantBlock = 128,

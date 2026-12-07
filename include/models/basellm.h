@@ -13,6 +13,7 @@
 #include "utils/request_resource_ledger.h"
 #include "utils/prefill_batch.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -327,6 +328,13 @@ namespace fastllm {
         int originalCachedInputTokens = -1; // Preserve client accounting across KV replay.
         int pdCachedInputTokens = -1; // Usage reported by P, independent of D's local prefix.
 
+        // Native image preprocessing supplies SHA-256 over pixels, grid and processor.
+        // Only models that can resume multimodal positions opt into paged publication.
+        using PrefixImage = std::pair<int, std::array<int, 8>>;
+        std::vector<PrefixImage> prefixImages;
+        void SetImagePrefixKeys(int imageTokenId);
+        uint64_t HashPrefixPage(const std::vector<int> &tokens, size_t offset, int pageLen) const;
+
         ~ResponseContext();
 
         void Init(int blocks, DataType dataType, DataType kvCacheDataType);
@@ -514,6 +522,15 @@ namespace fastllm {
         virtual std::map <std::string, std::vector <std::pair <std::string, DataType> > >
                 GetTensorMap(const std::vector <std::string> &tensorNames);
 
+        // Standalone dense safetensors may be deferred for optional model components.
+        virtual bool DeferDenseWeight(const std::string &name) const { return false; }
+        struct DeferredDenseWeight {
+            DiskWeightPart file;
+            DataType loadType;
+        };
+        std::map<std::string, DeferredDenseWeight> deferredDenseWeights;
+        std::mutex deferredDenseWeightsMutex;
+        void MaterializeDeferredWeights();
         // 所有权重占位创建完成、实际读入前，允许模型提前规划加载策略。
         virtual void OnWeightsCreated(const std::set<std::string> &allWeightNames) {}
 
@@ -691,6 +708,18 @@ namespace fastllm {
         virtual bool PopPendingResponseToken(ResponseContext *context, int previousToken,
                                               int &token) { return false; }
 
+        // Take verified suffixes up to each request's first stop or length limit.
+        // The caller still commits each token in order, including the terminal token.
+        virtual bool TakeVerifiedSuffixes(const std::vector<ResponseContext *> &contexts,
+            const std::vector<int> &first, int totalLimit, std::vector<std::vector<int>> &suffixes) {
+            return false;
+        }
+
+        virtual int VerifiedDecodeWidth() const { return 0; }
+        bool pollPDBeforeVerifiedDecode = false;
+        virtual bool RunVerifiedDecode(const std::vector<ResponseContext *> &, std::unique_lock<std::mutex> &,
+            int, long long, long long *, std::chrono::system_clock::time_point *) { return false; }
+
         // Submit may overlap the next GPU step with collection of the prior
         // token. A false submission must leave model/cache state untouched.
         struct DecodePipeline {
@@ -853,6 +882,10 @@ namespace fastllm {
         // 模型可覆盖这三个 hook 来管理不兼容通用 pair<Data, Data> 的历史缓存。
         virtual bool TryRestoreHistoryCache(std::vector<int> &inputTokens, int &cacheLen) { return false; }
 
+        virtual bool TryRestoreRequestHistory(ResponseContext *context) {
+            return TryRestoreHistoryCache(context->currentTokens, context->cacheLen);
+        }
+
         // Opt-in only: implementations must include media content in cache matching.
         // Generic token-only history remains disabled for multimodal requests.
         virtual bool TryRestoreMultimodalHistoryCache(ResponseContext *context) { return false; }
@@ -950,6 +983,8 @@ namespace fastllm {
         // On a miss, requery is set if staging may have recycled pages in the GPU preview.
         virtual bool TryRestoreHostPrefix(ResponseContext &, int gpuTokens, bool &requery) { return false; }
 
+        // Model-owned physical pools grant request capacity before native prefix restore.
+        virtual bool ManagesPagedKVAdmission() const { return false; }
         // Check admission before touching cached state; reserve only for a selected request.
         virtual bool CanAdmitResponseContext(const ResponseContext *) const { return true; }
         // Only adapters that can detach all private KV/SWA without resetting sampling identity may opt in.
@@ -976,6 +1011,7 @@ namespace fastllm {
         virtual void SetChunkedPrefillSize(int size);
 
         virtual int GetChunkedPrefillSize();
+        virtual void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) {}
 
         // Maximum aggregate token count when several independent short
         // prompts are combined into one prefill.  This is normally identical
@@ -1109,6 +1145,7 @@ namespace fastllm {
         bool PollPD(ResponseContext *context);
         void FlushPDAnnouncements();
         bool ReapPDReceivers();
+        bool ReapPDReceiversLocked(); // forwardLocker is already held by the scheduler.
         bool PollPendingPD(ResponseContext *context, int maxTotalLens);
         bool CommitGeneratedToken(ResponseContext &context, int token, int maxTotalLens);
         // Submit an unstarted transfer under dictLocker and forwardLocker.
@@ -1249,6 +1286,9 @@ namespace fastllm {
         // Opt in only if routed gate/up/down sources can retire before a load
         // callback, and execution consumes the registered host layout.
         virtual bool SupportsDirectHostMoeImport(bool /*unbound*/) const { return false; }
+
+        // True when consuming the entire media prefix on P leaves self-contained decode state.
+        virtual bool SupportsPDMedia(const ResponseContext * = nullptr) const { return false; }
     };
 }
 

@@ -31,6 +31,7 @@ std::shared_ptr<FastllmCudaMimoEp8Mega> FastllmCudaCreateMimoEp8Mega(
 // Coordinator only, before rank workers submit collectives. Prepare native
 // graph capacities up to the requested per-rank row bound; cached calls are cheap.
 void FastllmCudaPrepareMimoEp8Mega(FastllmCudaMimoEp8Mega &state, int maxRows);
+void FastllmCudaPrepareMimoEp8Verify(FastllmCudaMimoEp8Mega &state, int maxRows);
 // Eager-only, in-place gather of contiguous row shards. Reuses the existing
 // EP8 peer publication barriers; all data stays on GPUs, with no extra arena.
 void FastllmCudaMimoEp8PrefillAllGather(FastllmCudaMimoEp8Mega &state, int rank,
@@ -69,4 +70,10 @@ void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int
 void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int layer,
     const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
     fastllm::Data &output, int maxRows, const int *liveKeys,
-    fastllm::Data *prefillScratch, int densePrefixRows, bool singleVerify);
+    fastllm::Data *prefillScratch, int densePrefixRows, bool graphVerify);
+void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int layer,
+    const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
+    fastllm::Data &output, int maxRows, const int *liveKeys,
+    fastllm::Data *prefillScratch, int densePrefixRows, bool graphVerify, bool prepacked);
+bool FastllmCudaGetMimoEp8MegaInputBuffers(FastllmCudaMimoEp8Mega &state, int rank, int layer,
+    int maxRows, bool graphVerify, void **qx, void **sf, void **qi, void **qs, void **combineReady, int *ranks);

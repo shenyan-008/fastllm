@@ -193,7 +193,18 @@ int Select(const Call &call) {
         }
         caseMs=std::chrono::duration<double,std::milli>(Clock::now()-start).count();spentMs+=caseMs;
     }
-    if(!legal[selected])throw std::runtime_error("no valid kernel for "+std::string(family.name));
+    if (!legal[selected]) {
+        if (call.fallback != -1 || !forced.empty() || Disabled(family.implementations.front().id))
+            throw std::runtime_error("no valid kernel for " + std::string(family.name));
+        // Optional fused operations have a separate backend path. Never run
+        // a candidate that failed numeric validation or graph preparation.
+        records[key] = Json::object{{"key", key}, {"family", family.name},
+            {"shape", Fields(call.signature)}, {"source", "backend-fallback"},
+            {"candidates", candidates}, {"tuning_ms", caseMs}};
+        local[call.signature] = plans[call.signature] = -1;
+        std::fprintf(stderr, "[kernels] %s: using backend fallback for %s\n", family.name, key.c_str());
+        return -1;
+    }
     if(!forced.empty()&&(family.implementations[selected].id!=forced||(source!="forced"&&source!="cache")))
         throw std::runtime_error("forced kernel unavailable, unmeasured or invalid for "+std::string(family.name)+": "+forced);
     Json::object record{{"key",key},{"shape",Fields(call.signature)},{"family",family.name},{"version",family.version},
@@ -218,6 +229,12 @@ bool NeedsPreparation(const Signature &signature) {
     std::lock_guard<std::mutex> lock(Mutex());
     auto it=Families().find(int(signature.fields[0]));
     return it!=Families().end() && Included(*it->second) && plans.find(signature)==plans.end();
+}
+int UntunedChoice(const Family &family, int backendDefault) {
+    if (bypassDepth) return 0;
+    if (!Enabled()) return backendDefault;
+    if (Included(family)) return -1;
+    return Disabled(family.implementations[backendDefault].id) ? 0 : backendDefault;
 }
 bool CandidateAllowed(const char *id) {
     if(!enabled.load(std::memory_order_relaxed))return false;

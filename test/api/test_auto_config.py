@@ -48,6 +48,74 @@ class AutoConfigTest(unittest.TestCase):
     def args(self, *options):
         return make_normal_parser('test').parse_args(['model.gguf', '--auto', *options])
 
+    def test_dflash_inventory_separates_sidecar_from_mtp(self):
+        args = self.args('--draft', 'draft', '--draft_tokens', '3')
+        args.speculative_algorithm = 'dflash'
+        args.speculative_num_draft_tokens = 4  # normalized by make_normal_llm_model
+        target = {'vocab_size': 128}
+        draft = {'architectures': ['DFlash2DraftModel'], 'hidden_size': self.g.hidden,
+                 'vocab_size': 128, 'num_hidden_layers': 2, 'num_key_value_heads': 1,
+                 'head_dim': 16, 'sliding_window': 128,
+                 'dflash_config': {'block_size': 8, 'target_layer_ids': [0, 1]}}
+        tensors = [memory.Tensor('fc.weight', (128, 256), 65536, 'BF16')]
+        with patch.object(memory, 'inventory', side_effect=[(target, []), (draft, tensors)]), \
+                patch.object(memory, 'geometry', return_value=self.g):
+            _, target_tensors, model = memory.model_inputs(args)
+        self.assertEqual(target_tensors, [])
+        self.assertEqual((model.dflash.weights, model.dflash.block, model.dflash.verify), (65536, 8, 4))
+        self.assertGreater(model.dflash.root_bytes(128, 4, 512), model.dflash.root_bytes(128, 1, 512))
+        draft['dflash_config']['target_layer_ids'] = [0, self.g.layers - 1]
+        with patch.object(memory, 'inventory', side_effect=[(target, []), (draft, tensors)]), \
+                patch.object(memory, 'geometry', return_value=self.g), self.assertRaisesRegex(ValueError, 'capture'):
+            memory.model_inputs(args)
+
+    def test_dflash_auto_requires_resident_gpu_and_respects_explicit_limits(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        self.costs = ([2 * GiB] * 4, *self.costs[1:])
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft')
+        plan = self.resolve(args)
+        self.assertEqual((plan['mode'], plan['moe_device_layers'], args.max_batch), ('tp', 0, 4))
+        self.assertEqual((plan['dflash']['draft_tokens'], args.tokens), (7, -1))
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                         '--tokens', '8192', '--max_batch', '2')
+        plan = self.resolve(args)
+        self.assertEqual((args.tokens, args.max_batch, plan['total_tokens']), (8192, 2, 8192))
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                         '--moe_device_layers', '1')
+        with self.assertRaisesRegex(ValueError, 'fully CUDA-resident'):
+            self.resolve(args)
+
+    def test_dflash_tp_budgets_rank_local_state_and_respects_host_embedding(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        def plan(*extra):
+            args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                             '--tp', '2', '--max_batch', '4', '--chunked_prefill_size', '256', *extra)
+            return self.resolve(args), args
+        full, args = plan()
+        self.assertTrue(args.cuda_embedding)
+        self.assertFalse(args.low_gpu_mem)
+        self.g.state[0] += 16 << 20
+        larger, _ = plan()
+        # 4 requests, 8 retained states, half the new GDN heads on each rank.
+        for rank, size in full['gpu_estimated_bytes'].items():
+            self.assertEqual(larger['gpu_estimated_bytes'][rank] - size, 4 * 8 * (8 << 20))
+        _, low = plan('--low_gpu_mem')
+        self.assertTrue(low.low_gpu_mem)
+        self.assertFalse(low.cuda_embedding)
+
+    def test_dflash_serial_prefill_preserves_concurrent_verify_budget(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        def plan(batch, chunk):
+            args = self.args('--draft', 'draft', '--speculative_algorithm', 'dflash',
+                             '--tp', '2', '--tokens', '8192', '--max_batch', str(batch),
+                             '--chunked_prefill_size', str(chunk))
+            return self.resolve(args)
+        single, four = plan(1, 1024), plan(4, 1024)
+        self.assertEqual(single['workspace_bytes_per_device'], four['workspace_bytes_per_device'])
+        self.assertGreater(four['dflash']['root_bytes'], single['dflash']['root_bytes'])
+        self.assertGreater(plan(4, 8)['workspace_bytes_per_device'],
+                           plan(1, 8)['workspace_bytes_per_device'])
+
     def mixed_fixture(self):
         self.g = memory.Geometry('deepseek_v41', 8, 65536, 128, 128, 8, 64,
                                  [1024] * 8, [1 << 20] * 8, 4, 1024, 1024)
@@ -696,12 +764,12 @@ class AutoConfigTest(unittest.TestCase):
                 result = auto.resolve(a, gpu.__getitem__, hardware=self.hardware,
                                       ram={'total': 256 * GiB, 'available': 256 * GiB},
                                       use_numa=True)
-                self.assertEqual(os.environ['FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH'], '0')
+                self.assertNotIn('FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH', os.environ)
             self.assertEqual((a.tp, a.max_batch, a.max_context_length, a.tokens, a.mtp),
                              ('cuda:0,1', 4, 262144, 1048576, 5))
             self.assertTrue(a.cuda_embedding)
             self.assertEqual(result['mode'], 'tp')
-            self.assertFalse(result['automatic']['mtp_verify_cuda_graph'])
+            self.assertTrue(result['automatic']['mtp_verify_cuda_graph'])
 
             opt_out = self.args('--mtp', '0', '--max_batch', '2', '--max_context_length', '65536')
             opt_out.path = directory
@@ -719,9 +787,10 @@ class AutoConfigTest(unittest.TestCase):
             smaller = {d: {'total': 44 * GiB, 'free': 44 * GiB} for d in (0, 1)}
             with patch.object(memory, 'model_inputs', return_value=(metadata, [], geometry)), \
                     patch.object(memory, 'weight_costs', return_value=costs), \
-                    patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
-                auto.resolve(constrained, smaller.__getitem__, hardware=self.hardware,
-                             ram={'total': 256 * GiB, 'available': 256 * GiB}, use_numa=True)
+                    patch.dict(os.environ, {'FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH': '0'}, clear=True), redirect_stdout(io.StringIO()):
+                fallback = auto.resolve(constrained, smaller.__getitem__, hardware=self.hardware,
+                                        ram={'total': 256 * GiB, 'available': 256 * GiB}, use_numa=True)
+            self.assertFalse(fallback['automatic']['mtp_verify_cuda_graph'])
             self.assertTrue(4096 <= constrained.max_context_length < 262144)
             self.assertEqual(constrained.tokens, 4 * constrained.max_context_length)
 
@@ -1206,7 +1275,10 @@ class AutoConfigTest(unittest.TestCase):
         a.atype = a.kv_cache_dtype = 'float16'
         a.tokens = a.max_context_length = 131072
         a.max_batch = 1
-        for changes in ({'max_batch': 2}, {'kv_cache_dtype': 'fp8_e4m3'}, {'atype': 'bfloat16'},
+        fp8 = copy.copy(a)
+        fp8.kv_cache_dtype = 'fp8_e4m3'
+        self.assertEqual(auto.kv_residencies(fp8, self.g), [0, 32768, 16384, 8192])
+        for changes in ({'max_batch': 2}, {'atype': 'bfloat16'},
                         {'tokens': 262144}, {'prefix_cache': 'true'}, {'cache_history': 'true'},
                         {'kvmem': '{"enabled":false}'}):
             with self.subTest(changes=changes):
@@ -1284,6 +1356,74 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual((p['mode'], set(p['gpu_budget_bytes'])), ('tp', {0, 1}))
         with self.assertRaisesRegex(ValueError, 'not visible'):
             self.resolve(self.args('--device', 'cuda:2'))
+
+    def test_qwen4_35b_nvfp4_full_gpu_kernel_default_follows_final_placement(self):
+        self.g.layers, self.g.hidden, self.g.intermediate = 40, 2048, 512
+        self.g.experts, self.g.topk = 256, 8
+        self.g.kv, self.g.state = [1024] * 40, [1 << 20] * 40
+        self.costs = ([64 << 20] * 40, [1 << 20] * 40, *self.costs[2:])
+        tensors = []
+        for name, columns in [('gate_proj', 2048), ('down_proj', 512)]:
+            weight = 'model.layers.0.mlp.experts.0.' + name + '.weight'
+            tensors.extend([memory.Tensor(weight, (64, columns // 2), 32 * columns, 'U8'),
+                            memory.Tensor(weight + '_scale', (64, columns // 16), 4 * columns, 'F8_E4M3')])
+
+        def plan(*flags, weights=tensors):
+            args = self.args('--threads', '4', *flags)
+            args.command = 'server'
+            from fastllm_pytools.kernel_policy import resolve_mode
+            resolve_mode(args)  # Model startup resolves the generic default before placement.
+            result = self.resolve(args, tensors=weights)
+            return args.kernel_tune, result
+
+        for flags in [('--device', 'cuda:0'), ('--tp', '2', '--mtp', '3', '--ngram_device', 'disk')]:
+            mode, result = plan(*flags)
+            self.assertEqual((mode, result['automatic']['kernel_tune'], result['resident_layers']),
+                             ('off', 'off', 40))
+        for flags, expected in [(('--kernel-tune', 'quick'), 'quick'),
+                                (('--kernel-tune', 'cache', '--kernel-profile', 'profile.json'), 'cache'),
+                                (('--kernel-profile', 'profile.json'), 'quick'),
+                                (('--kernel-policy', 'policy.json'), 'quick')]:
+            self.assertEqual(plan(*flags)[0], expected)
+        self.assertEqual(plan('--moe_device_layers', '-1')[0], 'quick')
+        self.assertEqual(plan(weights=[])[0], 'quick')
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        mode, result = plan('--tp', '2', '--draft', 'draft', '--speculative_algorithm', 'dflash')
+        self.assertEqual(mode, 'off')
+        self.assertNotIn('freeze_kernels_after_warmup', result['automatic'])
+
+    def test_native_mtp_uses_resident_tp_verifier_when_it_fits(self):
+        self.costs = ([2 * GiB] * 4, *self.costs[1:])
+        args = self.args('--mtp', '3')
+        p = self.resolve(args)
+        self.assertEqual((p['mode'], p['resident_layers'], args.max_batch), ('tp', 4, 4))
+        self.assertEqual((p['planning_tokens'], args.tokens, args.cuda_slab), (16384, -1, 16))
+        self.assertTrue(args.cuda_embedding)
+        args = self.args('--mtp', '3', '--tokens', '8192', '--max_batch', '2',
+                         '--max_context_length', '4096', '--cuda_slab', '0', '--low_gpu_mem')
+        p = self.resolve(args)
+        self.assertEqual((p['mode'], args.max_batch, args.max_context_length, args.tokens),
+                         ('tp', 2, 4096, 8192))
+        self.assertEqual((args.cuda_slab, args.cuda_embedding), (0, False))
+        self.assertNotIn('planning_tokens', p)
+        args = self.args('--mtp', '3', '--auto_gpu_memory_limit', '6g')
+        p = self.resolve(args)
+        self.assertNotIn('planning_tokens', p)
+        self.assertGreater(args.tokens, 0)
+
+    def test_native_mtp_keeps_pp_when_tp_is_disabled_or_needs_host_experts(self):
+        for flags in (('--tp', 'off'), ('--moe_device_layers', '-1')):
+            args = self.args('--mtp', '3', *flags)
+            p = self.resolve(args)
+            self.assertEqual((p['mode'], args.tokens, args.max_batch), ('pp', self.g.context, 1))
+        self.costs = ([6 * GiB] * 4, *self.costs[1:])
+        p = self.resolve(self.args('--mtp', '3'))
+        self.assertEqual(p['mode'], 'pp')
+        self.assertLess(p['resident_layers'], self.g.layers)
+        self.assertNotIn('planning_tokens', p)
+        with patch.object(auto, 'cuda_graph_enabled', return_value=False):
+            p = self.resolve(self.args('--mtp', '3'))
+        self.assertEqual((p['mode'], p['max_batch']), ('pp', 1))
 
     def test_qwen_prefers_pp_without_overriding_explicit_tp_or_other_models(self):
         def score(candidate, model, costs, args, mode, *unused):

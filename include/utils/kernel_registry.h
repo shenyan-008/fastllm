@@ -38,6 +38,8 @@ struct Call {
     // Trusted backend default for an unmeasured shape. It must be supported
     // without numeric trials or preparation here; policy denial still applies.
     // This does not relax explicit force or exact-shape profile validation.
+    // -1 permits the caller to use its original backend when tuning finds no
+    // valid implementation. Explicit force and reference denial still apply.
     int fallback = 0;
 };
 
@@ -51,6 +53,9 @@ void Register(const Family *family);
 int Select(const Call &call);
 bool NeedsPreparation(const Signature &signature);
 bool CandidateAllowed(const char *id);
+// Returns the backend default outside tuning, the reference when bypassed or denied,
+// and -1 when the active policy should benchmark this family.
+int UntunedChoice(const Family &family, int backendDefault);
 bool Configure(const std::string &json, std::string &error);
 void Freeze();
 std::string Report();

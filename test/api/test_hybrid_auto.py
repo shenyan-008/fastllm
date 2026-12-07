@@ -69,6 +69,17 @@ class QwenDenseQ8BudgetTest(unittest.TestCase):
     def config(self, *names):
         return json.dumps([dict(key="^" + re.escape(n) + "$", dtype="ggml_q8_0") for n in names])
 
+    def test_qwen4_speculative_tp_counts_only_sharded_dense_projections(self):
+        g, tensors = self.fixture()
+        tensors.append(auto.Tensor("model.language_model.layers.0.self_attn.k_proj.weight",
+                                   (64, 64), 8192, "BF16"))
+        for mtp in (0, 3):
+            g.dflash = None if mtp else auto.DFlashBudget(1024, 8, 8, 2, 2, 16, 128, 128)
+            auto.weight_costs(tensors, g, args(mtp=mtp))
+            self.assertEqual(g.tp_dense_shard_bytes, tensors[1].bytes)
+            auto.weight_costs(tensors[2:] + tensors[:1], g, args(mtp=mtp))
+            self.assertEqual(g.tp_dense_shard_bytes, 0)
+
     def test_payload_savings_never_include_experts_or_embedding(self):
         g, tensors = self.fixture()
         baseline = auto.weight_costs(tensors, g, args())
@@ -1895,7 +1906,10 @@ class HybridAutoTest(unittest.TestCase):
             g = auto.geometry(md, "float16", mtp)
             self.assertEqual(g.streamed_kv, [0, 0, 0, 2048] + ([2048] if mtp else []))
             self.assertEqual(g.kv, [0, 0, 0, 2176] + ([2176] if mtp else []))
-        for dtype in ("bfloat16", "float32", "fp8_e4m3"):
+            fp8 = auto.geometry(md, "fp8_e4m3", mtp)
+            self.assertEqual(fp8.streamed_kv, [n // 2 for n in g.streamed_kv])
+            self.assertEqual(fp8.kv, [n - raw // 2 for n, raw in zip(g.kv, g.streamed_kv)])
+        for dtype in ("bfloat16", "float32"):
             self.assertEqual(auto.geometry(md, dtype, 0).streamed_kv, [])
         for changes in ({"head_dim": 64}, {"indexer_budget": 0}, {"indexer_compress_ratio": 8},
                         {"compress_ratios": [0, 0, 0, 8]}):

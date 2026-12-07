@@ -30,6 +30,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm-multicuda.cuh"
 #include "utils/load_stage_timing.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 #include "devices/multicuda/tp2prefill.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
@@ -1963,8 +1964,8 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
     // allocations with an equally-sized repacked buffer during warmup.  Keep
     // those source allocations out of the model-weight slab so they can be
     // returned to CUDA immediately instead of leaving an unreclaimable slab
-    // hole for every expert.
-    if (weight.dataType == fastllm::DataType::NVFP4 &&
+    // hole for every expert. An existing allocation keeps its original allocator.
+    if (!weight.cudaData && weight.dataType == fastllm::DataType::NVFP4 &&
         weight.name.find(".experts.") != std::string::npos) {
         weight.directMemory = true;
     }
@@ -2046,91 +2047,60 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
 }
 
 bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme) {
-    int deviceNum = multiCudaCurrentDevices.size();
-    int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
-    if (bias.dims.size() > 0 &&
-        (bias.dataDevice != fastllm::DataDevice::CUDA || bias.cudaData == nullptr ||
-         bias.dataDeviceIds.size() == 0 || bias.dataDeviceIds[0] != rootDevice)) {
-        bias.ToDevice(fastllm::DataDevice::CUDA, {rootDevice}, true);
+    if (bias.multiDeviceData) return true;
+    if (bias.dims.size() != 1 || multiCudaCurrentDevices.empty() || bias.unitSizeDiv != 1)
+        return false;
+    const int root = multiCudaCurrentDevices.front();
+    for (int device : multiCudaCurrentDevices) {
+        for (const auto &range : divisionScheme[device]) {
+            if (range.first < 0 || range.second < range.first || range.second > bias.dims[0])
+                return false;
+        }
     }
-    for (int i = 0; i < deviceNum; i++) {
-        if (specialDeviceIds.find(multiCudaCurrentDevices[i]) == specialDeviceIds.end()) {
-            cudaSetDevice(multiCudaCurrentDevices[i]);
-        } 
-        for (int j = 0; j < deviceNum; j++) {
-            if (i != j) {
-                if (specialDeviceIds.find(multiCudaCurrentDevices[j]) == specialDeviceIds.end()) {
-                    int canPeerAccess = 0;
-                    cudaError_t peerState = cudaDeviceCanAccessPeer(&canPeerAccess,
-                                                                    multiCudaCurrentDevices[i],
-                                                                    multiCudaCurrentDevices[j]);
-                    if (peerState == cudaSuccess && canPeerAccess) {
-                        peerState = cudaDeviceEnablePeerAccess(multiCudaCurrentDevices[j], 0);
-                        if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
-                            cudaGetLastError();
-                        }
-                    }
+    const int previous = FastllmCudaGetDevice();
+    bias.ToDevice(fastllm::DataDevice::CUDA, {root}, true);
+    FastllmCudaSetDevice(root);
+    // Snapshot the small 1D weight before switching devices. Peer copies on
+    // different device streams must not race reuse of a pooled staging buffer.
+    std::vector<uint8_t> source(bias.GetBytes());
+    if (!source.empty())
+        FastllmCudaCopyFromDeviceToHost(source.data(), bias.cudaData, source.size());
+    std::map<int, std::unique_ptr<fastllm::Data>> shards;
+    for (int device : multiCudaCurrentDevices) {
+        int mallocType = 0;
+        std::string specialId;
+        SwitchDeviceAndGetInfos(device, specialId, mallocType);
+        const auto &ranges = divisionScheme[device];
+        int length = 0;
+        for (const auto &range : ranges) length += range.second - range.first;
+        auto shard = std::make_unique<fastllm::Data>(bias.dataType, std::vector<int>{length});
+        shard->dataDevice = mallocType == 0 ? fastllm::DataDevice::CPU : fastllm::DataDevice::CUDA;
+        shard->dataDeviceIds = {device};
+        shard->name = bias.name;
+        shard->isModelWeight = bias.isModelWeight;
+        shard->Allocate();
+        size_t offset = 0;
+        for (const auto &range : ranges) {
+            const size_t bytes = size_t(range.second - range.first) * bias.unitSize;
+            if (!bytes) continue;
+            const auto *src = source.data() + size_t(range.first) * bias.unitSize;
+            if (mallocType == 0) {
+                std::memcpy(shard->cpuData + offset, src, bytes);
+            } else {
+                auto state = cudaMemcpy(static_cast<uint8_t *>(shard->cudaData) + offset, src, bytes, cudaMemcpyHostToDevice);
+                if (state != cudaSuccess) {
+                    FastllmCudaSetDevice(previous);
+                    checkCudaErrors("Error: CUDA error when splitting a 1D weight!", state);
+                    return false;
                 }
             }
+            offset += bytes;
         }
+        shards[device] = std::move(shard);
     }
-    cudaSetDevice(0);
-
-    if (bias.multiDeviceData) {
-        return true;
-    }
+    FastllmCudaSetDevice(previous);
+    for (auto &entry : shards) bias.multiDeviceDatas[entry.first] = entry.second.release();
     bias.multiDeviceData = true;
-    int k = bias.dims[0];
-    cudaError_t state = cudaSuccess;
-    float *cudaBiasData = (float*)FastllmCudaMalloc(k * sizeof(float));
-    if (bias.dims.size() > 0) {
-        state = cudaMemcpy(cudaBiasData, (uint8_t *) bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-    } else {
-        state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-    }
-        
-    for (int i = 0; i < multiCudaCurrentDevices.size(); i++) {
-        int deviceId = multiCudaCurrentDevices[i], mallocType = 0;
-        std::string specialId = "";
-        SwitchDeviceAndGetInfos(deviceId, specialId, mallocType);
-        fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
-
-        auto &div = divisionScheme[deviceId];
-        int len = 0;
-        for (auto &it : div) {
-            len += it.second - it.first;
-        }
-
-        void *deviceWeightData;
-        float *deviceBiasData;
-        cudaError_t state = cudaSuccess;
-        {
-            bias.multiDeviceDatas[deviceId] = new fastllm::Data(bias.dataType, {len});
-            bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
-            bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
-            bias.multiDeviceDatas[deviceId]->name = bias.name;
-            bias.multiDeviceDatas[deviceId]->isModelWeight = bias.isModelWeight;
-            bias.multiDeviceDatas[deviceId]->Allocate();
-            deviceBiasData = (float*)(mallocType == 0 ? bias.multiDeviceDatas[deviceId]->cpuData : bias.multiDeviceDatas[deviceId]->cudaData);
-            int curLen = 0;
-            for (auto &it : div) {
-                state = cudaMemcpy(deviceBiasData + curLen, cudaBiasData + it.first, (it.second - it.first) * sizeof(float), GetCudaMemcpyType(mallocType, 1));
-                curLen += (it.second - it.first);
-            }
-        }
-
-        if (cudaSuccess != state) {
-            checkCudaErrors("Error: CUDA error when split weight!", state);
-            return false;
-        }
-    }
-    if (cudaSuccess != state) {
-        checkCudaErrors("Error: CUDA error when split weight!", state);
-        return false;
-    }
-
-    cudaSetDevice(0);
-    FastllmCudaFree(cudaBiasData);
     bias.tpLayout = fastllm::TP_LAYOUT_SHARDED;
     bias.tpAxis = 0;
     bias.tpGlobalDims = bias.dims;
@@ -2436,6 +2406,10 @@ uint64_t FastllmGetNcclGeneration() {
     return g_ncclGeneration.load(std::memory_order_acquire);
 }
 
+#ifndef USE_ROCM
+static void FastllmTp2DmaArReset();
+#endif
+
 bool FastllmInitNccl(const std::vector<int>& devices) {
     std::lock_guard<std::mutex> initGuard(g_ncclInitMutex);
     std::vector<int> uniqueDevices = FastllmUniqueNcclDevices(devices);
@@ -2467,6 +2441,9 @@ bool FastllmInitNccl(const std::vector<int>& devices) {
     // every rank will consistently reject the stale state and use NCCL.
     g_ncclGeneration.fetch_add(1, std::memory_order_acq_rel);
     FastllmCudaCustomAllReduceReset();
+#ifndef USE_ROCM
+    FastllmTp2DmaArReset();
+#endif
     g_ncclSubmitRendezvous.reset();
 #ifndef USE_ROCM
     g_tp2WHT6AllReduce.reset();
@@ -2807,6 +2784,7 @@ struct FastllmTP2P2PState {
     FastllmTP2P2PSignal *signals[2] = {nullptr, nullptr};
     void *sumInputs[2] = {nullptr, nullptr};
     int maxSumBlocks = FASTLLM_TP2_P2P_MAX_BLOCKS;
+    bool twoSliceFp32 = true;
     std::atomic<uint32_t> sequence[2];
     HostPointerSlot hostPointerSlots[2];
 
@@ -2991,6 +2969,9 @@ bool FastllmInitTP2P2PState(FastllmTP2P2PState &state) {
             cudaGetLastError(); ok = false; break;
         }
         state.maxSumBlocks = std::min(state.maxSumBlocks, multiprocessors);
+        cudaDeviceProp prop{};
+        state.twoSliceFp32 &= cudaGetDeviceProperties(&prop, state.devices[rank]) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 0;
         cudaError_t peerState = cudaDeviceEnablePeerAccess(state.devices[1 - rank], 0);
         if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
             cudaGetLastError();
@@ -3163,31 +3144,8 @@ void FastllmLaunchTP2P2PReduce(
 
 } // namespace
 
-bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
-                             int dataType, int deviceId) {
-    if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
-        (dataType != fastllm::DataType::FLOAT16 &&
-         dataType != fastllm::DataType::BFLOAT16 &&
-         dataType != fastllm::DataType::FLOAT32) ||
-        FastllmCudaGetNcclForceSync()) return false;
-    const size_t bytes = (size_t)count *
-        (dataType == fastllm::DataType::FLOAT32 ? sizeof(float) : sizeof(uint16_t));
-    if (bytes % 16 || bytes > FASTLLM_TP2_P2P_MAX_BYTES) return false;
-    cudaSetDevice(deviceId);
-    // Graph-enabled models also submit eager prefixes and draft work. Only
-    // actual capture must avoid the host pointer/sequence protocol.
-    if (FastllmCudaGraphIsCapturingFast()) return false;
-    FastllmTP2P2PState &state = FastllmGetTP2P2PState();
-    if (!FastllmInitTP2P2PState(state)) return false;
-    // State belongs to its original device pair. A later model/communicator
-    // must not reuse its peer signals with a different rank mapping.
-    for (int r = 0; r < 2; ++r) {
-        auto it = g_ncclRanks.find(state.devices[r]);
-        if (it == g_ncclRanks.end() || it->second != r) return false;
-    }
-    auto rankIt = g_ncclRanks.find(deviceId);
-    if (rankIt == g_ncclRanks.end()) return false;
-    const int rank = rankIt->second;
+static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_t bytes,
+        int dataType, int deviceId, FastllmTP2P2PState &state, int rank) {
     bool eligible = (uintptr_t)data % 16 == 0 && (uintptr_t)dest % 16 == 0;
     const void *input = data;
     if (eligible && bytes > state.maxSumBlocks * 512ULL * 16) {
@@ -3211,6 +3169,726 @@ bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
         printf("[Fastllm] TP2 P2P sum launch failed on cuda:%d (%s).\n",
                deviceId, cudaGetErrorString(error));
         FastllmCudaSetThreadError();
+    }
+    return true;
+}
+
+#ifndef USE_ROCM
+namespace {
+constexpr int FASTLLM_TP2_HOST_SLOTS = 8;
+constexpr int FASTLLM_TP2_HOST_BLOCKS = 4;
+constexpr size_t FASTLLM_TP2_HOST_MAX_BYTES = 1024 * 1024;
+
+struct alignas(128) FastllmTP2HostFlag {
+    uint32_t value;
+    uint32_t pad[31];
+};
+
+struct alignas(4096) FastllmTP2HostBuffer {
+    FastllmTP2HostFlag ready[FASTLLM_TP2_HOST_SLOTS][2][FASTLLM_TP2_HOST_BLOCKS];
+    FastllmTP2HostFlag done[FASTLLM_TP2_HOST_SLOTS][2][FASTLLM_TP2_HOST_BLOCKS];
+    alignas(4096) uint8_t data[FASTLLM_TP2_HOST_SLOTS][2][FASTLLM_TP2_HOST_MAX_BYTES];
+};
+
+struct FastllmTP2HostState {
+    std::mutex initMutex;
+    std::atomic<bool> initialized{false};
+    bool available = false;
+    int devices[2] = {-1, -1};
+    FastllmTP2HostBuffer *hostBuf = nullptr;
+    FastllmTP2HostBuffer *devBuf[2] = {nullptr, nullptr};
+    uint32_t *devSeq[2] = {nullptr, nullptr};
+};
+
+FastllmTP2HostState &FastllmGetTP2HostState() {
+    static FastllmTP2HostState state;
+    return state;
+}
+
+__device__ __forceinline__ uint4 FastllmTP2HostLoadCv(const uint4 *ptr) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void FastllmTP2HostStoreWt(uint4 *ptr, uint4 v) {
+    asm volatile("st.global.wt.v4.u32 [%4], {%0, %1, %2, %3};"
+                 :: "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(ptr)
+                 : "memory");
+}
+
+template <typename T>
+__device__ __forceinline__ uint4 FastllmTP2HostAddPacked(uint4 local, uint4 peer, int rank);
+
+template <>
+__device__ __forceinline__ uint4 FastllmTP2HostAddPacked<half>(uint4 local, uint4 peer, int rank) {
+    const uint4 x = (rank == 0) ? local : peer;
+    const uint4 y = (rank == 0) ? peer : local;
+    uint4 out;
+    const half2 *xh = reinterpret_cast<const half2 *>(&x);
+    const half2 *yh = reinterpret_cast<const half2 *>(&y);
+    half2 *oh = reinterpret_cast<half2 *>(&out);
+    oh[0] = __hadd2(xh[0], yh[0]);
+    oh[1] = __hadd2(xh[1], yh[1]);
+    oh[2] = __hadd2(xh[2], yh[2]);
+    oh[3] = __hadd2(xh[3], yh[3]);
+    return out;
+}
+
+template <>
+__device__ __forceinline__ uint4 FastllmTP2HostAddPacked<__nv_bfloat16>(uint4 local, uint4 peer, int rank) {
+    const uint4 x = (rank == 0) ? local : peer;
+    const uint4 y = (rank == 0) ? peer : local;
+    uint4 out;
+    const __nv_bfloat16 *xb = reinterpret_cast<const __nv_bfloat16 *>(&x);
+    const __nv_bfloat16 *yb = reinterpret_cast<const __nv_bfloat16 *>(&y);
+    __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&out);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        ob[i] = __float2bfloat16(__bfloat162float(xb[i]) + __bfloat162float(yb[i]));
+    }
+    return out;
+}
+
+template <>
+__device__ __forceinline__ uint4 FastllmTP2HostAddPacked<float>(uint4 local, uint4 peer, int rank) {
+    const uint4 x = (rank == 0) ? local : peer;
+    const uint4 y = (rank == 0) ? peer : local;
+    const float4 *xf = reinterpret_cast<const float4 *>(&x);
+    const float4 *yf = reinterpret_cast<const float4 *>(&y);
+    const float4 rf = make_float4(xf->x + yf->x, xf->y + yf->y, xf->z + yf->z, xf->w + yf->w);
+    return *reinterpret_cast<const uint4 *>(&rf);
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void FastllmTP2HostAllReduceKernel(
+        const uint4 * __restrict__ src,
+        uint4 * __restrict__ dst,
+        int packedCount,
+        FastllmTP2HostBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ devSeq,
+        int rank) {
+    constexpr int BLOCKS = FASTLLM_TP2_HOST_BLOCKS;
+    constexpr int SLOTS = FASTLLM_TP2_HOST_SLOTS;
+    constexpr int THREADS = 256;
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;
+    const int peer = 1 - rank;
+
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = devSeq[b] + 1u;
+        devSeq[b] = seq;
+        sSeq = seq;
+        if (seq > (uint32_t)SLOTS) {
+            const uint32_t need = seq - (uint32_t)SLOTS;
+            const int slot = (int)(seq & (SLOTS - 1));
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->done[slot][peer][b].value) - need) < 0) {}
+        }
+    }
+    __syncthreads();
+
+    const uint32_t seq = sSeq;
+    const int slot = (int)(seq & (SLOTS - 1));
+    uint4 * __restrict__ myHost = reinterpret_cast<uint4 *>(hostBuf->data[slot][rank]);
+    const uint4 * __restrict__ peerHost = reinterpret_cast<const uint4 *>(hostBuf->data[slot][peer]);
+
+    const int perBlock = (packedCount + BLOCKS - 1) / BLOCKS;
+    const int begin = b * perBlock;
+    const int end = min(packedCount, begin + perBlock);
+
+    for (int idx = begin + t; idx < end; idx += THREADS) {
+        FastllmTP2HostStoreWt(myHost + idx, src[idx]);
+    }
+    __syncthreads();
+    if (t == 0) {
+        __threadfence_system();
+        FastllmTP2StoreReleaseSystem(&hostBuf->ready[slot][rank][b].value, seq);
+        while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->ready[slot][peer][b].value) - seq) < 0) {}
+    }
+    __syncthreads();
+    for (int idx = begin + t; idx < end; idx += THREADS) {
+        const uint4 loc = src[idx];
+        const uint4 p = FastllmTP2HostLoadCv(peerHost + idx);
+        dst[idx] = FastllmTP2HostAddPacked<T>(loc, p, rank);
+    }
+    __syncthreads();
+    if (t == 0) {
+        FastllmTP2StoreReleaseSystem(&hostBuf->done[slot][rank][b].value, seq);
+    }
+}
+
+__global__ __launch_bounds__(256) void FastllmTP2HostBroadcastKernel(
+        const uint4 * __restrict__ src,
+        uint4 * __restrict__ dst,
+        int packedCount,
+        FastllmTP2HostBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ devSeq,
+        int rank,
+        int rootRank) {
+    constexpr int BLOCKS = FASTLLM_TP2_HOST_BLOCKS;
+    constexpr int SLOTS = FASTLLM_TP2_HOST_SLOTS;
+    constexpr int THREADS = 256;
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;
+    const int peer = 1 - rank;
+
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = devSeq[b] + 1u;
+        devSeq[b] = seq;
+        sSeq = seq;
+        if (seq > (uint32_t)SLOTS) {
+            const uint32_t need = seq - (uint32_t)SLOTS;
+            const int slot = (int)(seq & (SLOTS - 1));
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->done[slot][peer][b].value) - need) < 0) {}
+        }
+    }
+    __syncthreads();
+
+    const uint32_t seq = sSeq;
+    const int slot = (int)(seq & (SLOTS - 1));
+    const int perBlock = (packedCount + BLOCKS - 1) / BLOCKS;
+    const int begin = b * perBlock;
+    const int end = min(packedCount, begin + perBlock);
+
+    if (rank == rootRank) {
+        uint4 * __restrict__ myHost = reinterpret_cast<uint4 *>(hostBuf->data[slot][rank]);
+        const bool copyLocal = (src != dst);
+        for (int idx = begin + t; idx < end; idx += THREADS) {
+            const uint4 v = src[idx];
+            FastllmTP2HostStoreWt(myHost + idx, v);
+            if (copyLocal) dst[idx] = v;
+        }
+        __syncthreads();
+        if (t == 0) {
+            __threadfence_system();
+            FastllmTP2StoreReleaseSystem(&hostBuf->ready[slot][rank][b].value, seq);
+            FastllmTP2StoreReleaseSystem(&hostBuf->done[slot][rank][b].value, seq);
+        }
+    } else {
+        const uint4 * __restrict__ peerHost = reinterpret_cast<const uint4 *>(hostBuf->data[slot][peer]);
+        if (t == 0) {
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->ready[slot][peer][b].value) - seq) < 0) {}
+        }
+        __syncthreads();
+        for (int idx = begin + t; idx < end; idx += THREADS) {
+            dst[idx] = FastllmTP2HostLoadCv(peerHost + idx);
+        }
+        __syncthreads();
+        if (t == 0) {
+            FastllmTP2StoreReleaseSystem(&hostBuf->done[slot][rank][b].value, seq);
+        }
+    }
+}
+
+bool FastllmInitTP2HostState(FastllmTP2HostState &state) {
+    std::lock_guard<std::mutex> guard(state.initMutex);
+    if (state.initialized) {
+        return state.available;
+    }
+    if (FastllmCudaGraphIsCapturingFast()) {
+        return false;
+    }
+    if (g_ncclWorldSize != 2 || g_ncclRanks.size() != 2) {
+        return false;
+    }
+    for (auto &it : g_ncclRanks) {
+        if (it.second < 0 || it.second >= 2) {
+            state.initialized = true;
+            return false;
+        }
+        state.devices[it.second] = it.first;
+    }
+    if (state.devices[0] < 0 || state.devices[1] < 0) {
+        state.initialized = true;
+        return false;
+    }
+    // Prefer direct P2P allreduce when peer access is available.
+    int can01 = 0, can10 = 0;
+    if (cudaDeviceCanAccessPeer(&can01, state.devices[0], state.devices[1]) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can10, state.devices[1], state.devices[0]) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (can01 && can10) {
+        state.initialized = true;
+        return false;
+    }
+
+    for (int r = 0; r < 2; ++r) {
+        int canMap = 0;
+        if (cudaDeviceGetAttribute(&canMap, cudaDevAttrCanMapHostMemory, state.devices[r]) != cudaSuccess ||
+            !canMap) {
+            cudaGetLastError();
+            state.initialized = true;
+            return false;
+        }
+    }
+
+    int oldDevice = 0;
+    cudaGetDevice(&oldDevice);
+    cudaSetDevice(state.devices[0]);
+    void *raw = nullptr;
+    if (cudaHostAlloc(&raw, sizeof(FastllmTP2HostBuffer),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !raw) {
+        cudaGetLastError();
+        cudaSetDevice(oldDevice);
+        state.initialized = true;
+        return false;
+    }
+    std::memset(raw, 0, sizeof(FastllmTP2HostBuffer));
+    state.hostBuf = static_cast<FastllmTP2HostBuffer *>(raw);
+
+    bool ok = true;
+    for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(state.devices[r]);
+        void *dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, state.hostBuf, 0) != cudaSuccess || !dptr) {
+            ok = false;
+            break;
+        }
+        state.devBuf[r] = static_cast<FastllmTP2HostBuffer *>(dptr);
+        if (cudaMalloc(&state.devSeq[r], FASTLLM_TP2_HOST_BLOCKS * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemset(state.devSeq[r], 0, FASTLLM_TP2_HOST_BLOCKS * sizeof(uint32_t)) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) {
+        cudaGetLastError();
+        for (int r = 0; r < 2; ++r) {
+            if (state.devSeq[r]) {
+                cudaSetDevice(state.devices[r]);
+                cudaFree(state.devSeq[r]);
+                state.devSeq[r] = nullptr;
+            }
+            state.devBuf[r] = nullptr;
+        }
+        cudaFreeHost(state.hostBuf);
+        state.hostBuf = nullptr;
+        cudaSetDevice(oldDevice);
+        state.initialized = true;
+        return false;
+    }
+    cudaSetDevice(oldDevice);
+    state.available = true;
+    state.initialized = true;
+    printf("[Fastllm] TP2 pinned-host zero-copy allreduce enabled for cuda:%d,%d (max %zu KiB, graph-safe).\n",
+           state.devices[0], state.devices[1], FASTLLM_TP2_HOST_MAX_BYTES / 1024);
+    fflush(stdout);
+    return true;
+}
+
+int FastllmTP2HostRank(FastllmTP2HostState &state, int deviceId, bool capturing) {
+    if (!state.initialized.load(std::memory_order_acquire) &&
+        (capturing || !FastllmInitTP2HostState(state))) return -1;
+    // Initialize during warmup, then defer synchronous eager collectives to NCCL.
+    if (!state.available || (!capturing && FastllmCudaGetNcclForceSync())) return -1;
+    for (int rank = 0; rank < 2; ++rank) {
+        auto it = g_ncclRanks.find(state.devices[rank]);
+        if (it == g_ncclRanks.end() || it->second != rank) return -1;
+    }
+    if (deviceId == state.devices[0]) return 0;
+    if (deviceId == state.devices[1]) return 1;
+    return -1;
+}
+} // namespace
+
+bool FastllmTryTP2HostAllReduce(void *data, void *dest, int count, int dataType, int deviceId) {
+    if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
+        (dataType != fastllm::DataType::FLOAT16 &&
+         dataType != fastllm::DataType::BFLOAT16 &&
+         dataType != fastllm::DataType::FLOAT32)) return false;
+    const size_t bytes = (size_t)count *
+        (dataType == fastllm::DataType::FLOAT32 ? sizeof(float) : sizeof(uint16_t));
+    if (bytes == 0 || bytes > FASTLLM_TP2_HOST_MAX_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)data & 15) != 0 || ((uintptr_t)dest & 15) != 0) return false;
+    cudaSetDevice(deviceId);
+    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    // For large eager prefill AllReduce (>256 KiB, e.g. 1 MiB prefill_256), NCCL Simple is faster than
+    // single-chunk mapped-host transfer; keep full 1024 KiB budget for CUDA graph capture & small decode.
+    if (!capturing && bytes > (256ULL << 10)) return false;
+    FastllmTP2HostState &state = FastllmGetTP2HostState();
+    const int rank = FastllmTP2HostRank(state, deviceId, capturing);
+    if (rank < 0) return false;
+    const int packedCount = (int)(bytes >> 4);
+    FastllmCudaGraphRecordCollective();
+    if (dataType == fastllm::DataType::FLOAT16) {
+        FastllmTP2HostAllReduceKernel<half><<<FASTLLM_TP2_HOST_BLOCKS, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint4 *>(data), reinterpret_cast<uint4 *>(dest),
+            packedCount, state.devBuf[rank], state.devSeq[rank], rank);
+    } else if (dataType == fastllm::DataType::BFLOAT16) {
+        FastllmTP2HostAllReduceKernel<__nv_bfloat16><<<FASTLLM_TP2_HOST_BLOCKS, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint4 *>(data), reinterpret_cast<uint4 *>(dest),
+            packedCount, state.devBuf[rank], state.devSeq[rank], rank);
+    } else {
+        FastllmTP2HostAllReduceKernel<float><<<FASTLLM_TP2_HOST_BLOCKS, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint4 *>(data), reinterpret_cast<uint4 *>(dest),
+            packedCount, state.devBuf[rank], state.devSeq[rank], rank);
+    }
+    const cudaError_t error = cudaPeekAtLastError();
+    if (error != cudaSuccess) {
+        printf("[Fastllm] TP2 pinned-host allreduce launch failed on cuda:%d (%s).\n",
+               deviceId, cudaGetErrorString(error));
+        FastllmCudaSetThreadError();
+    }
+    return true;
+}
+
+bool FastllmTryTP2HostBroadcast(void *send, void *recv, int count, int dataType, int rootRank, int deviceId) {
+    if (!send || !recv || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
+        rootRank < 0 || rootRank >= 2) return false;
+    const size_t elemBytes = FastllmNcclDataTypeBytes(dataType);
+    if (elemBytes == 0) return false;
+    const size_t bytes = (size_t)count * elemBytes;
+    if (bytes == 0 || bytes > FASTLLM_TP2_HOST_MAX_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)send & 15) != 0 || ((uintptr_t)recv & 15) != 0) return false;
+    cudaSetDevice(deviceId);
+    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    FastllmTP2HostState &state = FastllmGetTP2HostState();
+    const int rank = FastllmTP2HostRank(state, deviceId, capturing);
+    if (rank < 0) return false;
+    const int packedCount = (int)(bytes >> 4);
+    FastllmCudaGraphRecordCollective();
+    FastllmTP2HostBroadcastKernel<<<FASTLLM_TP2_HOST_BLOCKS, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(send), reinterpret_cast<uint4 *>(recv),
+        packedCount, state.devBuf[rank], state.devSeq[rank], rank, rootRank);
+    const cudaError_t error = cudaPeekAtLastError();
+    if (error != cudaSuccess) {
+        printf("[Fastllm] TP2 pinned-host broadcast launch failed on cuda:%d (%s).\n",
+               deviceId, cudaGetErrorString(error));
+        FastllmCudaSetThreadError();
+    }
+    return true;
+}
+
+namespace {
+constexpr int FASTLLM_TP2_DRAFT_SLOTS = 8;
+constexpr size_t FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES = 128 * 1024;
+constexpr size_t FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES = 8 * 1024;
+
+struct alignas(4096) FastllmTP2DraftHeadBuffer {
+    FastllmTP2HostFlag readyToPeer[FASTLLM_TP2_DRAFT_SLOTS];
+    FastllmTP2HostFlag peerDone[FASTLLM_TP2_DRAFT_SLOTS];
+    FastllmTP2HostFlag rootConsumed[FASTLLM_TP2_DRAFT_SLOTS];
+    alignas(4096) uint8_t hidden[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES];
+    alignas(4096) uint8_t topk[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES];
+};
+
+struct FastllmTP2DraftHeadState {
+    std::mutex initMutex;
+    bool initialized = false;
+    bool available = false;
+    int devices[2] = {-1, -1};
+    FastllmTP2DraftHeadBuffer *hostBuf = nullptr;
+    FastllmTP2DraftHeadBuffer *devBuf[2] = {nullptr, nullptr};
+    uint32_t *rootSendSeq = nullptr;
+    uint32_t *rootRecvSeq = nullptr;
+    uint32_t *peerLoadSeq = nullptr;
+    uint32_t *peerPubSeq = nullptr;
+};
+
+FastllmTP2DraftHeadState &FastllmGetTP2DraftHeadState() {
+    static FastllmTP2DraftHeadState state;
+    return state;
+}
+
+__global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
+        const uint4 * __restrict__ src, int packedCount,
+        FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ seqPtr) {
+    constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
+    const int t = threadIdx.x;
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = (*seqPtr) + 1u;
+        *seqPtr = seq;
+        sSeq = seq;
+        if (seq > (uint32_t)SLOTS) {
+            const uint32_t need = seq - (uint32_t)SLOTS;
+            const int slot = (int)(seq & (SLOTS - 1));
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[slot].value) - need) < 0) {}
+        }
+    }
+    __syncthreads();
+    const uint32_t seq = sSeq;
+    const int slot = (int)(seq & (SLOTS - 1));
+    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->hidden[slot]);
+    for (int idx = t; idx < packedCount; idx += 512) {
+        FastllmTP2HostStoreWt(dst + idx, src[idx]);
+    }
+    __syncthreads();
+    if (t == 0) {
+        __threadfence_system();
+        FastllmTP2StoreReleaseSystem(&hostBuf->readyToPeer[slot].value, seq);
+    }
+}
+
+__global__ __launch_bounds__(512) void FastllmTP2DraftHeadPeerWaitLoadKernel(
+        uint4 * __restrict__ dst, int packedCount,
+        FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ seqPtr) {
+    constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
+    const int t = threadIdx.x;
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = (*seqPtr) + 1u;
+        *seqPtr = seq;
+        sSeq = seq;
+        const int slot = (int)(seq & (SLOTS - 1));
+        while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->readyToPeer[slot].value) - seq) < 0) {}
+    }
+    __syncthreads();
+    const int slot = (int)(sSeq & (SLOTS - 1));
+    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->hidden[slot]);
+    for (int idx = t; idx < packedCount; idx += 512) {
+        dst[idx] = FastllmTP2HostLoadCv(src + idx);
+    }
+}
+
+__global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
+        const uint4 * __restrict__ src, int packedCount,
+        FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ seqPtr) {
+    constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
+    const int t = threadIdx.x;
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = (*seqPtr) + 1u;
+        *seqPtr = seq;
+        sSeq = seq;
+        if (seq > (uint32_t)SLOTS) {
+            const uint32_t need = seq - (uint32_t)SLOTS;
+            const int slot = (int)(seq & (SLOTS - 1));
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->rootConsumed[slot].value) - need) < 0) {}
+        }
+    }
+    __syncthreads();
+    const uint32_t seq = sSeq;
+    const int slot = (int)(seq & (SLOTS - 1));
+    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->topk[slot]);
+    for (int idx = t; idx < packedCount; idx += 256) {
+        FastllmTP2HostStoreWt(dst + idx, src[idx]);
+    }
+    __syncthreads();
+    if (t == 0) {
+        __threadfence_system();
+        FastllmTP2StoreReleaseSystem(&hostBuf->peerDone[slot].value, seq);
+    }
+}
+
+__global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
+        uint4 * __restrict__ dst, int packedCount,
+        FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
+        uint32_t * __restrict__ seqPtr) {
+    constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
+    const int t = threadIdx.x;
+    __shared__ uint32_t sSeq;
+    if (t == 0) {
+        const uint32_t seq = (*seqPtr) + 1u;
+        *seqPtr = seq;
+        sSeq = seq;
+        const int slot = (int)(seq & (SLOTS - 1));
+        while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[slot].value) - seq) < 0) {}
+    }
+    __syncthreads();
+    const uint32_t seq = sSeq;
+    const int slot = (int)(seq & (SLOTS - 1));
+    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->topk[slot]);
+    for (int idx = t; idx < packedCount; idx += 256) {
+        dst[idx] = FastllmTP2HostLoadCv(src + idx);
+    }
+    __syncthreads();
+    if (t == 0) {
+        FastllmTP2StoreReleaseSystem(&hostBuf->rootConsumed[slot].value, seq);
+    }
+}
+} // namespace
+
+bool FastllmInitTP2DraftHead(int dev0, int dev1) {
+    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) return false;
+    FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
+    std::lock_guard<std::mutex> guard(state.initMutex);
+    if (state.initialized) {
+        return state.available && state.devices[0] == dev0 && state.devices[1] == dev1;
+    }
+    int devs[2] = {dev0, dev1};
+    for (int r = 0; r < 2; ++r) {
+        int canMap = 0;
+        if (cudaDeviceGetAttribute(&canMap, cudaDevAttrCanMapHostMemory, devs[r]) != cudaSuccess || !canMap) {
+            cudaGetLastError();
+            state.initialized = true;
+            return false;
+        }
+    }
+    int oldDevice = 0;
+    cudaGetDevice(&oldDevice);
+    cudaSetDevice(dev0);
+    void *raw = nullptr;
+    if (cudaHostAlloc(&raw, sizeof(FastllmTP2DraftHeadBuffer),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !raw) {
+        cudaGetLastError();
+        cudaSetDevice(oldDevice);
+        state.initialized = true;
+        return false;
+    }
+    std::memset(raw, 0, sizeof(FastllmTP2DraftHeadBuffer));
+    state.hostBuf = static_cast<FastllmTP2DraftHeadBuffer *>(raw);
+    bool ok = true;
+    for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(devs[r]);
+        void *dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, state.hostBuf, 0) != cudaSuccess || !dptr) {
+            ok = false; break;
+        }
+        state.devBuf[r] = static_cast<FastllmTP2DraftHeadBuffer *>(dptr);
+    }
+    if (ok) {
+        cudaSetDevice(dev0);
+        ok = (cudaMalloc(&state.rootSendSeq, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&state.rootRecvSeq, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.rootSendSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.rootRecvSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess);
+    }
+    if (ok) {
+        cudaSetDevice(dev1);
+        ok = (cudaMalloc(&state.peerLoadSeq, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&state.peerPubSeq, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.peerLoadSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.peerPubSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess);
+    }
+    if (!ok) {
+        cudaGetLastError();
+        cudaSetDevice(dev0);
+        if (state.rootSendSeq) cudaFree(state.rootSendSeq);
+        if (state.rootRecvSeq) cudaFree(state.rootRecvSeq);
+        cudaSetDevice(dev1);
+        if (state.peerLoadSeq) cudaFree(state.peerLoadSeq);
+        if (state.peerPubSeq) cudaFree(state.peerPubSeq);
+        cudaFreeHost(state.hostBuf);
+        state.rootSendSeq = state.rootRecvSeq = state.peerLoadSeq = state.peerPubSeq = nullptr;
+        state.hostBuf = nullptr;
+        state.devBuf[0] = state.devBuf[1] = nullptr;
+        cudaSetDevice(oldDevice);
+        state.initialized = true;
+        return false;
+    }
+    cudaSetDevice(oldDevice);
+    state.devices[0] = dev0;
+    state.devices[1] = dev1;
+    state.available = true;
+    state.initialized = true;
+    return true;
+}
+
+bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes) {
+    FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
+    if (!state.available || !hiddenFp16 || bytes == 0 ||
+        bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)hiddenFp16 & 15) != 0) return false;
+    FastllmTP2DraftHeadSendKernel<<<1, 512, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(hiddenFp16), (int)(bytes >> 4),
+        state.devBuf[0], state.rootSendSeq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes) {
+    FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
+    if (!state.available || !packedDst || bytes == 0 ||
+        bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)packedDst & 15) != 0) return false;
+    FastllmTP2DraftHeadRecvKernel<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<uint4 *>(packedDst), (int)(bytes >> 4),
+        state.devBuf[0], state.rootRecvSeq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes) {
+    FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
+    if (!state.available || !hiddenDst || bytes == 0 ||
+        bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)hiddenDst & 15) != 0) return false;
+    FastllmTP2DraftHeadPeerWaitLoadKernel<<<1, 512, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<uint4 *>(hiddenDst), (int)(bytes >> 4),
+        state.devBuf[1], state.peerLoadSeq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes) {
+    FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
+    if (!state.available || !packedSrc || bytes == 0 ||
+        bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
+        ((uintptr_t)packedSrc & 15) != 0) return false;
+    FastllmTP2DraftHeadPeerPublishKernel<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(packedSrc), (int)(bytes >> 4),
+        state.devBuf[1], state.peerPubSeq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+#else
+// Mapped-host signalling uses NVIDIA PTX. Other backends retain their normal collectives and draft head.
+bool FastllmTryTP2HostAllReduce(void *, void *, int, int, int) { return false; }
+bool FastllmInitTP2DraftHead(int, int) { return false; }
+bool FastllmTP2DraftHeadSend(const void *, size_t) { return false; }
+bool FastllmTP2DraftHeadRecv(void *, size_t) { return false; }
+bool FastllmTP2DraftHeadPeerWaitLoad(void *, size_t) { return false; }
+bool FastllmTP2DraftHeadPeerPublish(const void *, size_t) { return false; }
+#endif
+
+void FastllmWarmTP2P2PAllReduce() {
+    if (!FastllmCudaGetNcclForceSync()) {
+        FastllmInitTP2P2PState(FastllmGetTP2P2PState());
+    }
+#ifndef USE_ROCM
+    FastllmInitTP2HostState(FastllmGetTP2HostState());
+#endif
+}
+
+bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
+                             int dataType, int deviceId) {
+    if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
+        (dataType != fastllm::DataType::FLOAT16 &&
+         dataType != fastllm::DataType::BFLOAT16 &&
+         dataType != fastllm::DataType::FLOAT32) ||
+        FastllmCudaGetNcclForceSync()) return false;
+    const size_t bytes = (size_t)count *
+        (dataType == fastllm::DataType::FLOAT32 ? sizeof(float) : sizeof(uint16_t));
+    const bool twoSlices = bytes > FASTLLM_TP2_P2P_MAX_BYTES;
+    if (bytes % 16 || (twoSlices && (dataType != fastllm::FLOAT32 ||
+        bytes > 2 * FASTLLM_TP2_P2P_MAX_BYTES || bytes % 32))) return false;
+    cudaSetDevice(deviceId);
+    // Graph-enabled models also submit eager prefixes and draft work. Only
+    // actual capture must avoid the host pointer/sequence protocol.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    FastllmTP2P2PState &state = FastllmGetTP2P2PState();
+    if (!FastllmInitTP2P2PState(state)) return false;
+    // State belongs to its original device pair. A later model/communicator
+    // must not reuse its peer signals with a different rank mapping.
+    for (int r = 0; r < 2; ++r) {
+        auto it = g_ncclRanks.find(state.devices[r]);
+        if (it == g_ncclRanks.end() || it->second != r) return false;
+    }
+    auto rankIt = g_ncclRanks.find(deviceId);
+    if (rankIt == g_ncclRanks.end()) return false;
+    const int rank = rankIt->second;
+    if (twoSlices && !state.twoSliceFp32) return false;
+    // Reuse the small collective's immutable staging area on SM120 PCIe
+    // pairs. Both halves are aligned and execute in order on the rank stream.
+    const int slice = twoSlices ? count / 2 : count;
+    const size_t sliceBytes = twoSlices ? bytes / 2 : bytes;
+    if (!FastllmSubmitTP2P2PSumSlice(data, dest, slice, sliceBytes, dataType, deviceId, state, rank))
+        return false;
+    if (twoSlices) {
+        auto *src = static_cast<char *>(data) + sliceBytes;
+        auto *dst = static_cast<char *>(dest) + sliceBytes;
+        if (!FastllmSubmitTP2P2PSumSlice(src, dst, slice, sliceBytes, dataType, deviceId, state, rank))
+            FastllmNcclAllReduceNoCustom(src, dst, slice, dataType, deviceId);
     }
     return true;
 }
@@ -3531,11 +4209,14 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count,
     return true;
 }
 
+int FastllmNcclDeviceRank(int deviceId) {
+    const auto it = g_ncclRanks.find(deviceId);
+    return it == g_ncclRanks.end() ? -1 : it->second;
+}
+
 static int FastllmNcclRootRank(int root) {
-    auto rootRankIt = g_ncclRanks.find(root);
-    if (rootRankIt != g_ncclRanks.end()) {
-        return rootRankIt->second;
-    }
+    const int rank = FastllmNcclDeviceRank(root);
+    if (rank >= 0) return rank;
     return (root >= 0 && root < g_ncclWorldSize) ? root : -1;
 }
 
@@ -3607,6 +4288,11 @@ void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, i
         FastllmCudaSetThreadError();
         return;
     }
+#ifndef USE_ROCM
+    if (FastllmTryTP2HostBroadcast(send, recv, count, dataType, rootRank, deviceId)) {
+        return;
+    }
+#endif
 
     // Eager ranks must finish preparing and submitting the same collective
     // before one enters a new cuBLAS kernel/module. Otherwise lazy CUDA driver
@@ -3662,9 +4348,371 @@ void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int dev
 }
 
 // 功能：将所有卡上的 data 数据进行 Sum 求和，结果保存在 dest 中 (支持 in-place，即 data == dest)
+#ifndef USE_ROCM
+namespace {
+
+template <typename T>
+__global__ void FastllmTp2DmaAddKernel(T * __restrict__ dst,
+                                       const T * __restrict__ srcA,
+                                       const T * __restrict__ srcB,
+                                       size_t count) {
+    constexpr int kElemsPerVec = 16 / sizeof(T);
+    const size_t vecCount = count / kElemsPerVec;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    auto *dst4 = reinterpret_cast<uint4 *>(dst);
+    const auto *a4 = reinterpret_cast<const uint4 *>(srcA);
+    const auto *b4 = reinterpret_cast<const uint4 *>(srcB);
+    for (size_t i = idx; i < vecCount; i += stride) {
+        const uint4 va = a4[i];
+        const uint4 vb = b4[i];
+        uint4 vo;
+        if constexpr (std::is_same_v<T, half>) {
+            auto add2 = [](unsigned x, unsigned y) -> unsigned {
+                __half2 hx = *reinterpret_cast<const __half2 *>(&x);
+                __half2 hy = *reinterpret_cast<const __half2 *>(&y);
+                __half2 hr = __hadd2(hx, hy);
+                return *reinterpret_cast<const unsigned *>(&hr);
+            };
+            vo.x = add2(va.x, vb.x);
+            vo.y = add2(va.y, vb.y);
+            vo.z = add2(va.z, vb.z);
+            vo.w = add2(va.w, vb.w);
+        } else {
+            auto add2 = [](unsigned x, unsigned y) -> unsigned {
+                __nv_bfloat162 hx = *reinterpret_cast<const __nv_bfloat162 *>(&x);
+                __nv_bfloat162 hy = *reinterpret_cast<const __nv_bfloat162 *>(&y);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                __nv_bfloat162 hr = __hadd2(hx, hy);
+#else
+                float2 fx = __bfloat1622float2(hx);
+                float2 fy = __bfloat1622float2(hy);
+                __nv_bfloat162 hr = __floats2bfloat162_rn(fx.x + fy.x, fx.y + fy.y);
+#endif
+                return *reinterpret_cast<const unsigned *>(&hr);
+            };
+            vo.x = add2(va.x, vb.x);
+            vo.y = add2(va.y, vb.y);
+            vo.z = add2(va.z, vb.z);
+            vo.w = add2(va.w, vb.w);
+        }
+        dst4[i] = vo;
+    }
+}
+
+struct FastllmTp2SpinBarrier {
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<int> arrived{0};
+
+    void Reset() {
+        arrived.store(0, std::memory_order_relaxed);
+        epoch.store(0, std::memory_order_relaxed);
+    }
+
+    void Wait() {
+        const uint64_t e = epoch.load(std::memory_order_relaxed);
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) == 1) {
+            arrived.store(0, std::memory_order_relaxed);
+            epoch.store(e + 1, std::memory_order_release);
+        } else {
+            int spins = 0;
+            while (epoch.load(std::memory_order_acquire) == e) {
+                if (++spins > 512) {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
+            }
+        }
+    }
+};
+
+struct FastllmTp2DmaArState {
+    static constexpr int kSlots = 8;
+    static constexpr size_t kStageBytes = 16ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxStripeElems = (2ULL * kStageBytes) / 2ULL;
+
+    std::mutex initMutex;
+    std::atomic<bool> ready{false};
+    uint64_t ncclGen = 0;
+    int devices[2] = {-1, -1};
+    cudaStream_t copyStream[2] = {nullptr, nullptr};
+    void *stageBuf[2] = {nullptr, nullptr};
+    cudaEvent_t evReady[2][kSlots] = {};
+    cudaEvent_t evCopy[2][kSlots] = {};
+    cudaEvent_t evAdd[2][kSlots] = {};
+    cudaEvent_t evDone[2][kSlots] = {};
+
+    FastllmTp2SpinBarrier barrier;
+    void *reqData[2] = {nullptr, nullptr};
+    void *reqDest[2] = {nullptr, nullptr};
+    int reqCount[2] = {0, 0};
+    int reqType[2] = {-1, -1};
+    bool reqOk[2] = {false, false};
+    uint32_t seq[2] = {0, 0};
+};
+
+FastllmTp2DmaArState &GetTp2DmaArState() {
+    static FastllmTp2DmaArState state;
+    return state;
+}
+
+size_t Tp2DmaArMinBytes() {
+    constexpr size_t minBytes = 4ULL << 20;
+    return minBytes;
+}
+
+} // namespace
+
+static void FastllmTp2DmaArReset() {
+    auto &st = GetTp2DmaArState();
+    std::lock_guard<std::mutex> lock(st.initMutex);
+    st.ready.store(false, std::memory_order_release);
+    int origDev = 0;
+    cudaGetDevice(&origDev);
+    for (int r = 0; r < 2; ++r) {
+        if (st.devices[r] >= 0) {
+            cudaSetDevice(st.devices[r]);
+            if (st.copyStream[r]) {
+                cudaStreamSynchronize(st.copyStream[r]);
+                cudaStreamDestroy(st.copyStream[r]);
+                st.copyStream[r] = nullptr;
+            }
+            for (int s = 0; s < FastllmTp2DmaArState::kSlots; ++s) {
+                if (st.evReady[r][s]) { cudaEventDestroy(st.evReady[r][s]); st.evReady[r][s] = nullptr; }
+                if (st.evCopy[r][s]) { cudaEventDestroy(st.evCopy[r][s]); st.evCopy[r][s] = nullptr; }
+                if (st.evAdd[r][s]) { cudaEventDestroy(st.evAdd[r][s]); st.evAdd[r][s] = nullptr; }
+                if (st.evDone[r][s]) { cudaEventDestroy(st.evDone[r][s]); st.evDone[r][s] = nullptr; }
+            }
+            if (st.stageBuf[r]) {
+                cudaFree(st.stageBuf[r]);
+                st.stageBuf[r] = nullptr;
+            }
+            st.devices[r] = -1;
+        }
+        st.seq[r] = 0;
+    }
+    st.ncclGen = 0;
+    st.barrier.Reset();
+    cudaSetDevice(origDev);
+}
+
+void fastllm::qwen4::PrepareLargePeerReduction(const std::vector<int> &devices) {
+    if (devices.size() != 2) return;
+    auto &st = GetTp2DmaArState();
+    std::lock_guard<std::mutex> lock(st.initMutex);
+    const uint64_t gen = FastllmGetNcclGeneration();
+    if (st.ready.load(std::memory_order_acquire) &&
+        st.ncclGen == gen &&
+        st.devices[0] == devices[0] && st.devices[1] == devices[1]) {
+        return;
+    }
+    int origDev = 0;
+    cudaGetDevice(&origDev);
+    for (int device : devices) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+            major != 12 || minor != 0) return;
+    }
+    int can01 = 0, can10 = 0;
+    if (cudaDeviceCanAccessPeer(&can01, devices[0], devices[1]) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can10, devices[1], devices[0]) != cudaSuccess ||
+        !can01 || !can10) {
+        cudaGetLastError();
+        cudaSetDevice(origDev);
+        return;
+    }
+    bool ok = true;
+    for (int r = 0; r < 2 && ok; ++r) {
+        const int dev = devices[r], peer = devices[1 - r];
+        if (cudaSetDevice(dev) != cudaSuccess) { ok = false; break; }
+        cudaError_t p2pErr = cudaDeviceEnablePeerAccess(peer, 0);
+        if (p2pErr != cudaSuccess && p2pErr != cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            ok = false;
+            break;
+        }
+        cudaGetLastError();
+        if (cudaStreamCreateWithFlags(&st.copyStream[r], cudaStreamNonBlocking) != cudaSuccess) { ok = false; break; }
+        if (cudaMalloc(&st.stageBuf[r], FastllmTp2DmaArState::kStageBytes) != cudaSuccess) { ok = false; break; }
+        for (int s = 0; s < FastllmTp2DmaArState::kSlots && ok; ++s) {
+            if (cudaEventCreateWithFlags(&st.evReady[r][s], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&st.evCopy[r][s], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&st.evAdd[r][s], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&st.evDone[r][s], cudaEventDisableTiming) != cudaSuccess) {
+                ok = false;
+            }
+        }
+        st.devices[r] = dev;
+        st.seq[r] = 0;
+    }
+    cudaSetDevice(origDev);
+    if (!ok) {
+        cudaGetLastError();
+        for (int r = 0; r < 2; ++r) {
+            if (st.devices[r] >= 0) {
+                cudaSetDevice(st.devices[r]);
+                if (st.copyStream[r]) { cudaStreamDestroy(st.copyStream[r]); st.copyStream[r] = nullptr; }
+                for (int s = 0; s < FastllmTp2DmaArState::kSlots; ++s) {
+                    if (st.evReady[r][s]) { cudaEventDestroy(st.evReady[r][s]); st.evReady[r][s] = nullptr; }
+                    if (st.evCopy[r][s]) { cudaEventDestroy(st.evCopy[r][s]); st.evCopy[r][s] = nullptr; }
+                    if (st.evAdd[r][s]) { cudaEventDestroy(st.evAdd[r][s]); st.evAdd[r][s] = nullptr; }
+                    if (st.evDone[r][s]) { cudaEventDestroy(st.evDone[r][s]); st.evDone[r][s] = nullptr; }
+                }
+                if (st.stageBuf[r]) { cudaFree(st.stageBuf[r]); st.stageBuf[r] = nullptr; }
+                st.devices[r] = -1;
+            }
+        }
+        cudaSetDevice(origDev);
+        return;
+    }
+    st.ncclGen = gen;
+    st.barrier.Reset();
+    st.ready.store(true, std::memory_order_release);
+    std::fprintf(stderr,
+        "[FastLLM] TP=2 DMA P2P AllReduce ready (GPU %d <-> GPU %d, stage=16 MiB, min=%zu MiB).\n",
+        devices[0], devices[1], Tp2DmaArMinBytes() / (1024 * 1024));
+}
+
+bool fastllm::qwen4::TryLargePeerReduction(void *data, void *dest, int count,
+                                      int dataType, int deviceId) {
+    if (g_ncclWorldSize != 2) return false;
+    if (dataType != fastllm::DataType::FLOAT16 && dataType != fastllm::DataType::BFLOAT16) return false;
+    const size_t totalElems = (size_t)count;
+    const size_t totalBytes = totalElems * 2;
+    if (totalBytes < Tp2DmaArMinBytes() || (totalElems & 15) != 0) return false;
+
+    auto &st = GetTp2DmaArState();
+    if (!st.ready.load(std::memory_order_acquire) ||
+        st.ncclGen != FastllmGetNcclGeneration()) {
+        return false;
+    }
+    const int rank = (deviceId == st.devices[0]) ? 0 : (deviceId == st.devices[1] ? 1 : -1);
+    if (rank < 0) return false;
+
+    const cudaStream_t computeStream = cudaStreamPerThread;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(computeStream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        cudaGetLastError();
+        return false;
+    }
+
+    const bool alignedOk = ((reinterpret_cast<uintptr_t>(data) & 15) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(dest) & 15) == 0);
+    st.reqData[rank] = data;
+    st.reqDest[rank] = dest;
+    st.reqCount[rank] = count;
+    st.reqType[rank] = dataType;
+    st.reqOk[rank] = alignedOk;
+    const int slot0 = (int)(st.seq[rank] & (FastllmTp2DmaArState::kSlots - 1));
+    if (alignedOk) {
+        cudaEventRecord(st.evReady[rank][slot0], computeStream);
+    }
+
+    st.barrier.Wait();
+    const bool allOk = st.reqOk[0] && st.reqOk[1] &&
+                       st.reqCount[0] == st.reqCount[1] &&
+                       st.reqType[0] == st.reqType[1];
+    if (!allOk) {
+        st.barrier.Wait();
+        return false;
+    }
+
+    const int dev0 = st.devices[0], dev1 = st.devices[1];
+    const char *data0 = static_cast<const char *>(st.reqData[0]);
+    const char *data1 = static_cast<const char *>(st.reqData[1]);
+    char *dest0 = static_cast<char *>(st.reqDest[0]);
+    char *dest1 = static_cast<char *>(st.reqDest[1]);
+
+    size_t stripeIdx = 0;
+    for (size_t off = 0; off < totalElems; off += FastllmTp2DmaArState::kMaxStripeElems, ++stripeIdx) {
+        const size_t stripeElems = std::min(FastllmTp2DmaArState::kMaxStripeElems, totalElems - off);
+        const size_t lowerElems = (stripeElems / 2) & ~size_t(7);
+        const size_t upperElems = stripeElems - lowerElems;
+        const size_t offBytes = off * 2;
+        const size_t lowerBytes = lowerElems * 2;
+        const size_t upperBytes = upperElems * 2;
+        const int s = (int)((st.seq[rank] + stripeIdx) & (FastllmTp2DmaArState::kSlots - 1));
+
+        if (stripeIdx > 0) {
+            cudaEventRecord(st.evReady[rank][s], computeStream);
+        }
+        if (rank == 0) {
+            cudaStreamWaitEvent(st.copyStream[0], st.evReady[0][s], 0);
+            cudaMemcpyPeerAsync(st.stageBuf[1], dev1, data0 + offBytes + lowerBytes, dev0,
+                                upperBytes, st.copyStream[0]);
+            cudaEventRecord(st.evCopy[0][s], st.copyStream[0]);
+        } else {
+            cudaStreamWaitEvent(st.copyStream[1], st.evReady[1][s], 0);
+            cudaMemcpyPeerAsync(st.stageBuf[0], dev0, data1 + offBytes, dev1,
+                                lowerBytes, st.copyStream[1]);
+            cudaEventRecord(st.evCopy[1][s], st.copyStream[1]);
+        }
+
+        st.barrier.Wait();
+
+        if (rank == 0) {
+            cudaStreamWaitEvent(computeStream, st.evCopy[1][s], 0);
+            const int blocks = (int)std::min<size_t>(512, ((lowerElems / 8) + 255) / 256);
+            if (dataType == fastllm::DataType::FLOAT16) {
+                FastllmTp2DmaAddKernel<half><<<blocks, 256, 0, computeStream>>>(
+                    reinterpret_cast<half *>(dest0 + offBytes),
+                    reinterpret_cast<const half *>(data0 + offBytes),
+                    reinterpret_cast<const half *>(st.stageBuf[0]), lowerElems);
+            } else {
+                FastllmTp2DmaAddKernel<__nv_bfloat16><<<blocks, 256, 0, computeStream>>>(
+                    reinterpret_cast<__nv_bfloat16 *>(dest0 + offBytes),
+                    reinterpret_cast<const __nv_bfloat16 *>(data0 + offBytes),
+                    reinterpret_cast<const __nv_bfloat16 *>(st.stageBuf[0]), lowerElems);
+            }
+            cudaEventRecord(st.evAdd[0][s], computeStream);
+            cudaStreamWaitEvent(st.copyStream[0], st.evAdd[0][s], 0);
+            cudaStreamWaitEvent(st.copyStream[0], st.evCopy[1][s], 0);
+            cudaMemcpyPeerAsync(dest1 + offBytes, dev1, dest0 + offBytes, dev0,
+                                lowerBytes, st.copyStream[0]);
+            cudaEventRecord(st.evDone[0][s], st.copyStream[0]);
+        } else {
+            cudaStreamWaitEvent(computeStream, st.evCopy[0][s], 0);
+            const int blocks = (int)std::min<size_t>(512, ((upperElems / 8) + 255) / 256);
+            if (dataType == fastllm::DataType::FLOAT16) {
+                FastllmTp2DmaAddKernel<half><<<blocks, 256, 0, computeStream>>>(
+                    reinterpret_cast<half *>(dest1 + offBytes + lowerBytes),
+                    reinterpret_cast<const half *>(data1 + offBytes + lowerBytes),
+                    reinterpret_cast<const half *>(st.stageBuf[1]), upperElems);
+            } else {
+                FastllmTp2DmaAddKernel<__nv_bfloat16><<<blocks, 256, 0, computeStream>>>(
+                    reinterpret_cast<__nv_bfloat16 *>(dest1 + offBytes + lowerBytes),
+                    reinterpret_cast<const __nv_bfloat16 *>(data1 + offBytes + lowerBytes),
+                    reinterpret_cast<const __nv_bfloat16 *>(st.stageBuf[1]), upperElems);
+            }
+            cudaEventRecord(st.evAdd[1][s], computeStream);
+            cudaStreamWaitEvent(st.copyStream[1], st.evAdd[1][s], 0);
+            cudaStreamWaitEvent(st.copyStream[1], st.evCopy[0][s], 0);
+            cudaMemcpyPeerAsync(dest0 + offBytes + lowerBytes, dev0,
+                                dest1 + offBytes + lowerBytes, dev1,
+                                upperBytes, st.copyStream[1]);
+            cudaEventRecord(st.evDone[1][s], st.copyStream[1]);
+        }
+
+        st.barrier.Wait();
+
+        cudaStreamWaitEvent(computeStream, st.evDone[0][s], 0);
+        cudaStreamWaitEvent(computeStream, st.evDone[1][s], 0);
+    }
+    st.seq[rank] += (uint32_t)stripeIdx;
+
+    if (FastllmNcclPostSyncEnabled(computeStream)) {
+        cudaError_t syncState = cudaStreamSynchronize(computeStream);
+        checkCudaErrors("Error: CUDA error when synchronizing TP=2 DMA allreduce!", syncState);
+    }
+    return true;
+}
+#endif
+
 static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
                                     int dataType, int deviceId,
-                                    bool allowCustomAllReduce, int hostSpinMicroseconds = 0) {
+                                    bool allowCustomAllReduce, int hostSpinMicroseconds = 0,
+                                    cudaStream_t stream = cudaStreamPerThread) {
     if (data == nullptr || dest == nullptr || count <= 0) {
         return;
     }
@@ -3697,6 +4745,7 @@ static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
         return;
     }
 
+
     // 2. 映射数据类型 (Fastllm DataType -> NCCL type)
     ncclDataType_t ncclType = ncclFloat; 
     if (dataType == fastllm::DataType::FLOAT16) {
@@ -3717,7 +4766,6 @@ static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
 
     // 3. 执行 AllReduce
     // op: ncclSum (求和)
-    cudaStream_t stream = cudaStreamPerThread;
     auto *rendezvous = g_ncclSubmitRendezvous.get();
     int rank = -1;
     if (rendezvous != nullptr) {
@@ -3810,6 +4858,10 @@ void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int d
 void FastllmNcclAllReduceNoCustom(void* data, void* dest, int count,
                                   int dataType, int deviceId) {
     FastllmNcclAllReduceImpl(data, dest, count, dataType, deviceId, false);
+}
+
+void FastllmNcclAllReduceInPlaceOnStream(void *data, int count, int dataType, int deviceId, void *stream) {
+    FastllmNcclAllReduceImpl(data, data, count, dataType, deviceId, false, 0, static_cast<cudaStream_t>(stream));
 }
 
 void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count,

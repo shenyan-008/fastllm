@@ -363,6 +363,83 @@ __device__ void FastllmPagedCublasSoftmaxCausalFunc(half *input, half *output, i
         }
         return;
     }
+    if constexpr (THREAD_PER_BLOCK == 256) {
+        if ((totalChannels & 7) == 0 && totalChannels <= 2048 &&
+            ((uintptr_t(input) | uintptr_t(output)) & 15u) == 0u) {
+            const int numVecs = totalChannels >> 3;
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int baseCol = tid << 3;
+            float vals[8];
+            float localMax = -1e10f;
+            if (tid < numVecs) {
+                if (baseCol < visible) {
+                    const uint4 iv = reinterpret_cast<const uint4 *>(input)[tid];
+                    const half2 *ih = reinterpret_cast<const half2 *>(&iv);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float2 f = __half22float2(ih[k]);
+                        const int c0 = baseCol + 2 * k;
+                        vals[2 * k + 0] = (c0 < visible) ? f.x : -1e10f;
+                        vals[2 * k + 1] = (c0 + 1 < visible) ? f.y : -1e10f;
+                        if (c0 < visible) localMax = fmaxf(localMax, f.x);
+                        if (c0 + 1 < visible) localMax = fmaxf(localMax, f.y);
+                    }
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, o));
+            if (lane == 0) sdata[warp] = localMax;
+            __syncthreads();
+            float maxV = (lane < 8) ? sdata[lane] : -1e10f;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) maxV = fmaxf(maxV, __shfl_xor_sync(0xffffffffu, maxV, o));
+            if (tid == 0) sdata[0] = fmaxf(maxp[0], maxV);
+            __syncthreads();
+            maxV = sdata[0];
+
+            constexpr float LOG2E = 1.4426950408889634f;
+            const float maxLog2 = maxV * LOG2E;
+            float localSum = 0.0f;
+            if (tid < numVecs && baseCol < visible) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float e = (baseCol + k < visible) ? exp2f(vals[k] * LOG2E - maxLog2) : 0.0f;
+                    vals[k] = e;
+                    localSum += e;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) localSum += __shfl_xor_sync(0xffffffffu, localSum, o);
+            if (lane == 0) sdata[warp] = localSum;
+            __syncthreads();
+            float sumV = (lane < 8) ? sdata[lane] : 0.0f;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sumV += __shfl_xor_sync(0xffffffffu, sumV, o);
+            if (tid == 0) {
+                if (fabsf(sumV) < 1e-6f) sumV = 0.0001f;
+                sump[0] = sump[0] * expf(maxp[0] - maxV) + sumV;
+                sdata[0] = sump[0];
+                maxp[0] = maxV;
+            }
+            __syncthreads();
+            const float invSum = 1.0f / sdata[0];
+            if (tid < numVecs) {
+                if (baseCol < visible) {
+                    uint4 ov;
+                    half2 *oh = reinterpret_cast<half2 *>(&ov);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        oh[k] = __floats2half2_rn(vals[2 * k + 0] * invSum, vals[2 * k + 1] * invSum);
+                    }
+                    reinterpret_cast<uint4 *>(output)[tid] = ov;
+                } else {
+                    reinterpret_cast<uint4 *>(output)[tid] = make_uint4(0, 0, 0, 0);
+                }
+            }
+            return;
+        }
+    }
     float maxValue = -1e10f;
     for (int i = tid; i < visible; i += THREAD_PER_BLOCK) {
         maxValue = max(maxValue, (float)input[i]);
@@ -2026,7 +2103,7 @@ FastllmPagedAttentionSplitGQAKernel(
 static const int FASTLLM_PAGED_SM70_GQA_D256_SUBGROUP = 3;
 static const int FASTLLM_PAGED_SM70_GQA_D256_WARPS = 4;
 
-template <typename QType, typename KVType, bool SmallT = false>
+template <typename QType, typename KVType, bool SmallT = false, bool BatchedVerify = false>
 __global__ void __launch_bounds__(128, 4)
 FastllmPagedAttentionSplitSm70GqaD256Kernel(
     const QType *qd,
@@ -2038,7 +2115,7 @@ FastllmPagedAttentionSplitSm70GqaD256Kernel(
     const int32_t *pageIndexs,
     const int32_t *lastPageLens,
     int H, int group, int numKvHeads, int pageLen,
-    int q_stride_h, int q_stride_n, float scale, int S) {
+    int q_stride_h, int q_stride_n, float scale, int S, QType *directOutput = nullptr, int requests = 1) {
     constexpr int kHeadDim = 256;
     constexpr int kSubgroup = FASTLLM_PAGED_SM70_GQA_D256_SUBGROUP;
     constexpr int kWarps = FASTLLM_PAGED_SM70_GQA_D256_WARPS;
@@ -2048,6 +2125,19 @@ FastllmPagedAttentionSplitSm70GqaD256Kernel(
     // Keep the original decode instantiation and its arithmetic unchanged.
     int b = SmallT ? 0 : blockIdx.x;
     int queryOffset = SmallT ? blockIdx.x : 0;
+    if constexpr (BatchedVerify) {
+        // One CTA owns a packed query row. The prefix sums can change on
+        // every replay, including ragged batches and requests with zero rows.
+        const int token = qSizes[0] + blockIdx.x;
+        if (token >= qSizes[requests]) return;
+        int hi = requests;
+        while (b + 1 < hi) {
+            int mid = b + (hi - b) / 2;
+            if (qSizes[mid] <= token) b = mid;
+            else hi = mid;
+        }
+        queryOffset = token - qSizes[b];
+    }
     int scratchRow = blockIdx.x;
     int packedGroup = blockIdx.y;
     int split = blockIdx.z;
@@ -2082,6 +2172,12 @@ FastllmPagedAttentionSplitSm70GqaD256Kernel(
     if (qoLen <= 0 || numPages <= 0 || kvLen <= 0 || kvStart >= kvEnd) {
         for (int g = 0; g < kSubgroup; g++) {
             int h = firstQHead + g;
+            if constexpr (BatchedVerify) {
+                for (int d = tid; d < kHeadDim; d += blockDim.x)
+                    directOutput[(size_t(tokenStart + queryOffset) * H + h) * kHeadDim + d] =
+                        FastllmAttentionFloatToValue<QType>(0.f);
+                continue;
+            }
             float *slot = scratch + ((size_t)(scratchRow * H + h) * S + split) * headDimPlus;
             for (int d = tid; d < kHeadDim; d += blockDim.x) {
                 slot[d] = 0.0f;
@@ -2219,7 +2315,9 @@ FastllmPagedAttentionSplitSm70GqaD256Kernel(
     #pragma unroll
     for (int g = 0; g < kSubgroup; g++) {
         int h = firstQHead + g;
-        float *slot = scratch + ((size_t)(scratchRow * H + h) * S + split) * headDimPlus;
+        float *slot = nullptr;
+        if constexpr (!BatchedVerify)
+            slot = scratch + ((size_t)(scratchRow * H + h) * S + split) * headDimPlus;
         float M = -1e30f;
         #pragma unroll
         for (int w = 0; w < kWarps; w++) {
@@ -2237,9 +2335,13 @@ FastllmPagedAttentionSplitSm70GqaD256Kernel(
                 value += sAcc[(g * kWarps + w) * kHeadDim + d] *
                          exp2f(sM[g * kWarps + w] - M);
             }
-            slot[d] = value;
+            if constexpr (BatchedVerify)
+                directOutput[(size_t(token) * H + h) * kHeadDim + d] =
+                    FastllmAttentionFloatToValue<QType>(L > 0.f ? value / L : 0.f);
+            else
+                slot[d] = value;
         }
-        if (tid == 0) {
+        if (!BatchedVerify && tid == 0) {
             slot[kHeadDim] = M;
             slot[kHeadDim + 1] = L;
         }
@@ -3260,11 +3362,11 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     }
     // Small verification batches are not prefill. Reuse each paged KV load
     // across three GQA heads and fuse QK, causal softmax and PV in a split
-    // kernel, followed by the existing merge. Device metadata stays on GPU.
+    // kernel. With multiple requests, each CTA finishes its own rows directly.
     const char *smallTFlag = std::getenv("FASTLLM_PAGED_SM70_SMALL_T");
     if ((!smallTFlag || (std::strcmp(smallTFlag, "0") && std::strcmp(smallTFlag, "false"))) &&
-        batch_size == 1 && group == 6 && q.dims.size() == 3 &&
-        q.dims[1] >= 2 && q.dims[1] <= 8 && q.dims[2] == 256 &&
+        group == 6 && q.dims.size() == 3 &&
+        q.dims[1] > int(batch_size) && q.dims[1] <= 8LL * batch_size && q.dims[2] == 256 &&
         kCaches.dims.size() == 3 && kCaches.dims[1] <= 4096 &&
         q.dataType == fastllm::DataType::FLOAT16 && output.dataType == q.dataType &&
         kCaches.pagedKVCacheData && vCaches.pagedKVCacheData &&
@@ -3276,6 +3378,20 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         kCaches.pageLen > 0 && kCaches.pageLen == vCaches.pageLen &&
         q.dims[0] == group * kCaches.dims[0] && FastllmCudaRuntimeArch() == 70) {
         const int T = q.dims[1], H = q.dims[0], kvHeads = kCaches.dims[0];
+        const int qStrideH = q.strides.size() >= 1 ? q.strides[0] : T * 256;
+        const int qStrideT = q.strides.size() >= 2 ? q.strides[1] : 256;
+        if (batch_size > 1) {
+            FastllmPagedAttentionSplitSm70GqaD256Kernel<half, half, true, true>
+                <<<dim3(T, kvHeads * 2), 128>>>(
+                    (half*)q.cudaData, (half*)kCaches.pagedKVCacheData->cudaData,
+                    (half*)vCaches.pagedKVCacheData->cudaData, nullptr,
+                    (int32_t*)qSizes.cudaData, (int32_t*)pageSizes.cudaData,
+                    (int32_t*)pageIndexs.cudaData, (int32_t*)lastPageLens.cudaData,
+                    H, group, kvHeads, kCaches.pageLen, qStrideH, qStrideT, scale, 1,
+                    (half*)output.cudaData, batch_size);
+            output.Resize({T, H, 256});
+            return true;
+        }
         const int S = FastllmChoosePagedSplits(T, kvHeads * 2, FASTLLM_PAGED_SPLIT_TARGET_BLOCKS_GQA);
         int device = -1;
         cudaGetDevice(&device);
@@ -3284,8 +3400,6 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         float *scratch = FastllmGetPagedSplitScratch(device, H, 32, 256, false,
                                                      slots, unusedStats, capturing);
         if (scratch && slots >= size_t(T) * H * S) {
-            const int qStrideH = q.strides.size() >= 1 ? q.strides[0] : T * 256;
-            const int qStrideT = q.strides.size() >= 2 ? q.strides[1] : 256;
             FastllmPagedAttentionSplitSm70GqaD256Kernel<half, half, true>
                 <<<dim3(T, kvHeads * 2, S), 128>>>(
                     (half*)q.cudaData, (half*)kCaches.pagedKVCacheData->cudaData,

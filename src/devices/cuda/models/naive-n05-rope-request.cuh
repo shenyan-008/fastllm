@@ -1,5 +1,16 @@
 // A CTA handles one request or a tile of its query heads. All heads use the same BF16-rounded angles;
 // each multiply, subtraction and final BF16 conversion matches RopeHeadTo.
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+__device__ __forceinline__ uint2 RopePackFp8x8(uint4 value) {
+    const auto *pairs = reinterpret_cast<const __nv_bfloat162 *>(&value);
+    uint2 bytes;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        reinterpret_cast<unsigned short *>(&bytes)[i] =
+            __nv_cvt_float2_to_fp8x2(__bfloat1622float2(pairs[i]), __NV_SATFINITE, __NV_E4M3);
+    return bytes;
+}
+#endif
 template<class Output>
 __device__ __forceinline__ void RotateCachedPair(const BF16 *src, Output dst,
         int d, int rd, const float *cosine, const float *sine) {
@@ -70,7 +81,58 @@ __global__ __launch_bounds__(128) void RequestRope(
         }
     }
     if constexpr (QueryTile) {
-        if (blockIdx.y != 0) return; // Only one CTA writes this row's KV and Indexer fields.
+        // Split V write onto blockIdx.y == 1 (heads >= 32 guarantees gridDim.y >= 4)
+        // so CTA 0 doesn't carry all K + V + Indexer work alone.
+        if (blockIdx.y > 1) return;
+        if (blockIdx.y == 1) {
+            if constexpr (FP4) return;
+            const int *vp = r.pageLen && r.cache ? (const int *)r.cache[3] : r.valuePages;
+            const int physicalV = vp ? vp[row / r.pageLen] * r.pageLen + row % r.pageLen : row;
+            FastllmNaiveKVWriteRow value{r.cache ? (void *)r.cache[1] : r.value, r.fp8};
+            const BF16 *srcV = Packed ? r.qkv + (heads + kvHeads) * dim : r.v;
+            if (!r.fp8 && (((uintptr_t)srcV | (uintptr_t)value.data) & 15) == 0 && (kvHeads * vd) % 8 == 0) {
+                BF16 *dstV = static_cast<BF16 *>(value.data) + (size_t)physicalV * kvHeads * vd;
+                const float scale = (float)valueScale;
+                const int vecs = (kvHeads * vd) / 8;
+                for (int i = t; i < vecs; i += 128) {
+                    const uint4 in = reinterpret_cast<const uint4 *>(srcV)[i];
+                    const auto *b2 = reinterpret_cast<const __nv_bfloat162 *>(&in);
+                    uint4 out;
+                    auto *o2 = reinterpret_cast<__nv_bfloat162 *>(&out);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 f = __bfloat1622float2(b2[k]);
+                        o2[k] = __float22bfloat162_rn(make_float2(f.x * scale, f.y * scale));
+                    }
+                    reinterpret_cast<uint4 *>(dstV)[i] = out;
+                }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+            } else if (r.fp8 && (((uintptr_t)srcV & 15) == 0) && (((uintptr_t)value.data & 7) == 0) &&
+                       (kvHeads * vd) % 8 == 0) {
+                uint2 *dstV = reinterpret_cast<uint2 *>(value.data) + (size_t)physicalV * (kvHeads * vd / 8);
+                const float scale = (float)valueScale;
+                const int vecs = (kvHeads * vd) / 8;
+                for (int i = t; i < vecs; i += 128) {
+                    const uint4 in = reinterpret_cast<const uint4 *>(srcV)[i];
+                    const auto *b2 = reinterpret_cast<const __nv_bfloat162 *>(&in);
+                    uint4 out;
+                    auto *o2 = reinterpret_cast<__nv_bfloat162 *>(&out);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 f = __bfloat1622float2(b2[k]);
+                        o2[k] = __float22bfloat162_rn(make_float2(f.x * scale, f.y * scale));
+                    }
+                    dstV[i] = RopePackFp8x8(out);
+                }
+#endif
+            } else {
+                for (int i = t; i < kvHeads * vd; i += 128) {
+                    (value + (size_t)physicalV * kvHeads * vd)[i] =
+                        __float2bfloat16_rn((float)srcV[i] * (float)valueScale);
+                }
+            }
+            return;
+        }
     }
     const int *kp = r.pageLen && r.cache ? (const int *)r.cache[2] : r.keyPages;
     const int *vp = r.pageLen && r.cache ? (const int *)r.cache[3] : r.valuePages;
@@ -107,15 +169,37 @@ __global__ __launch_bounds__(128) void RequestRope(
             auto dst = key + (size_t)physicalK * keyStride + h * dim;
             RotateCachedPair(src, dst, d, rd, cosine, sine);
         }
-        for (int i = t; i < kvHeads * (dim - rd); i += 128) {
-            const int h = i / (dim - rd), d = rd + i % (dim - rd);
-            const BF16 *src = Packed ? r.qkv + (heads + h) * dim : r.k + h * dim;
-            (key + (size_t)physicalK * keyStride + h * dim)[d] = src[d];
+        const BF16 *srcK = Packed ? r.qkv + heads * dim : r.k;
+        if (QueryTile && !r.fp8 && keyStride % 8 == 0 && (((uintptr_t)srcK | (uintptr_t)key.data) & 15) == 0) {
+            const int vectors = (dim - rd) / 8;
+            BF16 *dstK = static_cast<BF16 *>(key.data) + (size_t)physicalK * keyStride;
+            for (int i = t; i < kvHeads * vectors; i += 128) {
+                const int offset = (i / vectors) * dim + rd + (i % vectors) * 8;
+                *reinterpret_cast<uint4 *>(dstK + offset) = *reinterpret_cast<const uint4 *>(srcK + offset);
+            }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+        } else if (QueryTile && r.fp8 && keyStride % 8 == 0 && (dim - rd) % 8 == 0 &&
+                   ((uintptr_t)srcK & 15) == 0 && ((uintptr_t)key.data & 7) == 0) {
+            const int vectors = (dim - rd) / 8;
+            uint2 *dstK = reinterpret_cast<uint2 *>(key.data) + (size_t)physicalK * (keyStride / 8);
+            for (int i = t; i < kvHeads * vectors; i += 128) {
+                const int h = i / vectors, v = i % vectors;
+                const int srcOff = h * dim + rd + v * 8;
+                dstK[srcOff / 8] = RopePackFp8x8(*reinterpret_cast<const uint4 *>(srcK + srcOff));
+            }
+#endif
+        } else {
+            for (int i = t; i < kvHeads * (dim - rd); i += 128) {
+                const int h = i / (dim - rd), d = rd + i % (dim - rd);
+                (key + (size_t)physicalK * keyStride + h * dim)[d] = srcK[h * dim + d];
+            }
         }
-        for (int i = t; i < kvHeads * vd; i += 128) {
-            const BF16 *src = Packed ? r.qkv + (heads + kvHeads) * dim : r.v;
-            (value + (size_t)physicalV * kvHeads * vd)[i] =
-                __float2bfloat16_rn((float)src[i] * (float)valueScale);
+        if constexpr (!QueryTile) {
+            for (int i = t; i < kvHeads * vd; i += 128) {
+                const BF16 *src = Packed ? r.qkv + (heads + kvHeads) * dim : r.v;
+                (value + (size_t)physicalV * kvHeads * vd)[i] =
+                    __float2bfloat16_rn((float)src[i] * (float)valueScale);
+            }
         }
     }
     if (!id) return;

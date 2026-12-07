@@ -1,3 +1,5 @@
+#include <type_traits>
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "fastllm-attention-common.cuh"
 #include "utils/prefix_cache_logging.h"
 
@@ -564,24 +566,17 @@ __global__ void SimpleMask(float* a, float *b, float maskValue, int spatial) {
 }
 
 template <int THREAD_PER_BLOCK>
-__global__ void SimpleMask(half* a, half *b, half maskValue, int spatial) {
-    int i = threadIdx.x + blockIdx.x * blockDim.x;
-    if (i < spatial) {
-        if (__half2float(b[i]) > 0.99) {
-            a[i] = maskValue;
-        }
-    }
-}
-
-template <int THREAD_PER_BLOCK>
 __global__ void FastllmAttentionMaskKernel(float* a, float *b, float maskValue, int n, int m, int spatial) {
     int on = blockIdx.x / m;
     int om = blockIdx.x % m;
     int o = on * m + om;
-    int idx = threadIdx.x;
-    for (int i = idx; i < spatial; i += THREAD_PER_BLOCK) {
-        if (b[on * spatial + i] > 0.99) {
-            a[o * spatial + i] = maskValue;
+    const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+    const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+    float *ao = a + (size_t)o * spatial;
+    const float *bo = b + (size_t)on * spatial;
+    for (size_t i = start; i < (size_t)spatial; i += step) {
+        if (bo[i] > 0.99f) {
+            ao[i] = maskValue;
         }
     }
 }
@@ -591,12 +586,54 @@ __global__ void FastllmAttentionMaskKernel(half *a, half *b, half maskValue, int
     int on = blockIdx.x / m;
     int om = blockIdx.x % m;
     int o = on * m + om;
-    int idx = threadIdx.x;
-    for (int i = idx; i < spatial; i += THREAD_PER_BLOCK) {
-        if (__half2float(b[on * spatial + i]) > 0.99) {
-            a[o * spatial + i] = maskValue;
+    half *ao = a + (size_t)o * spatial;
+    const half *bo = b + (size_t)on * spatial;
+    const half thresh = __float2half(0.99f);
+    if ((spatial & 7) == 0 && (((uintptr_t)ao | (uintptr_t)bo) & 15) == 0) {
+        const size_t vecs = (size_t)spatial >> 3;
+        const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+        const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+        uint4 *a4 = reinterpret_cast<uint4 *>(ao);
+        const uint4 *b4 = reinterpret_cast<const uint4 *>(bo);
+        for (size_t i = start; i < vecs; i += step) {
+            const uint4 bv = b4[i];
+            const half *bh = reinterpret_cast<const half *>(&bv);
+            uint32_t mBits = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (__hgt(bh[k], thresh)) mBits |= (1u << k);
+            }
+            if (mBits == 0xffu) {
+                uint4 mv;
+                half *mh = reinterpret_cast<half *>(&mv);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) mh[k] = maskValue;
+                a4[i] = mv;
+            } else if (mBits != 0) {
+                uint4 av = a4[i];
+                half *ah = reinterpret_cast<half *>(&av);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (mBits & (1u << k)) ah[k] = maskValue;
+                }
+                a4[i] = av;
+            }
+        }
+        return;
+    }
+    const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+    const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+    for (size_t i = start; i < (size_t)spatial; i += step) {
+        if (__hgt(bo[i], thresh)) {
+            ao[i] = maskValue;
         }
     }
+}
+
+static inline dim3 FastllmAttentionMaskGrid(int nm, int spatial, bool isHalf) {
+    const int elemsPerBlock = isHalf ? (256 * 8) : 256;
+    const int gy = std::max(1, std::min(256, (spatial + elemsPerBlock - 1) / elemsPerBlock));
+    return dim3(nm, gy);
 }
 
 template <int THREAD_PER_BLOCK, typename T>
@@ -804,6 +841,130 @@ __global__ void FastllmMaskedSoftmaxHalfKernel(
         scoreRow, scoreRow, keys, nullptr, nullptr);
 }
 
+template <int THREADS, int VECS_PER_THREAD>
+__global__ __launch_bounds__(THREADS) void FastllmMaskedSoftmaxHalfVec8Kernel(
+        half * __restrict__ scores, const half * __restrict__ mask,
+        int queries, int keys, int headsPerMask, uint64_t maskBatchStride, uint64_t maskRowStride) {
+    const int row = blockIdx.x;
+    const int head = row / queries;
+    const half *maskRow = mask ? (mask + (head / headsPerMask) * maskBatchStride +
+                                  (row % queries) * maskRowStride) : nullptr;
+    half *scoreRow = scores + (uint64_t)row * keys;
+    const int numVecs = keys >> 3;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int WARPS = THREADS >> 5;
+
+    float vals[VECS_PER_THREAD][8];
+    float localMax = -1e10f;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+            const uint4 sv = reinterpret_cast<const uint4 *>(scoreRow)[vi];
+            const half2 *sh = reinterpret_cast<const half2 *>(&sv);
+            uint4 mv;
+            const half2 *mh = nullptr;
+            if (maskRow) {
+                mv = reinterpret_cast<const uint4 *>(maskRow)[vi];
+                mh = reinterpret_cast<const half2 *>(&mv);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 sf = __half22float2(sh[k]);
+                if (mh) {
+                    float2 mf = __half22float2(mh[k]);
+                    if (mf.x > 0.99f) sf.x = -10000.0f;
+                    if (mf.y > 0.99f) sf.y = -10000.0f;
+                }
+                vals[v][2 * k + 0] = sf.x;
+                vals[v][2 * k + 1] = sf.y;
+                localMax = fmaxf(localMax, fmaxf(sf.x, sf.y));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, o));
+    __shared__ float sWarp[WARPS];
+    if (lane == 0) sWarp[warp] = localMax;
+    __syncthreads();
+    float maxV = (lane < WARPS) ? sWarp[lane] : -1e10f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) maxV = fmaxf(maxV, __shfl_xor_sync(0xffffffffu, maxV, o));
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float maxLog2 = maxV * LOG2E;
+    float localSum = 0.0f;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float e = exp2f(vals[v][k] * LOG2E - maxLog2);
+                vals[v][k] = e;
+                localSum += e;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localSum += __shfl_xor_sync(0xffffffffu, localSum, o);
+    if (lane == 0) sWarp[warp] = localSum;
+    __syncthreads();
+    float sumV = (lane < WARPS) ? sWarp[lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sumV += __shfl_xor_sync(0xffffffffu, sumV, o);
+    const float invSum = 1.0f / sumV;
+
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+            uint4 ov;
+            half2 *oh = reinterpret_cast<half2 *>(&ov);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                oh[k] = __floats2half2_rn(vals[v][2 * k + 0] * invSum, vals[v][2 * k + 1] * invSum);
+            }
+            reinterpret_cast<uint4 *>(scoreRow)[vi] = ov;
+        }
+    }
+}
+
+// Keep the reduction tree identical for a single head and pointer-batched GQA.
+static void LaunchHalfAttentionSoftmax(half *scores, const half *mask, int rows, int queries,
+                                      int keys, int headsPerMask, uint64_t maskBatchStride,
+                                      uint64_t maskRowStride) {
+    if (keys >= 512 && keys <= 4096 && (keys & 7) == 0 &&
+        (uintptr_t(scores) & 15u) == 0u &&
+        (!mask || ((uintptr_t(mask) & 15u) == 0u && (maskBatchStride & 7u) == 0u && (maskRowStride & 7u) == 0u))) {
+        if (keys <= 2048) {
+            FastllmMaskedSoftmaxHalfVec8Kernel<256, 1><<<rows, 256>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        } else {
+            FastllmMaskedSoftmaxHalfVec8Kernel<512, 1><<<rows, 512>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        }
+        return;
+    }
+    auto launch = [&](auto block) {
+        constexpr int threads = decltype(block)::value;
+        if (mask) {
+            FastllmMaskedSoftmaxHalfKernel<threads><<<rows, threads>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        } else {
+            FastllmSoftmaxKernelInner1<threads><<<rows, threads>>>(scores, scores, rows, keys);
+        }
+    };
+    if (keys < 8) launch(std::integral_constant<int, 1>{});
+    else if (keys < 64) launch(std::integral_constant<int, 8>{});
+    else if (keys < 512) launch(std::integral_constant<int, 64>{});
+    else launch(std::integral_constant<int, 256>{});
+}
+
 __global__ void FastllmMaskedAttentionPointersKernel(
         half **pointers, half *q, half *k, half *v, half *output, half *scores,
         int heads, int group, uint64_t queryStride, uint64_t keyStride,
@@ -875,15 +1036,8 @@ static bool TryBatchedMaskedHalfAttention(
     if (status == CUBLAS_STATUS_SUCCESS) {
         const uint64_t maskBatchStride = mask.dims.size() == 3 ? mask.strides[0] : 0;
         const uint64_t maskRowStride = mask.strides[mask.dims.size() - 2];
-#define FASTLLM_MASKED_SOFTMAX(THREADS) \
-        FastllmMaskedSoftmaxHalfKernel<THREADS><<<rows, THREADS>>>( \
-            scores, (const half *)mask.cudaData, queries, keys, heads / batches, \
-            maskBatchStride, maskRowStride)
-        if (keys < 8) { FASTLLM_MASKED_SOFTMAX(1); }
-        else if (keys < 64) { FASTLLM_MASKED_SOFTMAX(8); }
-        else if (keys < 512) { FASTLLM_MASKED_SOFTMAX(64); }
-        else { FASTLLM_MASKED_SOFTMAX(256); }
-#undef FASTLLM_MASKED_SOFTMAX
+        LaunchHalfAttentionSoftmax(scores, static_cast<const half *>(mask.cudaData), rows, queries,
+                                   keys, heads / batches, maskBatchStride, maskRowStride);
         status = cublasHgemmBatched(
             handle, CUBLAS_OP_N, CUBLAS_OP_N,
             v.dims[2], queries, keys, &one,
@@ -1487,20 +1641,8 @@ FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
                     CausalMask<256, half> <<<q1, 256>>>(qk, __float2half_rn(0), q1, k1, k1 - q1);
                     FastllmSoftmaxKernelInner1WithCausalMask<128> <<< q1, 128 >>>(qk, qk, q1, k1, k1 - q1);
                 } else {
-                    if (maskd != nullptr) {
-                        SimpleMask<256> <<< (q1 * k1 / 256) + 1, 256>>>(qk, maskd + (i / (q0 / batch)) * maskStride, __float2half_rn(-10000), q1 * k1);
-                    }
-
-                    int outer = q1;
-                    if (k1 < 8) {
-                        FastllmSoftmaxKernelInner1<1> <<< outer, 1 >>>(qk, qk, outer, k1);
-                    } else if (k1 < 64) {
-                        FastllmSoftmaxKernelInner1<8> <<< outer, 8 >>>(qk, qk, outer, k1);
-                    } else if (k1 < 512) {
-                        FastllmSoftmaxKernelInner1<64> <<< outer, 64 >>>(qk, qk, outer, k1);
-                    } else {
-                        FastllmSoftmaxKernelInner1<256> <<< outer, 256 >>>(qk, qk, outer, k1);
-                    }
+                    const half *headMask = maskd ? maskd + (i / (q0 / batch)) * maskStride : nullptr;
+                    LaunchHalfAttentionSoftmax(qk, headMask, q1, q1, k1, 1, 0, k1);
                 }
 
                 status = cublasHgemmStridedBatched(fastllmCublasHandle,
@@ -1560,7 +1702,7 @@ printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
 
         if (maskd) {
             int spatial = q1 * k1, n = batch, m = q0 / batch;
-            FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(qk, maskd, __float2half_rn(-10000), n, m, spatial);
+            FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, true), 256>>>(qk, maskd, __float2half_rn(-10000), n, m, spatial);
         } else if (batch == 1 && maskType == 0 && q1 > 1) {
             // 没有显式 mask 且为 prefill（q1>1）时按因果方式屏蔽未来 token。
             // qk 物理布局为 [q0, q1, k1]，对每个 head 单独应用因果 mask。
@@ -1627,8 +1769,13 @@ __global__ void FastllmDFlashImplicitAttentionMaskKernel(
     }
 }
 
-#ifdef FASTLLM_ENABLE_FLASHINFER
 namespace fastllm_dflash_attention {
+static bool FusedAttentionEnabled() {
+    const char *setting = std::getenv("FASTLLM_DFLASH_ATTENTION");
+    return !setting || std::strcmp(setting, "1") == 0;
+}
+
+#ifdef FASTLLM_ENABLE_FLASHINFER
 // Reuse FlashInfer's attention and split-KV merge kernels. DFlash is
 // bidirectional within the draft block; inactive draft
 // slots are masked, and each query has its own sliding-window boundary.
@@ -1662,9 +1809,15 @@ __global__ void ToHnd(const uint4 *input, uint4 *output, int heads, int queries)
 }
 
 // Saturate the device without growing the split-KV workspace with context.
-inline int SplitCount(int visibleKeys) {
-    return std::min(128, 1 + (visibleKeys - 1) / 128);
+__host__ __device__ inline int SplitCount(int visibleKeys) {
+    const int splits = 1 + (visibleKeys - 1) / 128;
+    return splits < 128 ? splits : 128;
 }
+
+template <int TileQ>
+using DraftTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, TileQ, 1, 2, 8, 8,
+    TileQ / 16, 64 / TileQ, flashinfer::PosEncodingMode::kNone, half, half, half, float, int,
+    Attention<TileQ == 32>>;
 
 template <int TileQ = 64>
 inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, half *scratch,
@@ -1674,15 +1827,11 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
     // exactly fills that tile; it avoids the 64-row tile's inactive Q work.
     // FlashInfer's half MMA uses m16n8k8 and synchronous shared loads on
     // SM75. Keep FP32 QK/softmax accumulation and the custom window mask.
-    constexpr int MmaKV = 2;
     int trim = std::max(0, keys - queries - window + 1);
     k += trim * 128;
     v += trim * 128;
     keys -= trim;
-    constexpr int WQ = TileQ / 16, WK = 4 / WQ;
-    using Traits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, TileQ, 1, MmaKV, 8, 8,
-                                            WQ, WK, flashinfer::PosEncodingMode::kNone, half, half,
-                                            half, float, int, Attention<TileQ == 32>>;
+    using Traits = DraftTraits<TileQ>;
     // IsInvalid also prunes Q=32 for the *generic* prefill tile selector,
     // which never selects it for head_dim=128. This fixed DFlash tile is
     // instantiated directly: two Q warps, two KV warps, one MMA Q tile,
@@ -1691,7 +1840,7 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
         (Traits::NUM_THREADS == 128 && Traits::NUM_MMA_Q == 1 &&
          Traits::HEAD_DIM_QK == 128 && Traits::HEAD_DIM_VO == 128 &&
          Traits::NUM_MMA_Q * (8 * Traits::NUM_MMA_D_VO_TILE +
-                             2 * sizeof(float) * MmaKV) < 256) :
+                             2 * sizeof(float) * Traits::NUM_MMA_KV) < 256) :
         !Traits::IsInvalid());
     static_assert(sizeof(typename Traits::SharedStorageSingle) <= 49152);
     int splits = SplitCount(keys);
@@ -1710,7 +1859,7 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
                        : nullptr;
     flashinfer::SinglePrefillWithKVCacheKernel<Traits, Params>
         <<<dim3((queries * (heads / kvHeads) + TileQ - 1) / TileQ, splits, kvHeads),
-           dim3(32, WQ, WK), sizeof(typename Traits::SharedStorageSingle), stream>>>(p);
+           dim3(32, Traits::NUM_WARPS_Q, Traits::NUM_WARPS_KV), sizeof(typename Traits::SharedStorageSingle), stream>>>(p);
     auto status = cudaGetLastError();
     if (status != cudaSuccess)
         return status;
@@ -1724,8 +1873,10 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
         reinterpret_cast<uint4 *>(nhd), reinterpret_cast<uint4 *>(out), heads, queries);
     return cudaGetLastError();
 }
-} // namespace fastllm_dflash_attention
 #endif
+} // namespace fastllm_dflash_attention
+
+#include "fastllm-dflash-graph.cuh"
 
 bool FastllmCudaDFlashAttention(
         const fastllm::Data &q, const fastllm::Data &k,
@@ -1780,9 +1931,7 @@ bool FastllmCudaDFlashAttention(
 #ifdef FASTLLM_ENABLE_FLASHINFER
     const auto capability = flashinfer::GetCudaComputeCapability();
     const bool isSm75 = capability.first == 7 && capability.second == 5;
-    const char *attentionFlag = std::getenv("FASTLLM_DFLASH_ATTENTION");
-    const bool useFusedAttention = attentionFlag ?
-        std::strcmp(attentionFlag, "1") == 0 : (isSm75 || capability.first >= 8);
+    const bool useFusedAttention = fastllm_dflash_attention::FusedAttentionEnabled();
     const bool useSm75Tile = isSm75 && useFusedAttention;
     const bool useSm80Tile = capability.first >= 8 && useFusedAttention;
     // One switch controls both tiles: 0 restores cuBLAS, 1 opts in on
@@ -1993,7 +2142,7 @@ bool FastllmCudaAttention(const fastllm::Data &q, const fastllm::Data &k, const 
 
         if (maskd) {
             int spatial = q1 * k1, n = batch, m = q0 / batch;
-            FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(qk, maskd, -10000, n, m, spatial);
+            FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, false), 256>>>(qk, maskd, -10000, n, m, spatial);
         } else if (batch == 1 && maskType == 0 && q1 > 1) {
             // qk is laid out as [q0, q1, k1]. Apply the causal mask per head;
             // base=k1-q1 also covers chunked prefill with an existing KV cache.
@@ -2589,10 +2738,10 @@ bool FastllmCudaAttentionMask(fastllm::Data &input, const fastllm::Data &mask, f
     float *maskData = (float *) FastllmCudaPrepareInput(mask);
 
     if (input.dataType == fastllm::DataType::FLOAT32) {
-        FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(cudaData, maskData, maskValue,
+        FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, false), 256>>>(cudaData, maskData, maskValue,
                                                        n, m, spatial);
     } else {
-        FastllmAttentionMaskKernel <256> <<< n * m, 256>>>((half*)cudaData, (half*)maskData, __float2half(maskValue),
+        FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, true), 256>>>((half*)cudaData, (half*)maskData, __float2half(maskValue),
                                                         n, m, spatial);
     }
     FastllmCudaFinishInput(mask, maskData);

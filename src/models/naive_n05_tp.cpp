@@ -1,3 +1,6 @@
+#ifdef USE_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #include "utils/decode_graph.h"
 #include "models/naive_n05_flash.h"
 #include "naive_n05_tp.h"
@@ -41,11 +44,6 @@ bool FastllmCudaMergeMOEUsedGraphUnsafeFallback();
 
 namespace {
 #ifdef USE_CUDA
-bool NaiveMoeFusionEnabled() {
-    const char *value = std::getenv("FASTLLM_NAIVE_MOE_FUSION");
-    return !value || std::string(value) != "0";
-}
-
 // One reusable event set per rank worker. Created only for an enabled trace,
 // and never recorded while a CUDA Graph is being captured.
 struct InferenceTimingEvents {
@@ -214,7 +212,14 @@ bool NaiveN05FlashModel::InitTensorParallel() {
     }
     AssertInFastLLM(!explicitEp || tpDevices.size() == (size_t)epRanks,
                    "MiMo --ep must equal the TP device count.");
-    if (tpDevices.size() <= 1) { tpDevices.clear(); return false; }
+    // A resident single-GPU draft model can reuse the paged rank-local verify
+    // graph, including its request-rebindable KV table. Keep serial placement
+    // for offloaded models and ordinary eager execution.
+    if (tpDevices.size() == 1 && (!draftEnabled || !GetFastllmEnv().cudaGraph ||
+            GetKVCacheInCPU() || !GetCudaEmbedding() || GetLowMemMode() || !CanUseGPUForward() || !ResidentMoePlacement())) {
+        tpDevices.clear();
+        return false;
+    }
     const int ranks = tpDevices.size();
     for (auto cfg : {full, sliding}) {
         AssertInFastLLM(cfg.heads % ranks == 0 &&
@@ -226,7 +231,7 @@ bool NaiveN05FlashModel::InitTensorParallel() {
     const bool layout = block_cnt > 0 && embed_dim > 0 && embed_dim % 128 == 0 &&
         num_experts >= ranks && num_experts % ranks == 0 &&
         num_experts_per_tok > 0 && num_experts_per_tok <= num_experts;
-    const bool enabled = NaiveMoeFusionEnabled() && ResidentMoePlacement();
+    const bool enabled = FastllmTpExperts::FusionEnabled() && ResidentMoePlacement();
     const bool geometry = NaiveMoeGeometrySupported(embed_dim, num_experts,
         num_experts_per_tok, block_cnt, norm_topk_prob, routed_scaling_factor);
     const bool mega = enabled && layout && norm_topk_prob && routed_scaling_factor == 1.0f && explicitEp &&
@@ -258,7 +263,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         return;
     }
     const int ranks = tpDevices.size();
-    AssertInFastLLM(ranks > 1 && !GetKVCacheInCPU(), "Naive TP requires CUDA KV cache.");
+    AssertInFastLLM(ranks > 0 && !GetKVCacheInCPU(), "Naive TP requires CUDA KV cache.");
     bool native = dataType == BFLOAT16 && moeAtype == BFLOAT16 && norm_topk_prob &&
         routed_scaling_factor == 1.0f && ResidentMoePlacement() &&
         (tpEp8Mega || (attentionDP == 1 && tpMoeBackend != NaiveMoeBackend::LegacyTP &&
@@ -347,7 +352,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         delete local; root.multiDeviceDatas.clear(); root.multiDeviceData = false;
         root.ClearTensorParallelLayout();
     };
-    AssertInFastLLM(FastllmInitNccl(tpDevices), "Naive TP: NCCL initialization failed.");
+    AssertInFastLLM(ranks == 1 || FastllmInitNccl(tpDevices), "Naive TP: NCCL initialization failed.");
     if (attentionDP > 1 && !attentionParallel) {
         auto state = std::make_shared<AttentionParallelState>(
             parallel::Topology(tpDevices, attentionDP, tpEp8Mega ? ranks : 1));
@@ -389,6 +394,11 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         if (!bias.dims.empty()) ToDataType(bias, FLOAT32);
         if (UsesPackedMoeSource() && name.find(".mlp.experts.") != std::string::npos)
             weight[name].cudaRepackSource = true;
+        if (ranks == 1 && name.find(".mlp.experts.") != std::string::npos && bias.dims.empty()) {
+            AssertInFastLLM(PlaceMultiCudaWeightOnDevice(weight[name], tpDevices, tpDevices.front()),
+                            "Naive TP: cannot place " + name);
+            return;
+        }
         AssertInFastLLM(SplitMultiCudaWeight(weight[name], bias, tpDevices, scheme, axis, true),
                         "Naive TP: cannot split " + name);
     };
@@ -474,6 +484,15 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         if (moeLayers[layer]) {
             replicate(prefix + ".mlp.gate.weight");
             replicate(prefix + ".mlp.gate.e_score_correction_bias");
+#ifndef USE_ROCM
+            for (int device : tpDevices) {
+                auto it = weight[prefix + ".mlp.gate.weight"].multiDeviceDatas.find(device);
+                if (it != weight[prefix + ".mlp.gate.weight"].multiDeviceDatas.end() && it->second) {
+                    FastllmCudaNaivePrepareRouterWeights(*it->second);
+                    tpPreparedRouterWeights.push_back(it->second);
+                }
+            }
+#endif
             for (int e = 0; e < num_experts; ++e) {
                 std::string base = prefix + ".mlp.experts." + std::to_string(e) + ".";
                 int mid = weight[base + "down_proj.weight"].dims[1];
@@ -510,6 +529,43 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         vocabScheme[tpDevices[r]] = {tpVocabRanges.back()};
     }
     split("lm_head.weight", vocabScheme, 0);
+    tpReplicatedLmHead.clear();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (draftEnabled && !pdPrefillOnly && attentionDP == ranks && ranks == 8 &&
+        weight["lm_head.weight"].dataType == DataType::BFLOAT16 &&
+        FastllmCudaPeerAccessInit(tpDevices)) {
+        const int prevDev = FastllmCudaGetDevice();
+        tpReplicatedLmHead.resize(ranks);
+        bool ok = true;
+        for (int r = 0; r < ranks && ok; ++r) {
+            FastllmCudaSetDevice(tpDevices[r]);
+            size_t freeBytes = 0, totalBytes = 0;
+            if (FastllmCudaRuntimeArch() != 103 || cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess ||
+                freeBytes < size_t(vocab) * embed_dim * sizeof(uint16_t)) {
+                ok = false;
+                break;
+            }
+            auto &dst = tpReplicatedLmHead[r];
+            dst.dataType = DataType::BFLOAT16;
+            dst.UpdateUnitSize();
+            dst.Resize({vocab, embed_dim});
+            dst.ToDevice(DataDevice::CUDA, {tpDevices[r]}, false);
+            dst.Allocate(false);
+            for (int src = 0; src < ranks && ok; ++src) {
+                const auto &shard = *weight["lm_head.weight"].multiDeviceDatas.at(tpDevices[src]);
+                const size_t rowStart = size_t(tpVocabRanges[src].first);
+                const size_t rowCount = size_t(tpVocabRanges[src].second - tpVocabRanges[src].first);
+                const size_t copyBytes = rowCount * size_t(embed_dim) * sizeof(uint16_t);
+                ok = FastllmCudaMemcpyPeerAsyncCurrentThread(tpDevices[r],
+                    static_cast<uint16_t *>(dst.cudaData) + rowStart * embed_dim,
+                    tpDevices[src], shard.cudaData, copyBytes);
+            }
+            FastllmCudaSyncCurrentThreadStream();
+        }
+        FastllmCudaSetDevice(prevDev);
+        if (!ok) tpReplicatedLmHead.clear();
+    }
+#endif
     tpMoeWeights.resize(ranks); tpMoeBiases.resize(ranks);
     for (int r = 0; r < ranks; ++r) {
         tpMoeWeights[r].resize(block_cnt); tpMoeBiases[r].resize(block_cnt);
@@ -533,8 +589,9 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
     tpMoePreparationFailed = releaseSources || (native && mxfp4Only);
     tpExperts = FastllmTpExperts::Prepare(tpMoeBackend, tpPackedMoeSources, tpDevices, tpMoeWeights,
         embed_dim, num_experts, num_experts_per_tok, dataType == BFLOAT16 && moeAtype == BFLOAT16 &&
-        attentionDP == 1 && NaiveMoeFusionEnabled() && ResidentMoePlacement(),
-        draftEnabled && std::min(draftTokens, draftBlock) == 7, tpWorkers, tpMoePreparationFailed, tpEp8MegaState);
+        attentionDP == 1 && ResidentMoePlacement(),
+        maxBatch, norm_topk_prob && routed_scaling_factor == 1.0f,
+        draftEnabled && std::min(MaxDraftTokens(), draftBlock) == NaiveDraftWidth::wide, tpWorkers, tpMoePreparationFailed, tpEp8MegaState);
     // Parents retain only names/shapes and ownership of their metadata views.
     // Retire CPU payload/scales after every local source has been consumed.
     size_t sourceBytes = 0, sourcePointers = 0;
@@ -547,7 +604,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
                 consumed = consumed && !local.cudaData && !local.cpuData;
                 if (local.cudaData || local.cpuData) { ++sourcePointers; sourceBytes += local.GetBytes(); }
             }
-            if (releaseSources && consumed) ReleasePackedMoeSource(root);
+            if (consumed && (releaseSources || (tpExperts && tpExperts->HasLocalMega()))) ReleasePackedMoeSource(root);
         }
     }
     fprintf(stderr,"[Naive MoE prepared] backend=%s original_payload_pointers=%zu original_payload_bytes=%zu\n",
@@ -556,7 +613,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
     tpSwaRingCache = (GetFastllmEnv().cudaGraph || (attentionDP > 1 && !draftEnabled)) &&
         FastllmNaiveKVType(AuxiliaryKVType()) &&
         window == 128 && sliding.headDim == 192 && sliding.valueDim == 128 &&
-        (attentionDP > 1 || sliding.heads / ranks < 64);
+        (ranks == 1 || attentionDP > 1 || sliding.heads / ranks < 64);
     AssertInFastLLM(!indexerContextSharding || (indexFp8 && indexHeads == 16 &&
         indexDim == 128 && indexTopK == 2048 && FastllmCudaNaiveIndexerContextSupported(tpDevices)),
         "Indexer context_shard requires the 16x128 FP8-query Indexer and CUDA SM80+ TP.");
@@ -593,6 +650,24 @@ void NaiveN05FlashModel::PlanPDPrefillMemory(const PDPrefillLimits &limits) {
     pdPrefillLimits = limits;
 }
 
+#ifdef USE_CUDA
+void NaiveN05FlashModel::WarmUnevenEpPrefillGather(int maxRows) {
+    if (!attentionParallel || !tpEp8MegaState || tpDevices.size() != 8 || maxRows <= 1) return;
+    // A balanced prefill does not open the NCCL channels needed by an uneven tail.
+    int rows = std::min(63, maxRows);
+    if (rows % tpDevices.size() == 0) --rows;
+    attentionParallel->runtime.Run([&](int rank, int) {
+        Data tail;
+        tail.FakeFrom(tpPrefillScores.at(rank), 0);
+        tail.dataType = BFLOAT16;
+        tail.Resize({rows, embed_dim});
+        FastllmCudaMemset0(tail.cudaData, tail.GetBytes());
+        FastllmCudaMimoEp8PrefillAllGather(*tpEp8MegaState, rank, tail);
+        FastllmCudaSyncCurrentThreadStream();
+    });
+}
+#endif
+
 std::vector<std::shared_ptr<CudaMemoryReservation>> NaiveN05FlashModel::ActivatePDPrefillMemory(const PDPrefillLimits &limits) {
 #ifdef USE_CUDA
     if (!pdPrefillLimits.chunk) return {};
@@ -603,22 +678,7 @@ std::vector<std::shared_ptr<CudaMemoryReservation>> NaiveN05FlashModel::Activate
         limits.batchTokens > plan.batchTokens || limits.rankRequests > plan.rankRequests ||
         limits.rankTokens > plan.rankTokens || pdPrefillArenas.size() != tpDevices.size())
         throw std::runtime_error("PD admission limits exceed Naive prefill warmup");
-    // Short MoE tails use AllGatherV when the world rows do not divide
-    // evenly. NCCL creates its send/receive connections on first use.
-    // The large, balanced warmup forwards only exercised ordinary AllGather.
-    if (tpEp8MegaState && tpDevices.size() == 8 && limits.batchTokens > 1) {
-        int rows = std::min(63, limits.batchTokens);
-        if (rows % tpDevices.size() == 0) --rows;
-        attentionParallel->runtime.Run([&](int rank, int) {
-            Data tail;
-            tail.FakeFrom(tpPrefillScores.at(rank), 0);
-            tail.dataType = BFLOAT16;
-            tail.Resize({rows, embed_dim});
-            FastllmCudaMemset0(tail.cudaData, tail.GetBytes());
-            FastllmCudaMimoEp8PrefillAllGather(*tpEp8MegaState, rank, tail);
-            FastllmCudaSyncCurrentThreadStream();
-        });
-    }
+    WarmUnevenEpPrefillGather(limits.batchTokens);
     // KV pools, graph storage and RDMA staging are now allocated. Only eager
     // pool misses on these devices are redirected to the pre-budgeted arenas.
     std::vector<std::shared_ptr<CudaMemoryReservation>> reservations;
@@ -737,11 +797,11 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
 #ifdef USE_CUDA
     const char *serving = std::getenv("FASTLLM_CUDA_SERVING_WARMUP");
     if ((!pdPrefillLimits.chunk && (!serving || std::string(serving) != "1" || !draftEnabled)) || !tpPrepared ||
-        tpDevices.size() <= 1 || !tpKVPool.empty()) return;
-    const int batch = maxBatch > 0 ? maxBatch : 512;
+        tpDevices.empty() || !tpKVPool.empty()) return;
+    const int batch = maxBatch > 0 ? maxBatch : (tpDevices.size() == 1 ? 1 : 512);
     const int contextLimit = contextPlan.effectiveLength > 0 ? std::min(max_positions, contextPlan.effectiveLength) : max_positions;
     const int chunk = std::max(1, std::min(contextLimit, GetChunkedPrefillSize()));
-    const int verifyRows = std::max(1, draftTokens + 1);
+    const int verifyRows = std::max(1, MaxDraftTokens() + 1);
     const bool history = saveHistoryChat;
     saveHistoryChat = false;
     struct Restore { bool &value; bool saved; ~Restore() { value = saved; } } restore{saveHistoryChat, history};
@@ -749,8 +809,22 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
     // Keep the requested placement visible when reserving Graph bindings.
     // Balanced prefill caps at 512 MiB. The generic path caps at 256 MiB
     // plus one partial 64-query tile at the configured context limit.
-    const size_t scoreBytes = std::max(size_t(512) << 20,
+    size_t scoreBytes = std::max(size_t(512) << 20,
         (size_t(256) << 20) + size_t(63) * contextLimit * sizeof(float));
+    // The Indexer and DSA attention run serially on each rank. Reuse one
+    // allocation for both, with bounded BF16 KV staging and a probability tile.
+    if ((pdPrefillLimits.chunk || chunk >= 16384) && kvCacheDataType != BFLOAT16 && full.kvHeads > 0) {
+        const size_t localKVHeads = std::max(1, full.kvHeads / AttentionTPSize());
+        const size_t staging = size_t(contextLimit) * localKVHeads * (full.headDim + full.valueDim) * sizeof(uint16_t);
+        const size_t rankTokens = pdPrefillLimits.chunk ? size_t(pdPrefillLimits.rankTokens) : size_t(chunk);
+        const size_t tile = rankTokens * std::max(1, full.heads / AttentionTPSize()) *
+                            (indexTopK + 8) * sizeof(uint16_t);
+        size_t freeMem = 0, totalMem = 0;
+        FastllmCudaSetDevice(tpDevices[0]);
+        const bool highVram = (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem >= (size_t(64) << 30));
+        const size_t tileCap = highVram ? (size_t(768) << 20) : (size_t(128) << 20);
+        scoreBytes = std::max(scoreBytes, std::min(staging, size_t(512) << 20) + std::min(tile, tileCap));
+    }
     tpPrefillScores.resize(tpDevices.size());
     for (size_t rank = 0; rank < tpDevices.size(); ++rank) {
         FastllmCudaSetDevice(tpDevices[rank]);
@@ -776,6 +850,7 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
     TargetCapture capture; capture.collectHidden = true; capture.borrowOutputs = true;
     if (!sparseKv) ForwardTensorParallel(ids, pos, cache, config, &capture, &selection);
     cache.clear(); capture.hidden.clear();
+    if (!sparseKv) WarmUnevenEpPrefillGather(63);
     if (prefillBatchPolicy.targetTokens > 0) {
         // KVMem executes an admitted prefill group in bounded sub-batches.
         // Its release policy remains independent of this workspace budget.
@@ -880,6 +955,7 @@ bool NaiveN05FlashModel::CommitBoundVerifyCaches(
             const auto &key = caches[row]->front().first;
             auto id = tpRequestIds.find(&key);
             if (id == tpRequestIds.end() || id->second != request.identity || request.key != &key ||
+                request.ownerDevice != AttentionParallelState::RequestPlan::Request::Owner(key) ||
                 request.length != past[row] || key.dims[1] != past[row] || counts[row] < 0 ||
                 counts[row] > tpServingState->verifyWidth) return false;
         }
@@ -907,7 +983,7 @@ bool NaiveN05FlashModel::CommitBoundVerifyCaches(
         if (accepted.empty()) return;
         const auto node = storage.commitGraphs.lower_bound(accepted.size() / 2);
         accepted.resize(node->first * 2, 0);
-        FastllmCudaCopyFromHostToDevice(storage.inputStorage.cudaData, accepted.data(), accepted.size() * sizeof(int));
+        FastllmCudaCopyMtpHostInput(storage.inputStorage.cudaData, accepted.data(), accepted.size() * sizeof(int));
         AssertInFastLLM(FastllmCudaGraphLaunch(node->second), "Cannot replay verify KV commit");
     });
     ForSequenceRanges(tpWorkers, tpDevices, caches.size(), true, [&](int begin, int end) {
@@ -964,22 +1040,19 @@ std::vector<int> NaiveN05FlashModel::LocalServingGraphBuckets(int maxRequests) c
     // Ordinary decode admits at most this many live requests to each KV owner.
     // Speculative verification also uses the owner's reserved window slots.
     if (!draftEnabled) return DecodeGraphBatchBuckets(RunningRequestsPerGroup(maxRequests));
-    auto buckets = SpeculativeGraphBuckets(WindowRequestsPerGroup(maxRequests));
-    if (attentionDP > 1 && buckets.back() > 48)
-        buckets.insert(std::lower_bound(buckets.begin(), buckets.end(), 48), 48);
-    return buckets;
+    return SpeculativeGraphBuckets(WindowRequestsPerGroup(maxRequests));
 }
 
 void NaiveN05FlashModel::PrepareTensorParallelVerification() {
 #ifdef USE_CUDA
     if (!preparingGraphs || !draftEnabled || !GetFastllmEnv().cudaGraph || !tpPrepared ||
-        tpDevices.size() <= 1 || !tpSwaRingCache) return;
+        tpDevices.empty() || !tpSwaRingCache) return;
     for (auto &graph : tpBatchVerifyGraphs) graph->ClearGraphs();
     tpBatchVerifyGraphs.clear(); tpBatchVerifyState.reset(); tpVerifyState.reset();
     const int steps = std::min(8, draftTokens + 1);
     const int backendRequests = tpExperts && tpExperts->UpdatesResidual()
         ? std::max(1, 8 / steps) : (tpEp8MegaState || (tpExperts && tpExperts->AllowsLargeBatch())) ? MaxTPDecodeBatch : 8;
-    const int requests = std::min(maxBatch > 0 ? maxBatch : 256, backendRequests);
+    const int requests = std::min(maxBatch > 0 ? maxBatch : (tpDevices.size() == 1 ? 1 : 256), backendRequests);
     // Verification cannot invent inactive requests: prepare exact small
     // request counts, including the 5/6/7-request tails of an eight-way batch.
     auto batches = DecodeGraphBatchBuckets(requests, 8, 8);
@@ -1086,7 +1159,8 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     const int maxRequests = maxBatch > 0 ? maxBatch : 256;
     serving->verifyWidth = draftEnabled ? std::min(draftTokens, draftBlock) + 1 : 0;
     if (draftEnabled && (serving->verifyWidth < 2 || serving->verifyWidth > 8)) return;
-    const int stride = std::max(1, serving->verifyWidth);
+    const int baseWidth = serving->verifyWidth;
+    const int stride = adaptiveDraft ? NaiveDraftWidth::wide + 1 : std::max(1, baseWidth);
     const int64_t tokenBudget = tokensLimit > 0 ? tokensLimit : (int64_t)maxRequests * 16384;
     serving->batchBuckets = LocalServingGraphBuckets(maxRequests);
     if (serving->batchBuckets.empty() || (int64_t)serving->batchBuckets.back() * attentionDP * stride > INT_MAX) return;
@@ -1094,8 +1168,9 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     const int maxRows = serving->batchBuckets.back();
     const int maxLocalRows = maxRows / attentionDP;
     const bool singleOwnerFeatures = draftEnabled && CanRunSingleOwnerProposal();
+    const int ownerFeatureLimit = singleOwnerFeatures ? FastllmCudaOwnerDraftFeatureLimit(tpDevices) : 0;
     auto useLocalFeatures = [&](int localRequests) {
-        return (localRequests == 1 && singleOwnerFeatures) || localRequests > kFastllmMtpSmallRejectionMaxBatch;
+        return localRequests <= ownerFeatureLimit || localRequests > kFastllmMtpSmallRejectionMaxBatch;
     };
     // Reserve world rows only for buckets that gather their layer features on rank zero.
     int rootFeatureRows = maxLocalRows;
@@ -1144,23 +1219,35 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
         }
     }
     const int64_t scoreElements = capacities.back() > 2048 ? (int64_t)maxLocalRows * stride * capacities.back() : 0;
+    const int64_t tileMaxElements = capacities.back() > 2048
+        ? (int64_t)maxLocalRows * stride * FastllmNaiveIndexTileMaxStride(capacities.back()) : 0;
     // The shared arenas below use one-dimensional Data shapes with int extents.
-    if (scoreElements > INT_MAX || (draftEnabled && (int64_t)maxRows * stride * embed_dim > INT_MAX) ||
+    if (scoreElements > INT_MAX || tileMaxElements > INT_MAX || (draftEnabled && (int64_t)maxRows * stride * embed_dim > INT_MAX) ||
         (indexerContextSharding && (int64_t)maxLocalRows * stride * attentionRanks * indexTopK * 2 > INT_MAX)) return;
-    for (int rows : batches) {
+    // A legal low batch can be concentrated on one owner. Include the bucket
+    // that rounds up its peak, bounded by the real per-owner KV slot limit.
+    std::vector<std::pair<int, int>> widths{{baseWidth, maxRows}};
+    if (adaptiveDraft) {
+        const int peakRows = std::min<int64_t>(maxRows, int64_t(NaiveDraftWidth::narrowAt - 1) * attentionDP);
+        widths.emplace_back(NaiveDraftWidth::wide + 1, DecodeGraphBatch::Select(peakRows, serving->batchBuckets).graphRows);
+    }
+    for (const auto &[width, rowLimit] : widths) for (int rows : batches) {
+        if (rows > rowLimit) continue;
+        const int graphStride = std::max(1, width);
         for (int capacity : capacities) {
             auto state = std::make_shared<TPDecodeState>();
             state->devices = tpDevices;
-            state->rows = rows * stride;
+            state->rows = rows * graphStride;
+            serving->maxTokenRows = std::max(serving->maxTokenRows, state->rows);
             state->verifying = state->collectHidden = draftEnabled;
             state->dynamicCache = draftEnabled;
-            if (draftEnabled) state->sequenceRows.assign(rows, stride);
+            if (draftEnabled) state->sequenceRows.assign(rows, graphStride);
             state->capacity = capacity;
             state->ncclGeneration = serving->generation;
             state->selection.count = attentionParallel ? 0 : 1;
             state->selection.greedy = true;
             if (attentionParallel) state->sequenceCapacities.assign(rows, capacity);
-            serving->graphs.emplace(std::make_pair(rows, capacity), state);
+            serving->graphs.emplace(std::make_tuple(rows, width, capacity), state);
         }
     }
     // All graph variants alias one scratch sized for the largest shape;
@@ -1191,6 +1278,10 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             if (!table.cudaData) throw CudaWorkspaceExhausted("Naive graph cache table pool exhausted.");
         } else allocate(storage->cacheTable, INT32, tableElements);
         allocate(storage->indexScores, INT32, (int)scoreElements);
+        const int arch = FastllmCudaRuntimeArch();
+        if (attentionParallel && serving->verifyWidth && !indexerContextSharding &&
+            (arch == 100 || arch == 103) && tileMaxElements > 0)
+            allocate(storage->indexTileMax, INT32, (int)tileMaxElements);
         // Index scores are dead before QKV and after attention. The graph owns
         // this address across all shapes and request rebindings on this rank.
         if (attentionParallel && serving->verifyWidth)
@@ -1218,7 +1309,7 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             r->features.verifying = r->features.collectHidden = draftEnabled;
             const int rows = entry.second->rows;
             // Both feature layouts share stable storage across serial graph replays.
-            const int localRequests = rows / stride / attentionDP;
+            const int localRequests = std::get<0>(entry.first) / attentionDP;
             if (localFeatures && useLocalFeatures(localRequests)) {
                 r->features.packedOutput = &packed;
             } else if (draftEnabled && rank == 0) for (size_t i = 0; i < draftTargetLayers.size(); ++i) {
@@ -1309,12 +1400,18 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     std::vector<std::pair<Data, Data>> empty;
     // Warm all shapes before capturing any: growing a shared buffer after the
     // first capture would invalidate addresses retained by earlier graphs.
-    for (int pass = 0; pass < 2; ++pass) {
-        serving->capturing = pass != 0;
+    const int capturePass = adaptiveDraft ? 2 : 1;
+    // The largest token graph and the largest request graph can be different.
+    // Record warmed communication addresses again once both have grown their arenas.
+    for (int pass = 0; pass <= capturePass; ++pass) {
+        serving->capturing = pass == capturePass;
+        // Visit large batches first, then widths and capacities in ascending order.
         for (int rows : batches)
-        for (auto &entry : serving->graphs) {
-            if (entry.first.first != rows) continue;
-            auto &state = *entry.second;
+        for (auto it = serving->graphs.lower_bound({rows, 0, 0});
+             it != serving->graphs.end() && std::get<0>(it->first) == rows; ++it) {
+            serving->verifyWidth = std::get<1>(it->first);
+            const int stride = std::max(1, serving->verifyWidth);
+            auto &state = *it->second;
             serving->prepareCapacity = state.capacity;
             for (auto &pair : roots) for (Data *root : {&pair.first, &pair.second}) {
                 root->dims[1] = 2;
@@ -1336,6 +1433,7 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             ForwardTensorParallel(ids, positions, empty, config, draftEnabled ? &features : nullptr, &selection, &batch);
         }
     }
+    serving->verifyWidth = baseWidth;
     serving->preparing = false;
     serving->sealed = true;
     serving->cacheEpoch = UINT64_MAX;
@@ -1350,6 +1448,8 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
         state.active = false;
         if (state.captured && !state.disabled) ++captured;
     }
+    AssertInFastLLM(!adaptiveDraft || captured == serving->graphs.size(),
+        "Adaptive DSpark could not capture every requested verification graph.");
     if (captured && draftEnabled && block_cnt <= 64 && window == 128) {
         uint64_t slidingMask = 0;
         for (int layer = 0; layer < block_cnt; ++layer) if (slidingLayers[layer]) slidingMask |= uint64_t(1) << layer;
@@ -1546,10 +1646,8 @@ struct NaiveN05FlashModel::TargetDecodePipeline : basellm::DecodePipeline {
                 longest = std::max(longest, next);
                 boundary |= model.saveHistoryChat && next % GetPageLen() == 0;
             }
-            auto found = serving->graphs.lower_bound({previous->rows, longest});
-            if (found == serving->graphs.end() || found->first.first != previous->rows) return false;
-            graph = found->second;
-            if (!graph->captured || graph->disabled) return false;
+            graph = serving->FindGraph(previous->rows, longest);
+            if (!graph || !graph->captured || graph->disabled) return false;
             boundary |= graph != previous;
         }
         for (const auto &rank : graph->ranks)
@@ -1903,10 +2001,8 @@ bool NaiveN05FlashModel::PrepareTensorParallelServingDecode(const Data &inputIds
     }
     const auto shape = DecodeGraphBatch::Select(rows, serving.batchBuckets);
     if (!shape) return false;
-    auto found = serving.graphs.lower_bound({shape.graphRows, minCapacity});
-    if (found == serving.graphs.end() || found->first.first != shape.graphRows || found->second->disabled ||
-        (!serving.preparing && (!serving.sealed || !found->second->captured))) return false;
-    auto state = found->second;
+    auto state = serving.FindGraph(shape.graphRows, minCapacity);
+    if (!state || state->disabled || (!serving.preparing && (!serving.sealed || !state->captured))) return false;
     // Optional greedy composition may fail independently of the logits graph.
     // Agree on fallback before any rank updates inputs or writes a KV entry.
     if (!attentionParallel && !serving.preparing && selection.count &&
@@ -2160,10 +2256,11 @@ void NaiveN05FlashModel::TPDecodeState::ClearGraphs() {
         ranks[rank]->exec = ranks[rank]->graph = nullptr;
         ranks[rank]->ok = true;
         ranks[rank]->directSamplingLogits = false;
+        ranks[rank]->replicatedLmHead = false;
     }
     FastllmCudaGraphMemoryPoolRelease(reservedPointers);
     reservedPointers.clear();
-    warmed = captured = disabled = active = preparedEager = false;
+    warmed = captured = disabled = active = preparedEager = replicatedLmHead = false;
 }
 
 NaiveN05FlashModel::TPDecodeState::~TPDecodeState() { ClearGraphs(); }
@@ -2230,7 +2327,7 @@ bool NaiveN05FlashModel::PrepareTensorParallelDecode(const Data &inputIds,
     const int ranks = tpDevices.size();
     // Retain the existing FlashInfer path on larger shards until a graph-safe
     // dynamic-length equivalent is available.
-    if (sliding.heads / ranks >= 64 && sliding.heads / sliding.kvHeads == 8 &&
+    if (ranks > 1 && sliding.heads / ranks >= 64 && sliding.heads / sliding.kvHeads == 8 &&
         window == 128 && sliding.headDim == 192 && sliding.valueDim == 128)
         return false;
     bool dynamicCache = !attentionParallel && verifying && batch && tpSwaRingCache &&
@@ -2754,6 +2851,14 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
     for (size_t i = 0; i < sequenceCount && i < buf.sequences.size(); ++i)
         buf.sequences[i]->capacity = state.sequenceCapacities[localSequences ? localSequences->at(i) : i];
     const int actualRows = state.verifying ? inputIds.dims[1] : batch ? batch->Size() : state.rows;
+    const size_t localInputBytes = attentionParallel ? sizeof(int) * size_t(state.rows / attentionDP) : 0;
+    const bool deviceVerifyInputs = state.mode == TPDecodeState::Replay && state.verifying &&
+        attentionParallel && attentionParallel->servingPadded && batch && batch->proposals &&
+        !batch->proposals->continuationRows.empty() && !storage.inputStorage.dims.empty() &&
+        attentionParallel->ranks[rank].positions.cudaData && attentionParallel->ranks[rank].liveKeys.cudaData &&
+        attentionParallel->ranks[rank].positions.expansionBytes >= localInputBytes &&
+        attentionParallel->ranks[rank].liveKeys.expansionBytes >= localInputBytes &&
+        tpServingState->pipelineInputSlot < 0 && (!capture || (!capture->compositeDraft && capture->draftInputs.empty()));
     auto liveLengths = [&]() {
         std::vector<int> lengths(state.rows);
         if (attentionParallel && attentionParallel->verifyLengths) {
@@ -2815,6 +2920,10 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
             } else FastllmCudaCurrentThreadStreamWaitEvent(tpServingState->sampling->Ready(inputSlot));
             // DP replays the original model graph after the device input
             // update; TP uses its prepared input/model/gather composite.
+        } else if (deviceVerifyInputs) {
+            buf.inputIds.Resize({1, state.rows});
+            buf.positions.Resize({1, state.rows});
+            buf.liveKeys.Resize({state.rows});
         } else if (hostInputs && !storage.inputStorage.dims.empty()) {
             // Copy integer lengths as bytes, preserving their representation.
             buf.inputIds.Resize({1, state.rows});
@@ -2836,7 +2945,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                     storage.inputStorage.cudaData, storage.pinnedInput, 3 * strideBytes),
                     "Naive decode input upload failed.");
-            } else FastllmCudaCopyFromHostToDevice(storage.inputStorage.cudaData, input, 3 * strideBytes);
+            } else FastllmCudaCopyMtpHostInput(storage.inputStorage.cudaData, input, 3 * strideBytes);
         } else {
             // Keep these allocations and their CUDA addresses across all replays.
             auto copyInput = [&](Data &dst, const Data &src) {
@@ -2850,7 +2959,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 }
                 if (src.dataDevice == DataDevice::CUDA)
                     FastllmCudaCopyFromDeviceToDevice(dst.cudaData, src.cudaData, src.GetBytes());
-                else FastllmCudaCopyFromHostToDevice(dst.cudaData, src.cpuData, src.GetBytes());
+                else FastllmCudaCopyMtpHostInput(dst.cudaData, src.cpuData, src.GetBytes());
                 if (actualRows < state.rows)
                     FastllmCudaMemset0((char *)dst.cudaData + src.GetBytes(),
                         (state.rows - actualRows) * sizeof(float));
@@ -2869,27 +2978,31 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 buf.liveKeys.Resize({state.rows});
                 buf.liveKeys.Allocate();
             }
-            FastllmCudaCopyFromHostToDevice(buf.liveKeys.cudaData, lengths.data(), state.rows * sizeof(int));
+            FastllmCudaCopyMtpHostInput(buf.liveKeys.cudaData, lengths.data(), state.rows * sizeof(int));
         }
-        if (attentionParallel && inputSlot < 0) {
+        if (attentionParallel && inputSlot < 0 && !deviceVerifyInputs) {
             auto &local = attentionParallel->ranks[rank];
             auto &group = attentionParallel->groups[attentionParallel->runtime.Layout().AttentionOwner(rank)];
             if (!group.positions.empty()) {
                 local.positions.dataType = FLOAT32; local.positions.UpdateUnitSize();
                 local.positions.Resize({1, (int)group.positions.size()});
                 local.positions.ToDevice(CUDA, {tpDevices[rank]}, false); local.positions.Allocate(false);
-                FastllmCudaCopyFromHostToDevice(local.positions.cudaData,
+                FastllmCudaCopyMtpHostInput(local.positions.cudaData,
                     group.positions.data(), group.positions.size() * sizeof(float));
                 FastllmCudaNaiveVerifyLengths(local.positions, local.liveKeys);
             }
         }
         if (storage.cacheDirty) {
-            FastllmCudaCopyFromHostToDevice(storage.cacheTable.cudaData,
+            if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheTable.cudaData,
+                storage.hostCache.data(), storage.hostCache.size() * sizeof(void *)), "Cannot upload verification cache bindings.");
+            else FastllmCudaCopyMtpHostInput(storage.cacheTable.cudaData,
                 storage.hostCache.data(), storage.hostCache.size() * sizeof(void *));
             storage.cacheDirty = false;
         }
         if (storage.mapsDirty) {
-            FastllmCudaCopyFromHostToDevice(storage.cacheMaps.cudaData,
+            if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheMaps.cudaData,
+                storage.hostMaps.data(), storage.hostMaps.size()), "Cannot upload verification cache mapping.");
+            else FastllmCudaCopyMtpHostInput(storage.cacheMaps.cudaData,
                 storage.hostMaps.data(), storage.hostMaps.size());
             storage.mapsDirty = false;
         }
@@ -2900,7 +3013,29 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 !batch->proposals->rows.empty()) {
             const auto &src = *batch->proposals;
             for (auto event : src.ready) FastllmCudaCurrentThreadStreamWaitEvent(event);
-            AssertInFastLLM(FastllmCudaMtpGatherVerifyIds((float *)buf.inputIds.cudaData,
+            if (deviceVerifyInputs) {
+                const int width = tpServingState->verifyWidth;
+                auto &local = attentionParallel->ranks[rank];
+                const int localSlots = localSequences->size();
+                const int slots = state.rows / width;
+                AssertInFastLLM(src.rows.size() == src.continuationRows.size() &&
+                    src.rows.size() == src.promptPositions.size() && src.rows.size() <= size_t(slots) &&
+                    local.positions.cudaData && local.liveKeys.cudaData &&
+                    local.positions.expansionBytes >= size_t(localSlots) * width * sizeof(float) &&
+                    local.liveKeys.expansionBytes >= size_t(localSlots) * width * sizeof(int),
+                    "Invalid continued verification storage.");
+                local.positions.Resize({1, localSlots * width});
+                local.liveKeys.Resize({localSlots * width});
+                std::vector<FastllmMtpVerifyRow> rows(slots, {nullptr, nullptr, 0, 0, 0, -1});
+                for (size_t i = 0; i < src.rows.size(); ++i)
+                    rows[i] = {src.rows[i], src.continuationRows[i], src.strides[i],
+                        attentionParallel->verifyLengths->at(i), src.promptPositions[i], -1};
+                for (int i = 0; i < localSlots; ++i) rows.at(localSequences->at(i)).localSlot = i;
+                AssertInFastLLM(FastllmCudaMtpGatherVerifyInputs((float *)buf.inputIds.cudaData,
+                    (float *)buf.positions.cudaData, (int *)buf.liveKeys.cudaData, (float *)local.positions.cudaData,
+                    (int *)local.liveKeys.cudaData, rows.data(), slots, localSlots, width, weight["lm_head.weight"].dims[0]),
+                    "Cannot assemble continued verification inputs.");
+            } else AssertInFastLLM(FastllmCudaMtpGatherVerifyIds((float *)buf.inputIds.cudaData,
                 tpServingState->verifyWidth, src.rows.data(), src.strides.data(),
                 attentionParallel->verifyLengths->data(), src.rows.size(), weight["lm_head.weight"].dims[0]),
                 "Cannot assemble draft verification tokens.");
@@ -2929,11 +3064,14 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
         // the whole family instead of exhausting one lease per captured shape.
         FastllmCudaLinearGraphScope linearScope(storage.linearGraphWorkspace);
 #endif
+        const bool gatherBf16 = state.verifying && attentionParallel && !state.selection.count &&
+            weight["lm_head.weight"].dataType == BFLOAT16;
         RunTarget(buf.inputIds, buf.positions, kv, config,
-                  state.verifying || state.collectHidden ? &r.features : nullptr, rank, embedding, &buf, batch);
+                  state.verifying || state.collectHidden ? &r.features : nullptr, rank, embedding, &buf, batch, gatherBf16);
         const bool unsafeMoe = FastllmCudaMergeMOEUsedGraphUnsafeFallback();
         if (unsafeMoe) r.ok = false;
         r.directSamplingLogits = buf.directSamplingLogits;
+        r.replicatedLmHead = buf.replicatedLmHead;
         const bool separateSelection = state.mode == TPDecodeState::Capture &&
             !attentionParallel && tpServingState && tpServingState->preparing && state.selection.count;
         if (state.selection.count && !separateSelection)
@@ -3065,7 +3203,7 @@ Data NaiveN05FlashModel::ForwardTensorParallel(const Data &inputIds, const Data 
     // Only the proposal continuation installs per-rank body dependencies.
     // Other target work (notably a short tail after a batched subgroup) must
     // not race a prefetched collective on independent multi-GPU streams.
-    if (!capture || !capture->prepareDraft) JoinDraftLookahead();
+    if ((!capture || !capture->prepareDraft) && !TargetWaitsForDraftOnDevice(capture, batch)) JoinDraftLookahead();
 
     auto *trace = inference_trace::CurrentForward();
     PrepareTensorParallel();
@@ -3352,7 +3490,7 @@ Data NaiveN05FlashModel::ForwardTensorParallel(const Data &inputIds, const Data 
     const int swaHeads = sliding.heads / tpDevices.size();
     const int swaKvHeads = std::max(1, sliding.kvHeads / (int)tpDevices.size());
     const bool eagerRingVerify = verify && window == 128 && sliding.headDim == 192 &&
-        sliding.valueDim == 128 && (swaHeads < 64 || swaHeads / swaKvHeads != 8) &&
+        sliding.valueDim == 128 && (tpDevices.size() == 1 || swaHeads < 64 || swaHeads / swaKvHeads != 8) &&
         (batch ? std::all_of(batch->lengths.begin(), batch->lengths.end(),
             [](int count) { return count > 0 && count <= 8; }) : rows > 0 && rows <= 8);
     bool ringVerify = verify && tpSwaRingCache && (graphDecode || eagerRingVerify);
@@ -3571,7 +3709,11 @@ Data NaiveN05FlashModel::ForwardTensorParallel(const Data &inputIds, const Data 
                 linearizeVerifyRing();
                 ringVerify = false;
             }
-        } else state.captured = true;
+        } else {
+            state.captured = true;
+            state.replicatedLmHead = !state.ranks.empty() && std::all_of(state.ranks.begin(), state.ranks.end(),
+                [](const auto &r) { return r->replicatedLmHead; });
+        }
     }
     // Startup uses borrowed descriptor-only caches, not normal request-owned
     // pages. A failed shape is simply unavailable; eager fallback starts with
@@ -3917,9 +4059,14 @@ Data NaiveN05FlashModel::RunDraftHead(Data &hidden) {
 }
 
 void NaiveN05FlashModel::RunDraftHead(Data &hidden, Data &output) {
-    if (tpDevices.empty()) {
-        if (hidden.dims[1] > 1) MatMulTransB(hidden, weight["lm_head.weight"], output);
-        else Linear(hidden, weight["lm_head.weight"], Data(), output);
+#ifdef USE_CUDA
+    // The generic head shares its staging buffers with the sharded DP projection.
+    if (CanShardDraftHead()) JoinDraftHeadLookahead();
+#endif
+    if (tpDevices.size() <= 1) {
+        Data &head = DraftWeight("lm_head.weight");
+        if (hidden.dims[1] > 1) MatMulTransB(hidden, head, output);
+        else Linear(hidden, head, Data(), output);
         return;
     }
 #ifdef USE_CUDA

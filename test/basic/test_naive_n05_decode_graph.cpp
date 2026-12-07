@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cuda_runtime_api.h>
 #include <cuda_fp8.h>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -56,11 +57,11 @@ struct PackedOutput {
         view = {static_cast<uint8_t *>(values.cudaData), static_cast<uint8_t *>(scales.cudaData),
                 rows, width, pitch};
     }
-    void Check(const Data &output, int first = 0) const {
+    void Check(const Data &output, int first = 0, float minimum = 0.f) const {
         auto bf16 = Read<uint16_t>(output);
         auto bytes = Read<uint8_t>(values), exponents = Read<uint8_t>(scales);
         for (int row = 0; row < int(bf16.size() / view.width); ++row) for (int col = 0; col < view.width; col += 32) {
-            float block[32], maximum = 0.f;
+            float block[32], maximum = minimum;
             for (int i = 0; i < 32; ++i) {
                 uint32_t bits = uint32_t(bf16[row * view.width + col + i]) << 16;
                 std::memcpy(&block[i], &bits, sizeof(bits));
@@ -151,6 +152,51 @@ struct Graph {
 };
 // One long-capacity graph must also handle shorter requests, padding, and
 // dense/sparse transitions. Compare every live row to ordinary eager attention.
+// ERNIE adds 128 causal-window entries to its 2048 indexed keys. Exercise
+// both the final softmax tile and invalid slots in a shorter co-batched row.
+static void TestExtendedDsaWindow() {
+    constexpr int count = 2176, width = 256;
+    Data query(BFLOAT16), key(BFLOAT16), value(BFLOAT16), ids(INT32), sink(FLOAT32), output;
+    auto zero = [](Data &x, std::vector<int> dims) {
+        x.Resize(dims);
+        x.ToDevice(CUDA, {0}, false);
+        x.Allocate(true);
+    };
+    zero(query, {2, 1, width});
+    zero(key, {count, width});
+    zero(value, {count, width});
+    zero(ids, {2, count});
+    zero(sink, {1});
+    std::vector<uint16_t> values(count * width, 0);
+    std::fill_n(values.begin(), width, Float32ToBFloat16RNEBits(1.f));
+    std::fill(values.begin() + 2048 * width, values.end(), Float32ToBFloat16RNEBits(1.f));
+    Cuda(cudaMemcpy(value.cudaData, values.data(), value.GetBytes(), cudaMemcpyHostToDevice));
+    std::vector<int> selected(2 * count, -1);
+    selected[0] = 0;
+    std::iota(selected.begin() + count, selected.end(), 0);
+    Cuda(cudaMemcpy(ids.cudaData, selected.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+    std::vector<FastllmNaiveDSARow> rows(2);
+    for (int b = 0; b < 2; ++b) {
+        auto &row = rows[b];
+        row.key = key.cudaData;
+        row.value = value.cudaData;
+        row.keyStride = width;
+        row.capacity = row.length = b ? count : 1;
+        row.selectedCount = count;
+        row.indices = static_cast<int *>(ids.cudaData) + b * count;
+    }
+    FastllmNaiveDecodeScratch scratch;
+    FastllmCudaNaiveBatchDSADecode(query, sink, rows, 1, 1, width, width, scratch, output);
+    auto actual = Read<uint16_t>(output);
+    for (int i = 0; i < 2 * width; ++i) {
+        uint32_t bits = uint32_t(actual[i]) << 16;
+        float v;
+        std::memcpy(&v, &bits, sizeof(v));
+        Require(std::abs(v - (i < width ? .5f : 129.f / (count + 1))) < .001f,
+                "batched 2176-key DSA softmax/window mismatch");
+    }
+    ++checks;
+}
 static void TestMixedRegionAttention() {
     constexpr int rows = 4, heads = 64, kvHeads = 4, capacity = 8192, stride = kvHeads * 192 + 128;
     Data q(BFLOAT16), iq(BFLOAT16), iw(BFLOAT16), live(INT32), sink(FLOAT32), actual;
@@ -343,6 +389,13 @@ static void TestResidualNorm(int channels, int rows = 1, bool unalignedWeight = 
         weight.Resize({channels});
         weight.FakeFrom(weightStorage, sizeof(float));
     } else Upload(weight, {channels}, 93);
+    const bool hopperBlock32 = verifyPack && FastllmCudaRuntimeArch() == 90 && rows > 64 && rows <= 128;
+    if (hopperBlock32) {
+        // Exercise a zero group and a nonzero group smaller than the standalone quantizer floor.
+        float gains[64]{};
+        std::fill(gains + 32, gains + 64, 1.e-6f);
+        Cuda(cudaMemcpy(weight.cudaData, gains, sizeof(gains), cudaMemcpyHostToDevice));
+    }
     Upload(expected, {1, rows, channels}, 94);
     auto original = Read<uint16_t>(hidden);
     PackedOutput packed;
@@ -364,7 +417,7 @@ static void TestResidualNorm(int channels, int rows = 1, bool unalignedWeight = 
         graph.Run();
         Require(Read<uint16_t>(hidden) == Read<uint16_t>(reference), "fused residual differs");
         Require(Read<uint16_t>(actual) == Read<uint16_t>(expected), "fused norm differs");
-        if (channels == 4096 && packed.view.values) packed.Check(actual);
+        if (channels == 4096 && packed.view.values) packed.Check(actual, 0, hopperBlock32 ? 1.e-4f : 0.f);
         original = Read<uint16_t>(reference);
         ++checks;
     }
@@ -684,12 +737,15 @@ static void TestSwaBatch(int batch, int heads, int kvHeads) {
     std::vector<int> lengths(batch, 128);
     Cuda(cudaMemcpy(live.cudaData, lengths.data(), batch * sizeof(int), cudaMemcpyHostToDevice));
     PackedOutput packed;
-    if (heads == 64 && batch == 1) packed.Init(batch, heads * 128);
+    if ((heads == 32 || heads == 64) && batch == 1) packed.Init(batch, heads * 128);
+    // The 64-head wide output tile on SM90/120 produces BF16 only.
+    const int arch = FastllmCudaRuntimeArch();
+    const bool expectPacked = packed.view.values && (heads == 32 || (arch != 90 && arch != 120));
     Graph graph;
     graph.Capture([&]() {
         auto view = packed.view;
         FastllmCudaNaiveBatchSWADecode(query, sink, rows, live, heads, kvHeads, actual, &view);
-        if (packed.view.values) Require(view.values, "SWA producer rejected eligible view");
+        Require(view.values == (expectPacked ? packed.view.values : nullptr), "unexpected SWA projection admission");
     });
     for (int prefix : {1, 127, 707}) {
         for (int b = 0; b < batch; ++b) lengths[b] = prefix + b;
@@ -705,10 +761,10 @@ static void TestSwaBatch(int batch, int heads, int kvHeads) {
                 128, heads, kvHeads, 192, 128, 128, scratch, result, true);
         }
         Require(Read<uint16_t>(actual) == Read<uint16_t>(expected), "batched SWA differs from individual rows");
-        if (packed.view.values) packed.Check(actual);
+        if (expectPacked) packed.Check(actual);
         ++checks;
     }
-    if (!packed.view.values) return;
+    if (!expectPacked) return;
     for (Data *cache : {&keys[0], &values[0]}) {
         std::vector<uint8_t> bytes(cache->Count(0));
         for (size_t i = 0; i < bytes.size(); ++i)
@@ -945,8 +1001,8 @@ static void TestRouterBatch(int batch, int pattern, int experts = 256) {
     FastllmCudaSetLinearExactBatchThreshold(previous);
 }
 
-static void TestVerifyRouter() {
-    constexpr int rows = 129, experts = 256, hidden = 4096, top = 8;
+static void TestVerifyRouter(int rows = 129) {
+    constexpr int experts = 256, hidden = 4096, top = 8;
     Data x(BFLOAT16), w(FLOAT32), bias(FLOAT32), scratch(FLOAT32), ids(INT32), weights(FLOAT32), ref(FLOAT32);
     Upload(x, {rows, hidden}, 201);
     Upload(w, {experts, hidden}, 202);
@@ -955,19 +1011,27 @@ static void TestVerifyRouter() {
     scratch.ToDevice(DataDevice::CUDA, {0}, false);
     scratch.Allocate(false);
     Data smallScratch(FLOAT32);
-    Require(!FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
-            "verify router accepted missing scratch");
-    cudaDeviceProp prop;
-    Cuda(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major != 10 || (prop.minor != 0 && prop.minor != 3) || CUDART_VERSION < 12080) return;
-    Data small;
-    small.Resize({127, hidden});
-    small.FakeFrom(x, 0);
-    Require(!FastllmCudaNaiveVerifyRouter(small, w, bias, scratch, ids, weights, top, true, 1.f),
-            "verify router accepted small batch");
+    const int arch = FastllmCudaRuntimeArch();
+    bool hopper = false;
+#ifdef FASTLLM_ENABLE_NAIVE_INDEXER_SM90
+    hopper = arch == 90;
+#endif
+    if (hopper) {
+        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
+                "Hopper router workspace fallback failed");
+    } else {
+        Require(!FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
+                "verify router accepted missing scratch");
+        if ((arch != 100 && arch != 103) || CUDART_VERSION < 12080) return;
+        Data small;
+        small.Resize({127, hidden});
+        small.FakeFrom(x, 0);
+        Require(!FastllmCudaNaiveVerifyRouter(small, w, bias, scratch, ids, weights, top, true, 1.f),
+                "verify router accepted small batch");
+    }
     Graph graph;
     graph.Capture([&]() {
-        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, scratch, ids, weights, top, true, 1.7f),
+        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, hopper ? smallScratch : scratch, ids, weights, top, true, 1.7f),
                 "large verify router unsupported");
     });
     for (int pass = 0; pass < 2; ++pass) {
@@ -1035,7 +1099,46 @@ static void TestIndexerKeyNorm(int rows) {
     Require(Read<uint16_t>(input) == before, "unsupported Indexer norm changed input");
 }
 
+static void TestEightRowSelection() {
+    constexpr int rows = 8, experts = 256, top = 8;
+    Data logits(FLOAT32), bias(FLOAT32), ids(INT32), scores(FLOAT32), refIds(INT32), refScores(FLOAT32);
+    Upload(logits, {rows, experts}, 215); Upload(bias, {experts}, 216);
+    Upload(ids, {rows, top}, 217); Upload(scores, {rows, top}, 218);
+    Upload(refIds, {rows, top}, 219); Upload(refScores, {rows, top}, 220);
+    for (bool normalize : {false, true}) {
+        Graph graph;
+        graph.Capture([&] {
+            Require(FastllmCudaSelectExpert(logits, &bias, ids, scores, top, normalize, 1.7f), "batched selection");
+        });
+        std::vector<float> values(rows * experts), offsets(experts);
+        for (int pattern = 0; pattern < 5; ++pattern) {
+            for (int e = 0; e < experts; ++e) offsets[e] = pattern == 0 ? (e % 5) * .001f : 0.f;
+            for (int i = 0; i < rows * experts; ++i) {
+                const int e = i % experts;
+                values[i] = pattern == 0 ? std::sin(i * .185f) :
+                    pattern == 1 ? .5f : pattern == 2 ? (i % 17) * .025f :
+                    pattern == 3 ? (e < 7 ? float(8 - e) : .25f) :
+                    (e == 0 ? std::numeric_limits<float>::quiet_NaN() : float(e) / experts);
+            }
+            Cuda(cudaMemcpy(logits.cudaData, values.data(), logits.GetBytes(), cudaMemcpyHostToDevice));
+            Cuda(cudaMemcpy(bias.cudaData, offsets.data(), bias.GetBytes(), cudaMemcpyHostToDevice));
+            graph.Run();
+            for (int row = 0; row < rows; ++row) {
+                Data x(FLOAT32, {1, experts}), idx(INT32, {1, top}), mix(FLOAT32, {1, top});
+                x.FakeFrom(logits, row * experts * sizeof(float));
+                idx.FakeFrom(refIds, row * top * sizeof(int));
+                mix.FakeFrom(refScores, row * top * sizeof(float));
+                Require(FastllmCudaSelectExpert(x, &bias, idx, mix, top, normalize, 1.7f), "reference selection");
+            }
+            Require(Read<int>(ids) == Read<int>(refIds), "batched selection changed an expert");
+            Require(Read<float>(scores) == Read<float>(refScores), "batched selection changed a weight");
+            ++checks;
+        }
+    }
+}
+
 static void TestRouters() {
+    TestEightRowSelection();
     for (int batch : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 23, 24, 31, 32, 33, 48, 64, 65, 128})
         for (int pattern = 0; pattern < 3; ++pattern) TestRouterBatch(batch, pattern);
 }
@@ -1046,15 +1149,27 @@ int main(int argc, char **argv) {
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             return 77;
         FastllmCudaSetDevice(0);
+        if (argc == 2 && std::strcmp(argv[1], "--extended-dsa-window") == 0) {
+            TestExtendedDsaWindow();
+            std::puts("EXTENDED DSA WINDOW PASS");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--router-batch") == 0) {
             TestRouters();
             std::puts("ROUTER BATCH PASS");
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--verify-qkv-pack") == 0) {
+            if (FastllmCudaRuntimeArch() != 90) return 77;
+            for (int rows : {65, 128}) TestResidualNorm(4096, rows, false, true);
+            std::printf("Verification QKV pack PASS (%d graph checks)\n", checks);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--projection-pack") == 0) {
             TestResidualNorm(4096, 1);
             TestResidualNorm(4096, 8);
             TestResidualNorm(2048, 2); // BF16 fallback clears the requested side output.
+            TestSwaBatch(1, 32, 4);
             TestSwaBatch(1, 64, 8);
             if (FastllmCudaRuntimeArch() == 103) {
                 TestVerifySwaPacking();
@@ -1075,6 +1190,7 @@ int main(int argc, char **argv) {
         for (int rows : {1, 2, 3, 4, 8, 33}) TestIndexerKeyNorm(rows);
         if (!FastllmCudaNaiveDecodeGraphSupported())
             return 77;
+        TestExtendedDsaWindow();
         TestMixedRegionAttention();
         for (int batch : {1, 4, 8, 32, 64})
             for (int heads : {16, 64}) TestPaddedAttention(batch, heads, 192, 128, true, true, true);
@@ -1088,6 +1204,11 @@ int main(int argc, char **argv) {
             for (int pattern = 0; pattern < 3; ++pattern) TestRouterBatch(batch, pattern);
         TestRouterBatch(33, 2, 255);
         TestVerifyRouter();
+#ifdef FASTLLM_ENABLE_NAIVE_INDEXER_SM90
+        if (FastllmCudaRuntimeArch() == 90) {
+            for (int rows : {8, 32, 64, 96}) TestVerifyRouter(rows);
+        }
+#endif
         TestRouters();
         for (int batch : {1, 2, 3, 4, 17})
             for (int heads : {4, 8, 16})

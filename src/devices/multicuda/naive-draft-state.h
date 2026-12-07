@@ -31,11 +31,6 @@
 
 namespace fastllm {
 namespace naive_draft_detail {
-inline int DraftGraphBucket(int count, int limit) {
-    int bucket = 1;
-    while (bucket < count && bucket <= INT_MAX / 2) bucket *= 2;
-    return std::max(count, std::min(bucket, limit));
-}
 
 inline void ClearDraftPrefixHidden(Data &hidden) {
     // Data's default assignment would discard the owning GPU pointer.
@@ -295,14 +290,125 @@ struct NaiveN05FlashModel::DraftWorkspace {
     // request or geometry must drain it before either allocation can be reused.
     struct OwnerReplay {
         std::mutex mutex;
-        std::shared_ptr<DraftContext> request;
+        struct Slot {
+            std::shared_ptr<DraftContext> owner;
+            int anchor, length;
+            std::shared_ptr<void> lease;
+            float arrivalTemperature = -1.f;
+            std::shared_ptr<MimoToolGrammar> grammar;
+            int grammarState = 0;
+        };
+        std::vector<Slot> slots;
         std::shared_ptr<DraftWorkspace> bucket;
-        int anchor = -1, length = 0;
+        bool consumed = false;
+        void *previewExec = nullptr;
+        bool stagedConstraints = false;
+        uint64_t previewSeed = 0;
+        std::vector<float> previewTemperatures;
+        bool ConsumeHead(void *exec, const std::vector<float> &temperatures) {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (!consumed || !previewExec) return false;
+            const bool match = previewExec == exec && previewTemperatures == temperatures &&
+                               FastllmCudaPeekDraftSamplingSeed() == previewSeed;
+            previewExec = nullptr;
+            if (match) FastllmCudaNextDraftSamplingSeed();
+            return match;
+        }
+        bool Contains(const DraftContext *ctx) const {
+            return std::any_of(slots.begin(), slots.end(), [&](const Slot &s) { return s.owner.get() == ctx; });
+        }
+        bool Matches(const std::vector<int> &rows, const std::vector<DraftContext *> &contexts,
+                     const std::vector<int> &tokens) const {
+            if (!bucket || consumed || slots.size() != rows.size()) return false;
+            for (size_t j = 0; j < rows.size(); ++j) {
+                const int i = rows[j];
+                const Slot &s = slots[j];
+                if (s.owner.get() != contexts[i] || s.anchor != tokens[i] || s.length != contexts[i]->committed + 1)
+                    return false;
+            }
+            return true;
+        }
+        void Reset() {
+            stagedConstraints = false;
+            bucket.reset();
+            previewExec = nullptr;
+            slots.clear();
+            consumed = false;
+        }
         void Join() {
             if (bucket) FastllmCudaEventSynchronize(bucket->done);
-            bucket.reset(); request.reset(); anchor = -1;
+            Reset();
         }
     } ownerReplay;
+    // Completing a request can race its already-enqueued read-only draft
+    // backbone. Drop ownership off the scheduler thread once that read ends.
+    struct RetirementQueue {
+        struct Entry { int device; std::shared_ptr<void> done; OwnerReplay::Slot slot; };
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<Entry> pending;
+        bool closing = false;
+        std::thread worker;
+        RetirementQueue() : worker([this] {
+            for (;;) {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return closing || !pending.empty(); });
+                if (pending.empty()) return;
+                auto item = std::move(pending.front());
+                pending.pop_front();
+                lock.unlock();
+                FastllmCudaSetDevice(item.device);
+                FastllmCudaEventSynchronize(item.done.get());
+                if (item.slot.owner) item.slot.owner->retiringReaders.fetch_sub(1, std::memory_order_release);
+            }
+        }) {}
+        ~RetirementQueue() {
+            { std::lock_guard<std::mutex> lock(mutex); closing = true; }
+            changed.notify_one();
+            worker.join();
+        }
+        void Add(int device, std::shared_ptr<void> done, OwnerReplay::Slot &slot) {
+            { std::lock_guard<std::mutex> lock(mutex);
+              pending.push_back({device, std::move(done), slot});
+              if (slot.owner) slot.owner->retiringReaders.fetch_add(1, std::memory_order_relaxed); }
+            slot.owner.reset();
+            slot.lease.reset();
+            changed.notify_one();
+        }
+    };
+    std::unique_ptr<RetirementQueue> retirements;
+    FastllmCudaRetirementEvents retirementEvents;
+    std::shared_ptr<void> RecordRetirement(void *lastUse) {
+        const int previous = FastllmCudaGetDevice();
+        FastllmCudaSetDevice(device);
+        try {
+            auto event = retirementEvents.Record(continuationStream, lastUse);
+            FastllmCudaSetDevice(previous);
+            return event;
+        } catch (...) {
+            FastllmCudaSetDevice(previous);
+            throw;
+        }
+    }
+    // A speculative projection uses the normal vocabulary-shard buffers. The
+    // request registry lock protects its row order and the generation of done.
+    std::vector<std::vector<int>> projectedHeadRows;
+    std::vector<const void *> gatheredHeadBuffers;
+    bool replicatedHeadProjected = false;
+    void *gatheredHeadReady = nullptr;
+    void DrainProjectedHead() {
+        if (projectedHeadRows.empty()) return;
+        const int previous = FastllmCudaGetDevice();
+        for (size_t i = 0; i < tpRanks.size(); ++i) {
+            auto &rank = *tpRanks[i];
+            FastllmCudaSetDevice(rank.device);
+            FastllmCudaEventSynchronize(gatheredHeadBuffers[i] ? rank.gatheredHeadReady : rank.done);
+        }
+        FastllmCudaSetDevice(previous);
+        projectedHeadRows.clear();
+        gatheredHeadBuffers.clear();
+        replicatedHeadProjected = false;
+    }
     void *ownerPacket = nullptr;
     bool UploadOwner(const DraftContext &context, int anchor, int length, Data &table) {
         const size_t slots = 2 * context.kv.size(), bytes = (slots + 1) * sizeof(uint64_t);
@@ -354,7 +460,102 @@ struct NaiveN05FlashModel::DraftWorkspace {
             "Draft input upload failed.");
         FastllmCudaEventRecordCurrentThread(inputUploaded); inputInFlight = true;
     }
-    Data combined, projected, committedHidden, contextAll, prefixStorage, contextSelected, contextRaw, contextPointers;
+    Data combined, projected, committedHidden, contextAll, prefixStorage, contextSelected, contextRaw, contextPointers, kvSlots;
+    struct AsyncProject {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::thread worker;
+        std::function<bool()> task;
+        void *waitEvent = nullptr;
+        void *startEvent = nullptr;
+        void *doneEvent = nullptr;
+        int device = -1;
+        bool hasWork = false;
+        bool result = false;
+        bool stopping = false;
+        bool inFlight = false;
+        std::exception_ptr error;
+        void EnsureWorker(int dev) {
+            if (!doneEvent) doneEvent = FastllmCudaEventCreate();
+            if (!startEvent) startEvent = FastllmCudaEventCreate();
+            if (worker.joinable()) return;
+            device = dev;
+            worker = std::thread([this, dev] {
+                FastllmCudaSetDevice(dev);
+                auto exec = std::make_unique<Executor>();
+                exec->SetFirstDevice("cuda:" + std::to_string(dev));
+                SetCurrentThreadExecutor(exec.get());
+                for (;;) {
+                    std::function<bool()> fn;
+                    void *ev = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        cv.wait(lock, [&] { return stopping || hasWork; });
+                        if (stopping && !hasWork) return;
+                        fn = std::move(task);
+                        ev = waitEvent;
+                    }
+                    bool ok = false;
+                    std::exception_ptr err;
+                    try {
+                        FastllmCudaSetDevice(dev);
+                        if (ev) FastllmCudaCurrentThreadStreamWaitEvent(ev);
+                        ok = fn();
+                        if (ok) FastllmCudaEventRecordCurrentThread(doneEvent);
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        result = ok;
+                        error = err;
+                        hasWork = false;
+                    }
+                    cv.notify_one();
+                }
+            });
+        }
+        void Start(int dev, void *ev, std::function<bool()> fn) {
+            EnsureWorker(dev);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                task = std::move(fn);
+                waitEvent = ev;
+                hasWork = true;
+                inFlight = true;
+                error = nullptr;
+                result = false;
+            }
+            cv.notify_one();
+        }
+        bool Join() {
+            if (!inFlight) return false;
+            std::exception_ptr err;
+            bool ok = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return !hasWork; });
+                ok = result;
+                err = error;
+                error = nullptr;
+                inFlight = false;
+            }
+            if (err) std::rethrow_exception(err);
+            return ok;
+        }
+        void Stop() {
+            if (worker.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stopping = true;
+                }
+                cv.notify_one();
+                worker.join();
+            }
+            if (doneEvent) { FastllmCudaEventDestroy(doneEvent); doneEvent = nullptr; }
+            if (startEvent) { FastllmCudaEventDestroy(startEvent); startEvent = nullptr; }
+        }
+    } asyncProject;
     std::vector<Layer> layers;
     // Captured QKV descriptors belong to their graph variant; layer scratch is shared.
     std::vector<Data> batchDescriptors;
@@ -368,6 +569,10 @@ struct NaiveN05FlashModel::DraftWorkspace {
     std::vector<std::pair<Data, Data>> tpKV;
     void *ready = nullptr, *done = nullptr, *verifyLogitsReady = nullptr;
     void *readySource = nullptr, *readyStream = nullptr;
+    Data continuation, reorderedBody;
+    Data repairedHead;
+    void *continuationStream = nullptr, *continuationReady = nullptr;
+    void *acceptTicket = nullptr;
     // A different device may wait after the producer changes CPU threads.
     // Publish from a stable explicit stream on the owning device.
     void RecordPeerEvent(void *&event) {
@@ -435,9 +640,14 @@ struct NaiveN05FlashModel::DraftRound {
         return lastTokens ? *lastTokens : LastTokensUnit(config.last_n);
     }
     int anchor, limit, oldLength, vocab = 0;
+    int maxAccepted; // Logical output budget, excluding the final token.
     bool greedy = false;
     int sampledAccepted = -1, sampledNext = -1;
     std::vector<std::pair<Data, Data>> *ownerCommitKV = nullptr;
+    int continuationSlot = -1;
+    void *continuationReady = nullptr;
+    bool recoveredAnchor = false, submittedBody = false;
+    const std::vector<std::pair<Data, Data>> *bodyOwnerKey = nullptr;
     bool targetCommitted = false, draftCommitted = false, singleOwnerBody = false;
     bool collectiveDynamicKV = false;
     TargetCapture::FeatureRows feature;
@@ -448,11 +658,12 @@ struct NaiveN05FlashModel::DraftRound {
     std::vector<std::vector<float>> q;
     size_t proposalOffset = 0; // FP32 elements from this batch's probability storage
     int samplingRank = -1;
+    int targetLogitSlot = -1;
     Data *targetLogits = nullptr;
     std::shared_ptr<DraftWorkspace> proposalOwner;
     TargetCapture *earlyCapture = nullptr;
     std::function<void(const std::vector<TargetCapture::DraftInput> &,const std::function<void()> &)> enqueueVerification;
-    bool deferIds = false;
+    bool deferIds = false, gatheredHead = false;
     int proposalRow = -1;
     const Data &ProposalStorage() const {
 #ifdef USE_CUDA
@@ -467,7 +678,7 @@ struct NaiveN05FlashModel::DraftRound {
     DraftRound(NaiveN05FlashModel &model, DraftContext &context, const GenerationConfig &config,
                int anchor, int limit)
         : model(model), context(context), config(config),
-          anchor(anchor), limit(limit), oldLength(context.committed) {}
+          anchor(anchor), limit(limit), oldLength(context.committed), maxAccepted(limit) {}
 
     int NextBackboneAnchor(int accepted, int next) const {
         // This lookahead advances neither sampling state nor committed KV.
@@ -479,7 +690,10 @@ struct NaiveN05FlashModel::DraftRound {
         int remaining = std::min(model.draftTokens,model.max_positions-committed-1);
         if (config.output_token_limit > 0)
             remaining = std::min(remaining,config.output_token_limit-(committed-config.input_token_length)-1);
-        if (remaining < model.draftTokens) return -1;
+        if (remaining < model.draftTokens && !(remaining >= 0 && model.verifiedResultConsumer &&
+            model.IsPDDecode() && !model.saveHistoryChat &&
+            !model.HasPDResidentPrefixCache() && model.max_positions - committed - 1 >= model.draftTokens))
+            return -1;
         auto terminal = [&](int token) {
             return token == model.eos_token_id || model.eos_token_ids.count(token) || config.stop_token_ids.count(token);
         };
@@ -490,7 +704,7 @@ struct NaiveN05FlashModel::DraftRound {
     }
     int Publish(int accepted, int next) {
         ++context.rounds;
-        context.proposed += proposed.size();
+        context.proposed += std::min(int(proposed.size()), maxAccepted);
         context.accepted += accepted;
         for (int i = 1; i < accepted; ++i)
             context.pending.emplace_back(proposed[i - 1], proposed[i]);

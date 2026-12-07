@@ -2179,7 +2179,10 @@ namespace fastllm {
             GGUFWeightReplacePacked = 1, // 拆包替换，例如[128, 2048, 2048]的矩阵替换为128个 2048 * 2048，常见于moe
             GGUFWeightReplaceForceFP32 = 2, // 强行转为FP32, 主要是Embedding
             GGUFWeightReplaceForceFP16 = 3, // 强行转为FP16
-            GGUFWeightReplaceForceBF16 = 4
+            GGUFWeightReplaceForceBF16 = 4,
+            GGUFWeightReplaceTensorScale,
+            GGUFWeightReplacePlanarNVFP4,
+            GGUFWeightReplacePlanarQ8
         };
 
         GGUFWeightReplaceType type;
@@ -2224,6 +2227,9 @@ namespace fastllm {
     };
 
     void LoadDeepSeekV41UpstreamGGUFConfig(basellm *model, const json11::Json &params);
+    void RestoreQwenGGUFVisionPatch(basellm &model, const std::string &prefix);
+    void ConfigureQwen4GGUFVision(basellm &model, const std::string &path, int hiddenSize);
+    void PrepareQwen4GGUFTasks(const json11::Json &params, std::vector<ReadGGUFTask> &tasks);
     void PrepareDeepSeekV41UpstreamGGUFTasks(basellm *model, const json11::Json &params,
                                             std::vector<ReadGGUFTask> &tasks);
 
@@ -2235,7 +2241,15 @@ namespace fastllm {
     void WeightImportGGUFTensor(Data* weight, ggml_tensor *tensor, std::string &fileName, uint64_t offset, 
                                 GGUFWeightReplaceRule::GGUFWeightReplaceType replaceType = GGUFWeightReplaceRule::GGUFWeightReplaceType::GGUFWeightReplaceDirect);
 
+    std::map<std::string, float> TakeGGUFNVFP4Scales(std::vector<ReadGGUFTask> &tasks);
+    void WeightImportGGUFTensor(Data* weight, ggml_tensor *tensor, std::string &fileName, uint64_t offset,
+                                GGUFWeightReplaceRule::GGUFWeightReplaceType replaceType, float tensorScale);
+
     void ReadGGUFMetaData(const std::string &fileName, json11::Json &config);
+
+    void AppendGGUFTensorTasks(const std::string &arch, const std::string &fileName,
+                               const std::vector<std::pair<ggml_tensor, uint64_t>> &tensors,
+                               std::vector<ReadGGUFTask> &tasks);
 
     void AppendGGUFTasks(std::string arch, const std::string &fileName, std::vector <ReadGGUFTask> &tasks);
 

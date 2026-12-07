@@ -75,7 +75,7 @@ template<class T, class O> static void Run(DataType it, DataType ot, int batch, 
         int(it),int(ot),sequence,channels,Time(old),Time(now));
 }
 template<class T,class O> static void Suite(DataType it,DataType ot){
-    for(int sequence:{1,3,63,64,65,129})for(bool initialize:{false,true})for(bool silu:{false,true})
+    for(int sequence:{1,2,3,4,5,7,8,9,63,64,65,129})for(bool initialize:{false,true})for(bool silu:{false,true})
         Run<T,O>(it,ot,2,sequence,257,4,silu,initialize);
     Run<T,O>(it,ot,1,65,31,3,true,false);
     Run<T,O>(it,ot,1,4096,257,4,true,false);
@@ -107,6 +107,7 @@ int main(){
 #define SUITE(T,I) Suite<T,float>(I,FLOAT32);Suite<T,half>(I,FLOAT16);Suite<T,__nv_bfloat16>(I,BFLOAT16)
         SUITE(float,FLOAT32);SUITE(half,FLOAT16);SUITE(__nv_bfloat16,BFLOAT16);
 #undef SUITE
+        Run<half,half>(FLOAT16,FLOAT16,1,1024,256,4,true,false);
         Run<half,float>(FLOAT16,FLOAT32,1,8192,8192,4,true,false,true);
         Run<float,float>(FLOAT32,FLOAT32,1,8192,8192,4,true,false,true);
         puts("PASS causal prefill convolution: exact output and state, dtype and sequence boundaries");return 0;

@@ -1,3 +1,4 @@
+#include <chrono>
 #include "../devices/multicuda/naive-draft-state.h"
 namespace fastllm {
 using namespace naive_draft_detail;
@@ -94,7 +95,11 @@ std::string NaiveN05FlashModel::DraftPDLayout(bool localReplica) const {
         auto checkpoint = weight.dicts.find("dspark.model_path");
         layout += ":local:" + (checkpoint == weight.dicts.end() ? std::string() : checkpoint->second);
     }
-    for (int value : {draftLayers, draftBlock, draftHeads, draftKvHeads, draftHeadDim,
+    // P transfers committed KV only. Keep the v2 signature identical when D
+    // extrapolates the proposal width using the same checkpoint.
+    const auto trained = weight.dicts.find("dspark.block_size");
+    const int checkpointBlock = trained == weight.dicts.end() ? draftBlock : std::stoi(trained->second);
+    for (int value : {draftLayers, checkpointBlock, draftHeads, draftKvHeads, draftHeadDim,
                       draftWindow, ranks, divisor}) layout += ":" + std::to_string(value);
     return layout;
 }
@@ -138,11 +143,7 @@ void NaiveN05FlashModel::ExportDraftPDState(PDStateWriter &writer, const DraftCo
 
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraftPDState(
         PDStateReader &reader, int length, int device) {
-    std::shared_ptr<DraftContext> context;
-    {
-        std::lock_guard<std::mutex> guard(historyMutex);
-        context = CreateDraftContext({device});
-    }
+    auto context = CreateDraftContext({device});
 #ifdef USE_CUDA
     ApplyDraftDevice();
     if (draftTP) PrepareDraftContextTP(*context);
@@ -180,7 +181,7 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraf
     CheckDraftPD(tail.dims.empty() || (tail.dataType == BFLOAT16 && tail.dims.size() == 3 &&
         tail.dims[0] == 1 && tail.dims[1] > 0 && tail.dims[1] <= std::min(length, draftWindow + GetPageLen() - 1) &&
         tail.dims[2] == embed_dim), "Naive PD draft prefix tail shape mismatch.");
-    if (!tail.dims.empty()) context->prefixHidden.ToDevice(CUDA, std::vector<int>{draftTP ? draftTP->devices.front() : devices.front()});
+    if (!tail.dims.empty()) context->prefixHidden.ToDevice(CUDA, std::vector<int>{devices.front()});
     reader.End();
     context->committed = length;
 #endif
@@ -188,25 +189,33 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraf
 }
 
 #ifdef USE_CUDA
+// Prefix snapshots and the bounded continuation tail share the request's DP device.
+Data &NaiveN05FlashModel::PrepareDraftPrefixStorage(DraftContext &context, int rows) {
+    struct RestoreDevice {
+        int previous;
+        ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+    } restore{FastllmCudaGetDevice()};
+    const int device = draftTP ? draftTP->devices.at(draftTP->dataParallel ? context.deviceRank : 0) : restore.previous;
+    FastllmCudaSetDevice(device);
+    Data &storage = context.workspace->prefixStorage;
+    storage.dataType = BFLOAT16;
+    storage.UpdateUnitSize();
+    storage.Resize({1, rows, embed_dim});
+    storage.ToDevice(CUDA, {device}, false);
+    storage.Allocate(false);
+    return storage;
+}
+
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDDraft(int length, int device, bool keepTail) {
-    std::shared_ptr<DraftContext> draft;
-    {
-        std::lock_guard<std::mutex> guard(historyMutex);
-        draft = CreateDraftContext({device});
-    }
+    auto draft = CreateDraftContext({device});
     PrepareDraftContextTP(*draft);
     const std::vector<int> shape{1, std::min(length, draftWindow - 1), draftKvHeads * draftHeadDim};
     for (auto &pair : draft->kv) {
         ReserveDraftCache(pair.first, device, shape, draftWindow + draftBlock);
         ReserveDraftCache(pair.second, device, shape, draftWindow + draftBlock);
     }
-    // The normalized prefill features are consumed on the projection device.
-    // Keep the optional wire tail within the existing per-request workspace.
     if (keepTail) {
-        Data &tail = draft->workspace->prefixStorage;
-        tail.dataType = BFLOAT16; tail.UpdateUnitSize();
-        tail.Resize({1,std::min(length, draftWindow + GetPageLen() - 1),embed_dim});
-        tail.ToDevice(CUDA, std::vector<int>{draftTP->devices.front()}, false); tail.Allocate(false);
+        Data &tail = PrepareDraftPrefixStorage(*draft, std::min(length, draftWindow + GetPageLen() - 1));
         draft->prefixHidden.FakeFrom(tail, 0); draft->prefixHidden.Resize(tail.dims);
     }
     draft->committed = length;
@@ -214,9 +223,56 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDD
 }
 #endif
 
+std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::TakeIdleDraftContext(int rank) {
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    auto range = rank < 0 ? std::make_pair(idleDraftContexts.begin(), idleDraftContexts.end())
+                          : idleDraftContexts.equal_range(rank);
+    auto selected = idleDraftContexts.end();
+    for (auto it = range.second; it != range.first;) {
+        const auto &entry = (--it)->second;
+        if (entry.context->retiringReaders.load(std::memory_order_acquire) != 0) continue;
+        if (selected == idleDraftContexts.end() || entry.order > selected->second.order) selected = it;
+        // Equal keys retain insertion order. An unbound request can use any rank.
+        if (rank >= 0) break;
+    }
+    if (selected == idleDraftContexts.end()) return {};
+    auto context = std::move(selected->second.context);
+    idleDraftContexts.erase(selected);
+    return context;
+}
+
+void NaiveN05FlashModel::RecycleDraftContext(std::shared_ptr<DraftContext> context, bool replaceWhenFull) {
+    const size_t limit = maxBatch > 0 ? size_t(maxBatch) : 512;
+    const int rank = context->deviceRank;
+    std::shared_ptr<DraftContext> displaced;
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    auto victim = idleDraftContexts.end();
+    if (idleDraftContexts.size() >= limit) {
+        if (!replaceWhenFull) return;
+        victim = std::max_element(idleDraftContexts.begin(), idleDraftContexts.end(),
+            [](const auto &a, const auto &b) { return a.second.order < b.second.order; });
+    }
+    idleDraftContexts.emplace(rank, IdleDraft{++draftPoolOrder, std::move(context)});
+    if (victim != idleDraftContexts.end()) {
+        displaced = std::move(victim->second.context);
+        idleDraftContexts.erase(victim);
+    }
+}
+
+void NaiveN05FlashModel::SetIdleDraftContexts(std::vector<std::shared_ptr<DraftContext>> contexts) {
+    decltype(idleDraftContexts) warmed;
+    uint64_t order = 0;
+    for (auto &context : contexts) {
+        const int rank = context->deviceRank;
+        warmed.emplace(rank, IdleDraft{++order, std::move(context)});
+    }
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    idleDraftContexts.swap(warmed);
+    draftPoolOrder = order;
+}
+
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::CreateDraftContext(const std::vector<int> &devices) {
-    // The request lifecycle and caller hold historyMutex. Reuse storage only;
-    // reset every logical prefix, proposal and sampling state for a new request.
+    // Transfer only idle allocations. Logical prefix and sampling state belong to the new request.
     auto context = std::make_shared<DraftContext>();
     int owner = -1;
 #ifdef USE_CUDA
@@ -226,16 +282,8 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::CreateDraf
     }
 #endif
     context->deviceRank = owner;
-    if (idleDraftContexts.empty()) return context;
-    auto slot = std::prev(idleDraftContexts.end());
-    if (owner >= 0 && (*slot)->deviceRank != owner) {
-        auto match = std::find_if(idleDraftContexts.begin(), slot,
-            [owner](const auto &idle) { return idle->deviceRank == owner; });
-        if (match == slot) return context;
-        std::iter_swap(match, slot);
-    }
-    auto idle = std::move(*slot);
-    idleDraftContexts.pop_back();
+    auto idle = TakeIdleDraftContext(owner);
+    if (!idle) return context;
     context->deviceRank = idle->deviceRank;
     auto &storage = idle->kvBacking.empty() ? idle->kv : idle->kvBacking;
     context->kv.swap(storage);
@@ -596,7 +644,7 @@ Data &NaiveN05FlashModel::DraftWeight(const std::string &name) {
 Data NaiveN05FlashModel::RunDraftTarget(const Data &inputIds, const Data &positions,
         std::vector<std::pair<Data, Data>> &kv, const GenerationConfig &config,
         TargetCapture &capture, const TargetBatch *batch) {
-    if (!batch && capture.verifying && tpDevices.size() > 1 && tpSwaRingCache) {
+    if (!batch && capture.verifying && !tpDevices.empty() && tpSwaRingCache) {
         std::vector<std::pair<Data *, Data *>> caches;
         for (auto &pair : kv) caches.emplace_back(&pair.first, &pair.second);
         std::vector<GenerationConfig> configs{config};
@@ -666,57 +714,104 @@ void NaiveN05FlashModel::CommitTargetCaches(const std::vector<std::vector<std::p
         return;
     }
     if (CommitBoundVerifyCaches(caches, past, counts, written)) return;
-    // DP owns complete requests. Partition once, before entering the workers,
-    // so an EP8 worker visits only its local KV. TP peers share the root
-    // descriptors; the first owner publishes those once.
-    std::map<int, std::vector<size_t>> deviceRows;
-    for (size_t i = 0; i < caches.size(); ++i) {
-        if (tpDevices.empty()) deviceRows[-1].push_back(i);
-        else for (int device : caches[i]->front().first.dataDeviceIds) deviceRows[device].push_back(i);
-    }
-    auto commit = [&](int device) {
+    if (tpDevices.empty()) {
+        ApplyDraftDevice();
         std::map<int, std::vector<FastllmNaiveCacheCommit>> updates;
-        auto group = deviceRows.find(device);
-        if (group == deviceRows.end()) return;
-        for (size_t i : group->second) for (int layer = 0; layer < block_cnt; ++layer) {
+        for (size_t i = 0; i < caches.size(); ++i) for (int layer = 0; layer < block_cnt; ++layer) {
             auto &pair = caches[i]->at(layer);
-            Data &key = device < 0 ? pair.first : *pair.first.multiDeviceDatas.at(device);
-            Data &value = device < 0 ? pair.second : *pair.second.multiDeviceDatas.at(device);
-            if (slidingLayers[layer]) updates[key.dataDeviceIds.at(0)].push_back({&key, &value, past[i], counts[i]});
+            Data &key = pair.first, &value = pair.second;
+            if (slidingLayers[layer] && (!written || !written->at(i)))
+                updates[key.dataDeviceIds.at(0)].push_back({&key, &value, past[i], counts[i]});
             else for (Data *cache : {&key, &value}) {
-                const int length = past[i] + counts[i];
+                const int length = slidingLayers[layer] ? std::min(past[i] + counts[i], window - 1) : past[i] + counts[i];
                 FastllmNaiveResizeKVLength(*cache, length, cache->dims[2]);
                 if (cache->isPagedKVCache) cache->lastPageLen = length ? (length - 1) % cache->pageLen + 1 : 0;
             }
         }
         for (auto &entry : updates) { FastllmCudaSetDevice(entry.first); FastllmCudaNaiveBatchCommitSwaVerify(entry.second); }
-    };
-    if (tpDevices.empty()) { ApplyDraftDevice(); commit(-1); }
-    else {
-        std::vector<std::exception_ptr> errors(tpDevices.size());
-        tpWorkers.Run(tpDevices, [&](int rank) {
-            FastllmCudaSetDevice(tpDevices[rank]);
-            commit(tpDevices[rank]);
-            FastllmCudaSyncCurrentThreadStream();
-        }, errors);
-        for (auto error : errors) if (error) std::rethrow_exception(error);
-        // Local CUDA work is complete. Partition the independent root metadata
-        // across the same workers, retaining Resize for nonstandard layouts.
-        auto commitRoots = [&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i) for (int layer = 0; layer < block_cnt; ++layer) {
+    } else {
+        const size_t ranks = tpDevices.size();
+        std::vector<std::vector<size_t>> rankRows(ranks);
+        bool disjointOwners = true;
+        for (size_t r = 0; r < ranks; ++r) rankRows[r].reserve((caches.size() + ranks - 1) / ranks + 1);
+        for (size_t i = 0; i < caches.size(); ++i) {
+            const auto &ids = caches[i]->front().first.dataDeviceIds;
+            if (ids.size() != 1) disjointOwners = false;
+            for (int device : ids) {
+                for (size_t r = 0; r < ranks; ++r) {
+                    if (tpDevices[r] == device) { rankRows[r].push_back(i); break; }
+                }
+            }
+        }
+        auto commitRootRow = [&](size_t i) {
+            auto &kv = *caches[i];
+            for (int layer = 0; layer < block_cnt; ++layer) {
                 int kept = slidingLayers[layer] ? std::min(past[i] + counts[i], window - 1) : past[i] + counts[i];
-                auto &pair = caches[i]->at(layer);
+                auto &pair = kv[layer];
                 FastllmNaiveResizeKVLength(pair.first, kept, pair.first.dims[2]);
                 FastllmNaiveResizeKVLength(pair.second, kept, pair.second.dims[2]);
             }
         };
-        if (caches.size() < 32) commitRoots(0, caches.size());
-        else {
-            tpWorkers.Run(tpDevices, [&](int rank) {
-                commitRoots(caches.size() * rank / tpDevices.size(),
-                    caches.size() * (rank + 1) / tpDevices.size());
-            }, errors);
-            for (auto error : errors) if (error) std::rethrow_exception(error);
+        std::vector<std::exception_ptr> errors(ranks);
+        tpWorkers.Run(tpDevices, [&](int rank) {
+            const int device = tpDevices[rank];
+            FastllmCudaSetDevice(device);
+            const auto &rows = rankRows[rank];
+            if (rows.empty()) return;
+            std::vector<FastllmNaiveCacheCommit> localUpdates;
+            localUpdates.reserve(rows.size() * block_cnt);
+            std::map<int, std::vector<FastllmNaiveCacheCommit>> otherUpdates;
+            for (size_t i : rows) {
+                auto &kv = *caches[i];
+                const int p = past[i], c = counts[i];
+                const bool skipSwa = written && written->at(i);
+                for (int layer = 0; layer < block_cnt; ++layer) {
+                    auto &pair = kv[layer];
+                    Data &key = pair.first.multiDeviceDatas.size() == 1 && pair.first.dataDeviceIds[0] == device
+                        ? *pair.first.multiDeviceDatas.begin()->second : *pair.first.multiDeviceDatas.at(device);
+                    Data &value = pair.second.multiDeviceDatas.size() == 1 && pair.second.dataDeviceIds[0] == device
+                        ? *pair.second.multiDeviceDatas.begin()->second : *pair.second.multiDeviceDatas.at(device);
+                    if (slidingLayers[layer] && !skipSwa) {
+                        const int targetDevice = key.dataDeviceIds.at(0);
+                        if (targetDevice == device) localUpdates.push_back({&key, &value, p, c});
+                        else otherUpdates[targetDevice].push_back({&key, &value, p, c});
+                    } else for (Data *cache : {&key, &value}) {
+                        const int length = slidingLayers[layer] ? std::min(p + c, window - 1) : p + c;
+                        FastllmNaiveResizeKVLength(*cache, length, cache->dims[2]);
+                        if (cache->isPagedKVCache) cache->lastPageLen = length ? (length - 1) % cache->pageLen + 1 : 0;
+                    }
+                }
+            }
+            bool launched = false;
+            if (!localUpdates.empty()) {
+                FastllmCudaNaiveBatchCommitSwaVerify(localUpdates);
+                launched = true;
+            }
+            for (auto &entry : otherUpdates) {
+                FastllmCudaSetDevice(entry.first);
+                FastllmCudaNaiveBatchCommitSwaVerify(entry.second);
+                FastllmCudaSyncCurrentThreadStream();
+            }
+            if (!otherUpdates.empty()) FastllmCudaSetDevice(device);
+            // Overlap disjoint root metadata updates with the in-flight SWA commit kernel.
+            if (disjointOwners) {
+                for (size_t i : rows) commitRootRow(i);
+            }
+            if (launched) FastllmCudaSyncCurrentThreadStream();
+        }, errors);
+        for (auto error : errors) if (error) std::rethrow_exception(error);
+        if (!disjointOwners) {
+            auto commitRoots = [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) commitRootRow(i);
+            };
+            if (caches.size() < 32) commitRoots(0, caches.size());
+            else {
+                tpWorkers.Run(tpDevices, [&](int rank) {
+                    commitRoots(caches.size() * rank / ranks,
+                        caches.size() * (rank + 1) / ranks);
+                }, errors);
+                for (auto error : errors) if (error) std::rethrow_exception(error);
+            }
         }
     }
     RememberVerifyCommit(caches, past, counts);
@@ -834,15 +929,24 @@ void NaiveN05FlashModel::InitDraft() {
         AssertInFastLLM(layer >= 0 && layer < block_cnt, "DSpark target layer out of range.");
     draftTokens = draftBlock;
     if (const char *value = std::getenv("FASTLLM_DSPARK_TOKENS")) {
-        int requested = std::stoi(value);
-        AssertInFastLLM(requested > 0 && requested <= draftBlock,
-                        "Naive DSpark draft_tokens must be in [1, block_size].");
+        adaptiveDraft = std::string(value) == "auto";
+#ifndef USE_CUDA
+        AssertInFastLLM(!adaptiveDraft, "Adaptive DSpark requires CUDA.");
+#endif
+        const int requested = adaptiveDraft ? NaiveDraftWidth::narrow : std::stoi(value);
+        AssertInFastLLM(requested > 0 && requested <= std::max(draftBlock, 15),
+                        "Naive DSpark supports extrapolation up to 15 candidates.");
+        // A narrower verify consumes a prefix of the trained noncausal block.
+        // Extrapolation needs more MASK positions in that same backbone pass.
+        draftBlock = std::max(draftBlock, requested);
         draftTokens = requested;
     }
     if (const char *value = std::getenv("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"))
         draftConfidenceThreshold = std::stof(value);
     AssertInFastLLM(draftConfidenceThreshold >= 0 && draftConfidenceThreshold <= 1,
                     "Invalid DSpark confidence threshold.");
+    AssertInFastLLM(!adaptiveDraft || (draftBlock >= NaiveDraftWidth::wide && draftConfidenceThreshold == 0),
+                    "Adaptive DSpark needs a block of at least 7 and confidence threshold zero.");
     weight.embeddingNames.insert("dspark.markov_head.markov_w1.weight");
     for (auto name : {"dspark.fc.weight", "dspark.markov_head.markov_w2.weight",
                       "dspark.confidence_head.proj.weight", "dspark.layers.*.self_attn.*_proj.weight",
@@ -1002,7 +1106,7 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
     const auto &shard = snapshot->pool->DraftShard(snapshot->slot);
     if (rows <= 0 || shard.dataType != BFLOAT16 || !shard.cudaData ||
         shard.dataDeviceIds != std::vector<int>{tpDevices[rank]} || storage.dataType != BFLOAT16 ||
-        storage.dataDeviceIds != std::vector<int>{tpDevices.front()} || !storage.cudaData ||
+        storage.dataDeviceIds != std::vector<int>{tpDevices[rank]} || !storage.cudaData ||
         storage.expansionBytes < bytes) return false;
     job.runRanks = [this](const std::function<void(int)> &run) {
         draftTP->Run([&](int rank) {
@@ -1017,13 +1121,10 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
         hidden.FakeFrom(snapshot->pool->DraftShard(snapshot->slot), snapshot->pool->DraftOffset(snapshot->slot));
         hidden.Resize({1, rows, embed_dim});
         AppendDraftKVOnRank(hidden, snapshot->length - rows, *context, rank);
-        // The input checkpoint already lives on its draft owner. Only the
-        // bounded feature tail needed by a later short commit goes to the root.
+        // Both the input checkpoint and per-request prefixStorage live on the draft owner.
         Data &storage = context->workspace->prefixStorage;
-        const bool copied = rank ? FastllmCudaMemcpyPeerAsyncCurrentThread(tpDevices.front(), storage.cudaData,
-            tpDevices[rank], hidden.cudaData, bytes) :
-            FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(storage.cudaData, hidden.cudaData, bytes);
-        AssertInFastLLM(copied, "Cannot restore draft prefix features.");
+        AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(storage.cudaData, hidden.cudaData, bytes),
+                        "Cannot restore draft prefix features.");
         ClearDraftPrefixHidden(context->prefixHidden);
         context->prefixHidden.FakeFrom(storage, 0);
         context->prefixHidden.Resize(hidden.dims);
@@ -1036,13 +1137,17 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
 void NaiveN05FlashModel::RestoreDraftPrefix(const PrefixSnapshot &snapshot, int length, DraftContext &context) {
 #ifdef USE_CUDA
     ApplyDraftDevice();
+    if (draftTP) PrepareDraftContextTP(context);
     const int rows = std::min(length, draftWindow - 1);
     Data &shard = snapshot.pool->DraftShard(snapshot.slot);
     Data local, hidden;
-    Data &storage = context.workspace ? context.workspace->prefixStorage : local;
-    storage.dataType = BFLOAT16; storage.UpdateUnitSize();
-    storage.Resize({1, draftWindow + GetPageLen() - 1, embed_dim});
-    storage.ToDevice(DataDevice::CUDA, {FastllmCudaGetDevice()}, false); storage.Allocate(false);
+    Data &storage = context.workspace ? PrepareDraftPrefixStorage(context, draftWindow + GetPageLen() - 1) : local;
+    if (!context.workspace) {
+        local.dataType = BFLOAT16; local.UpdateUnitSize();
+        local.Resize({1, rows, embed_dim});
+        local.ToDevice(CUDA, {FastllmCudaGetDevice()}, false); local.Allocate(false);
+    }
+    FastllmCudaSetDevice(storage.dataDeviceIds.front());
     void *src = (uint8_t *)shard.cudaData + snapshot.pool->DraftOffset(snapshot.slot);
     const size_t bytes = (size_t)rows * embed_dim * sizeof(uint16_t);
     if (shard.dataDeviceIds.front() == storage.dataDeviceIds.front()) {
@@ -1060,6 +1165,7 @@ void NaiveN05FlashModel::RestoreDraftPrefix(const PrefixSnapshot &snapshot, int 
         context.prefixHidden.FakeFrom(storage, 0); context.prefixHidden.Resize(hidden.dims);
     } else Copy(hidden, context.prefixHidden);
     FastllmCudaSyncCurrentThreadStream();
+    ApplyDraftDevice();
 #endif
 }
 
@@ -1192,26 +1298,45 @@ void NaiveN05FlashModel::CommitDraftContext(TargetCapture &capture, int tokens,
         // Keep enough normalized prefill input for an aligned checkpoint's
         // complete draft window, even when the final chunk is very short.
         const int keep = draftWindow + GetPageLen() - 1;
-        Data joined;
-        if (hidden.dims[1] < keep && !context.prefixHidden.dims.empty())
-            Cat(context.prefixHidden, hidden, 1, joined);
-        else { joined.Resize(hidden.dims); joined.FakeFrom(hidden, 0); }
+        const int hiddenDevice = hidden.dataDeviceIds.front();
+        const int tailDevice = draftTP && draftTP->dataParallel && context.deviceRank >= 0
+            ? draftTP->devices.at(context.deviceRank) : hiddenDevice;
+        Data joined, prevLocal;
+        if (hidden.dims[1] < keep && !context.prefixHidden.dims.empty()) {
+            Data *prev = &context.prefixHidden;
+            if (prev->dataDeviceIds != std::vector<int>{hiddenDevice}) {
+                FastllmCudaSetDevice(hiddenDevice);
+                prevLocal.dataType = prev->dataType; prevLocal.UpdateUnitSize();
+                prevLocal.Resize(prev->dims);
+                prevLocal.ToDevice(DataDevice::CUDA, {hiddenDevice}, false); prevLocal.Allocate(false);
+                FastllmCudaCopyOrderedPeer(hiddenDevice, prevLocal.cudaData,
+                    prev->dataDeviceIds.front(), prev->cudaData, prev->GetBytes());
+                prev = &prevLocal;
+            }
+            Cat(*prev, hidden, 1, joined);
+        } else { joined.Resize(hidden.dims); joined.FakeFrom(hidden, 0); }
         const int rows = std::min(keep, joined.dims[1]);
+        void *tailSrc = (uint16_t *)joined.cudaData + (size_t)(joined.dims[1] - rows) * embed_dim;
+        const size_t tailBytes = (size_t)rows * embed_dim * sizeof(uint16_t);
         if (context.workspace) {
-            auto &storage = context.workspace->prefixStorage;
-            storage.dataType = BFLOAT16; storage.UpdateUnitSize(); storage.Resize({1, keep, embed_dim});
-            storage.ToDevice(hidden.dataDevice, hidden.dataDeviceIds, false); storage.Allocate(false);
+            Data &storage = PrepareDraftPrefixStorage(context, keep);
             context.prefixHidden.FreeSpace();
             context.prefixHidden.FakeFrom(storage, 0); context.prefixHidden.Resize({1, rows, embed_dim});
-            FastllmCudaCopyFromDeviceToDevice(context.prefixHidden.cudaData,
-                (uint16_t *)joined.cudaData + (size_t)(joined.dims[1] - rows) * embed_dim,
-                (size_t)rows * embed_dim * sizeof(uint16_t));
+            if (tailDevice == hiddenDevice) {
+                FastllmCudaCopyFromDeviceToDevice(context.prefixHidden.cudaData, tailSrc, tailBytes);
+            } else {
+                FastllmCudaCopyOrderedPeer(tailDevice, context.prefixHidden.cudaData,
+                    hiddenDevice, tailSrc, tailBytes);
+            }
         } else {
             Data tail;
             Split(joined, 1, joined.dims[1] - rows, joined.dims[1], tail);
             context.prefixHidden.CopyFrom(tail);
+            if (tailDevice != hiddenDevice)
+                context.prefixHidden.ToDevice(DataDevice::CUDA, std::vector<int>{tailDevice});
         }
         const int start = context.committed - rows;
+        FastllmCudaSetDevice(tailDevice);
         if (!capture.prefixes.empty()) for (const auto &snapshot : capture.prefixes.front()) {
             const int count = std::min(snapshot->length, draftWindow - 1);
             const int begin = snapshot->length - count - start;
@@ -1220,16 +1345,20 @@ void NaiveN05FlashModel::CommitDraftContext(TargetCapture &capture, int tokens,
             void *dst = (uint8_t *)storage.cudaData + prefixPool->DraftOffset(snapshot->slot);
             void *src = (uint16_t *)context.prefixHidden.cudaData + (size_t)begin * embed_dim;
             const size_t bytes = (size_t)count * embed_dim * sizeof(uint16_t);
-            if (storage.dataDeviceIds.front() == hidden.dataDeviceIds.front()) {
+            if (storage.dataDeviceIds.front() == tailDevice) {
                 AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(dst, src, bytes),
                                "Draft prefix copy failed.");
             } else {
                 // The new slot is exclusive until publication. Complete the
                 // producer-stream copy before making the checkpoint visible.
                 FastllmCudaCopyOrderedPeer(storage.dataDeviceIds.front(), dst,
-                    hidden.dataDeviceIds.front(), src, bytes);
+                    tailDevice, src, bytes);
             }
             snapshot->draftReady = true;
+        }
+        if (tailDevice != hiddenDevice) {
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaSetDevice(hiddenDevice);
         }
     } else ClearDraftPrefixHidden(context.prefixHidden);
     // TP workers use other per-thread streams but share the allocation pool.
@@ -1303,7 +1432,8 @@ void NaiveN05FlashModel::DraftContext::SlideKV(int count, int window, int reserv
     BindKVView(next, old + kvOffset - next, width);
 }
 
-bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window, int reserve, int width) {
+bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window, int reserve, int width,
+        std::vector<FastllmNaiveTrimItem> *pendingTrims) {
     const int capacity = SlidingCapacity(reserve, width);
     if (capacity <= reserve) return false;
     const int old = kv.front().first.dims[1];
@@ -1314,7 +1444,11 @@ bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window,
         // Compact only the live prefix, before sampling. Every legal accepted
         // length can now append in place and advance the view without copying.
         BindKVView(0, old + kvOffset, width);
-        for (auto &pair : kv) FastllmCudaNaiveTrimCache(pair.first, pair.second, old);
+        if (pendingTrims) {
+            for (auto &pair : kv) pendingTrims->push_back({&pair.first, &pair.second, old});
+        } else {
+            for (auto &pair : kv) FastllmCudaNaiveTrimCache(pair.first, pair.second, old);
+        }
     }
     return true;
 }
@@ -1378,8 +1512,8 @@ void NaiveN05FlashModel::UnpackDraftFeatures(TargetCapture &capture, const std::
 #endif
 }
 
-// Each P rank projects the bounded tails of its own requests on one stream.
-// Short chunks may inherit rows from a previous checkpoint and use the general path.
+// Each P rank projects and commits the bounded tails of its own requests on one stream,
+// including short continuations that retain rows from a previous prefixHidden window.
 bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
         const std::vector<int> &lengths, const std::vector<bool> &collect,
         const std::vector<std::shared_ptr<DraftContext>> &owners) {
@@ -1393,22 +1527,83 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
     const size_t rowBytes = size_t(embed_dim) * sizeof(uint16_t);
     Data &fc = weight["dspark.fc.weight"], &norm = weight["dspark.hidden_norm.weight"];
     if (!fc.IsTensorParallelReplicated() || !norm.IsTensorParallelReplicated() || fc.dataType != BFLOAT16 ||
-        keep < kvRows || kvRows <= 0 || draftTargetLayers.empty()) return false;
+        keep < kvRows || kvRows <= 0 || draftTargetLayers.empty() ||
+        draftHeadDim <= 0 || draftHeadDim > 256 || draftHeadDim % 2) return false;
+    const int heads = DraftContextQueryHeads() / draftTP->attentionDivisor;
+    const int kvHeads = std::max(1, draftKvHeads / draftTP->attentionDivisor);
+    const int kvWidth = kvHeads * draftHeadDim;
+    // Validate all local projection views before changing any owner's KV.
+    std::vector<std::vector<const Data *>> packedWeights(devices.size()), keyNorms(devices.size());
+    for (int layer = 0; layer < draftLayers; ++layer) {
+        const auto prefix = "dspark.layers." + std::to_string(layer) + ".self_attn.";
+        const auto w = weight.weight.find(prefix + DraftKVProjectionName());
+        const auto n = weight.weight.find(prefix + "k_norm.weight");
+        if (w == weight.weight.end() || n == weight.weight.end()) return false;
+        for (size_t rank = 0; rank < devices.size(); ++rank) {
+            const auto qkv = w->second.multiDeviceDatas.find(devices[rank]);
+            const auto norm = n->second.multiDeviceDatas.find(devices[rank]);
+            if (qkv == w->second.multiDeviceDatas.end() || !qkv->second ||
+                qkv->second->dataType != BFLOAT16 || !qkv->second->cudaData ||
+                qkv->second->dims != std::vector<int>{heads * draftHeadDim + 2 * kvWidth, embed_dim} ||
+                norm == n->second.multiDeviceDatas.end() || !norm->second ||
+                norm->second->dataType != FLOAT32 || !norm->second->cudaData ||
+                norm->second->dims != std::vector<int>{draftHeadDim}) return false;
+            packedWeights[rank].push_back(qkv->second);
+            keyNorms[rank].push_back(norm->second);
+        }
+    }
     std::vector<std::vector<int>> groups(devices.size());
-    std::vector<int> ends;
+    std::vector<int> ends, takeRows(owners.size(), 0), oldPrefixRows(owners.size(), 0), keepPrevRows(owners.size(), 0);
     int total = 0;
     for (size_t i = 0; i < owners.size(); ++i) {
         total += lengths[i]; ends.push_back(total);
         if (!collect[i]) continue;
         const auto &context = *owners[i];
-        if (lengths[i] < keep || context.deviceRank < 0 || size_t(context.deviceRank) >= devices.size() ||
+        if (lengths[i] <= 0 || context.deviceRank < 0 || size_t(context.deviceRank) >= devices.size() ||
             !context.workspace || context.kv.size() != size_t(draftLayers)) return false;
+        const int ownerDevice = devices[context.deviceRank];
+        for (int l = 0; l < draftLayers; ++l)
+            for (const Data *c : {&context.kv[l].first, &context.kv[l].second})
+                if (!c->dims.empty() && (c->dataType != BFLOAT16 || c->dataDevice != DataDevice::CUDA ||
+                    c->dataDeviceIds != std::vector<int>{ownerDevice} || !c->cudaData || c->multiDeviceData))
+                    return false;
+        const int take = std::min(lengths[i], keep);
+        takeRows[i] = take;
+        const bool needPrev = lengths[i] < keep && !context.prefixHidden.dims.empty();
+        if (needPrev) {
+            if (context.prefixHidden.dataType != BFLOAT16 || context.prefixHidden.multiDeviceData ||
+                !context.prefixHidden.cudaData || context.prefixHidden.dataDevice != DataDevice::CUDA ||
+                context.prefixHidden.dataDeviceIds != std::vector<int>{ownerDevice} ||
+                context.prefixHidden.dims.size() != 3 || context.prefixHidden.dims[0] != 1 ||
+                context.prefixHidden.dims[2] != embed_dim || context.prefixHidden.dims[1] <= 0 ||
+                context.prefixHidden.dims[1] > keep) return false;
+            oldPrefixRows[i] = context.prefixHidden.dims[1];
+            keepPrevRows[i] = std::min(oldPrefixRows[i], keep - take);
+        }
         auto &storage = context.workspace->prefixStorage;
-        if (storage.dataDeviceIds != std::vector<int>{devices.front()} || !storage.cudaData ||
-            storage.expansionBytes < size_t(keep) * rowBytes || storage.dataType != BFLOAT16) return false;
-        groups[context.deviceRank].push_back(i);
+        if (storage.cudaData && (storage.dataDeviceIds != std::vector<int>{ownerDevice} ||
+            storage.dataType != BFLOAT16 || storage.expansionBytes < size_t(keep) * rowBytes)) return false;
+        groups[context.deviceRank].push_back(int(i));
     }
-    for (int layer : draftTargetLayers) {
+    const bool directOwner = capture.ownerHidden.size() == devices.size() &&
+        capture.ownerTailOffset.size() == owners.size();
+    if (directOwner) {
+        for (size_t i = 0; i < owners.size(); ++i) {
+            if (!collect[i]) continue;
+            const int rank = owners[i]->deviceRank;
+            const int first = capture.ownerTailOffset[i];
+            for (int layer : draftTargetLayers) {
+                const auto &features = capture.ownerHidden[rank];
+                auto it = features.find(layer);
+                if (it == features.end()) return false;
+                const Data &x = it->second;
+                if (!x.cudaData || x.multiDeviceData || x.dataType != BFLOAT16 ||
+                    x.dataDeviceIds != std::vector<int>{devices[rank]} || x.dims.size() != 3 ||
+                    x.dims[0] != 1 || x.dims[2] != embed_dim || first < 0 ||
+                    int64_t(first) + takeRows[i] > x.dims[1]) return false;
+            }
+        }
+    } else for (int layer : draftTargetLayers) {
         auto found = capture.hidden.find(layer);
         if (found == capture.hidden.end()) return false;
         const Data &feature = found->second;
@@ -1417,54 +1612,200 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
             feature.dims != std::vector<int>{1,total,embed_dim} ||
             feature.strides != std::vector<uint64_t>{uint64_t(total) * embed_dim, uint64_t(embed_dim), 1}) return false;
     }
-    // Finish any root-stream producer before peer workers read capture.hidden.
-    ApplyDraftDevice();
+    for (size_t i = 0; i < owners.size(); ++i)
+        if (collect[i] && !owners[i]->workspace->prefixStorage.cudaData)
+            PrepareDraftPrefixStorage(*owners[i], keep);
+    // Flatten tails in owner order. Both the direct and balanced projection use
+    // this layout so a consumer always retrieves a contiguous range of rows.
+    const int ranks = int(devices.size());
+    std::vector<int> ownerBegin(ranks + 1), tailBegin(owners.size());
+    int maxOwnerRows = 0;
+    for (int rank = 0; rank < ranks; ++rank) {
+        int offset = ownerBegin[rank];
+        for (int i : groups[rank]) {
+            tailBegin[i] = offset;
+            offset += takeRows[i];
+        }
+        ownerBegin[rank + 1] = offset;
+        maxOwnerRows = std::max(maxOwnerRows, offset - ownerBegin[rank]);
+    }
+    const int tailRows = ownerBegin.back();
+    if (!tailRows) return true;
+    std::vector<int> split(ranks + 1);
+    for (int rank = 1; rank <= ranks; ++rank)
+        split[rank] = directOwner ? int(int64_t(tailRows) * rank / ranks) :
+            int(int64_t(tailRows) * (2 * rank + 1) / (2 * ranks + 1));
+    // The root already owns the layer features, so give it a larger local slice.
+    const bool balanceFc = ranks > 1 && tailRows >= ranks * 64 &&
+        (maxOwnerRows > split[2] - split[1] + 32 || ownerBegin[1] + 64 < split[1]);
+    const auto &cuts = balanceFc ? split : ownerBegin;
+    const size_t layers = draftTargetLayers.size();
     FastllmCudaEventRecordCurrentThread(draftContextStorage->done);
-    draftTP->Run([&](int rank) {
-        if (groups[rank].empty()) return;
+    auto projectTails = [&](int rank) {
+        const int begin = cuts[rank], end = cuts[rank + 1];
+        if (begin == end) return;
         auto &r = *draftContextStorage->tpRanks[rank];
         if (rank) FastllmCudaCurrentThreadStreamWaitEvent(draftContextStorage->done);
+        r.combined.dataType = BFLOAT16; r.combined.UpdateUnitSize();
+        r.combined.Resize({1, end - begin, width});
+        r.combined.ToDevice(CUDA, {r.device}, false); r.combined.Allocate(false);
+        std::vector<void *> dst;
+        std::vector<const void *> src;
+        std::vector<size_t> heights;
+        for (size_t i = 0; i < owners.size(); ++i) {
+            const int lo = std::max(begin, tailBegin[i]);
+            const int hi = std::min(end, tailBegin[i] + takeRows[i]);
+            if (lo >= hi) continue;
+            const auto &features = directOwner ? capture.ownerHidden[owners[i]->deviceRank] : capture.hidden;
+            const int inputRow = (directOwner ? capture.ownerTailOffset[i] : ends[i] - takeRows[i]) + lo - tailBegin[i];
+            for (size_t l = 0; l < layers; ++l) {
+                dst.push_back((uint8_t *)r.combined.cudaData + (size_t(lo - begin) * layers + l) * rowBytes);
+                src.push_back((const uint8_t *)features.at(draftTargetLayers[l]).cudaData + size_t(inputRow) * rowBytes);
+                heights.push_back(hi - lo);
+            }
+        }
+        const std::vector<size_t> sourcePitch(dst.size(), rowBytes), destPitch(dst.size(), layers * rowBytes);
+        AssertInFastLLM(FastllmCudaBatchCopy2DAsyncCurrentThread(dst.data(), src.data(), destPitch.data(),
+            sourcePitch.data(), sourcePitch.data(), heights.data(), int(dst.size())), "Cannot gather draft prefill tails.");
+        DraftLinear(r.combined, *fc.multiDeviceDatas.at(r.device), r.projected);
+        KimiK3RMSNorm(r.projected, *norm.multiDeviceDatas.at(r.device), draftEps, r.committedHidden);
+        if (balanceFc) FastllmCudaEventRecordCurrentThread(r.done);
+    };
+    if (balanceFc) {
+        try { draftTP->Run(projectTails); }
+        catch (...) {
+            draftTP->Run([](int) { FastllmCudaSyncCurrentThreadStream(); });
+            throw;
+        }
+    }
+    draftTP->Run([&](int rank) {
+        auto &r = *draftContextStorage->tpRanks[rank];
+        if (groups[rank].empty()) {
+            if (balanceFc) FastllmCudaSyncCurrentThreadStream();
+            return;
+        }
         try {
-            r.combined.dataType = BFLOAT16; r.combined.UpdateUnitSize();
-            r.combined.Resize({1, keep, width});
-            r.combined.ToDevice(CUDA, {r.device}, false); r.combined.Allocate(false);
-            const size_t layers = draftTargetLayers.size();
-            std::vector<void *> dst(layers);
-            std::vector<const void *> src(layers);
-            std::vector<size_t> destPitch(layers, layers * rowBytes), sourcePitch(layers, rowBytes),
-                widths(layers, rowBytes), heights(layers, keep);
-            for (size_t j = 0; j < layers; ++j)
-                dst[j] = (uint8_t *)r.combined.cudaData + j * rowBytes;
-            for (int i : groups[rank]) {
+            const auto &reqs = groups[rank];
+            const int startRow = ownerBegin[rank], totalTake = ownerBegin[rank + 1] - startRow;
+            Data *ownerHidden = &r.committedHidden;
+            if (balanceFc) {
+                r.contextSelected.dataType = BFLOAT16; r.contextSelected.UpdateUnitSize();
+                r.contextSelected.Resize({1, totalTake, embed_dim});
+                r.contextSelected.ToDevice(CUDA, {r.device}, false); r.contextSelected.Allocate(false);
+                const int oLo = startRow, oHi = startRow + totalTake;
+                for (int p = 0; p < ranks; ++p) {
+                    const int lo = std::max(oLo, split[p]);
+                    const int hi = std::min(oHi, split[p + 1]);
+                    if (lo >= hi) continue;
+                    auto &prod = *draftContextStorage->tpRanks[p];
+                    if (p != rank) FastllmCudaCurrentThreadStreamWaitEvent(prod.done);
+                    void *dstPtr = (uint8_t *)r.contextSelected.cudaData + size_t(lo - oLo) * rowBytes;
+                    const void *srcPtr = (const uint8_t *)prod.committedHidden.cudaData +
+                        size_t(lo - split[p]) * rowBytes;
+                    const size_t bytes = size_t(hi - lo) * rowBytes;
+                    const bool ok = (p == rank)
+                        ? FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(dstPtr, srcPtr, bytes)
+                        : FastllmCudaMemcpyPeerAsyncCurrentThread(r.device, dstPtr, prod.device, srcPtr, bytes);
+                    AssertInFastLLM(ok, "Cannot gather balanced draft hidden rows.");
+                }
+                ownerHidden = &r.contextSelected;
+            } else {
+                projectTails(rank);
+            }
+
+            // Batch K/V projection and RoPE/trim across all local requests and draft layers.
+            std::vector<Data> views(draftLayers), parts(draftLayers);
+            std::vector<const Data *> weights;
+            for (int l = 0; l < draftLayers; ++l) {
+                views[l].FakeFrom(*packedWeights[rank][l], size_t(heads) * draftHeadDim * embed_dim * sizeof(uint16_t));
+                views[l].Resize({2 * kvWidth, embed_dim});
+                weights.push_back(&views[l]);
+            }
+            const bool batchedKV = FastllmCudaNaiveDraftKVProject(*ownerHidden, weights, r.contextRaw, r.contextPointers);
+            std::vector<FastllmNaiveDraftKVUpdate> updates;
+            updates.reserve(reqs.size() * draftLayers);
+            for (int l = 0; l < draftLayers; ++l) {
+                const Data *layerRaw = nullptr;
+                if (batchedKV) {
+                    parts[l].FakeFrom(r.contextRaw, (size_t)l * totalTake * 2 * kvWidth * sizeof(uint16_t));
+                    parts[l].Resize({1, totalTake, 2 * kvWidth});
+                    layerRaw = &parts[l];
+                } else {
+                    DraftLinear(*ownerHidden, views[l], r.contextLayers[l].raw);
+                    layerRaw = &r.contextLayers[l].raw;
+                }
+                for (size_t k = 0; k < reqs.size(); ++k) {
+                    const int i = reqs[k];
+                    auto &context = *owners[i];
+                    const int take = takeRows[i];
+                    const int kvTake = std::min(lengths[i], kvRows);
+                    const int start = context.committed + lengths[i] - kvTake;
+                    updates.push_back({layerRaw, keyNorms[rank][l], &context.kv[l].first, &context.kv[l].second,
+                        start, (tailBegin[i] - startRow) + (take - kvTake), kvTake});
+                }
+            }
+            AssertInFastLLM(FastllmCudaNaiveBatchDraftKV(updates, kvHeads, draftHeadDim,
+                draftWindow, draftWindow + draftBlock, draftEps, draftTheta), "Draft owner batch KV update failed.");
+
+            // Stage any overlapping prefixHidden shifts on r.device before writing the owner-local tail.
+            int totalShift = 0;
+            std::vector<int> shiftOffsets(reqs.size(), -1);
+            for (size_t k = 0; k < reqs.size(); ++k) {
+                const int i = reqs[k];
+                const int keepPrev = keepPrevRows[i];
+                if (keepPrev > 0 && (owners[i]->prefixHidden.cudaData != owners[i]->workspace->prefixStorage.cudaData ||
+                    oldPrefixRows[i] > keepPrev)) {
+                    shiftOffsets[k] = totalShift;
+                    totalShift += keepPrev;
+                }
+            }
+            if (totalShift > 0) {
+                r.projected.dataType = BFLOAT16; r.projected.UpdateUnitSize();
+                r.projected.Resize({1, totalShift, embed_dim});
+                r.projected.ToDevice(CUDA, {r.device}, false); r.projected.Allocate(false);
+                PrefixWindowCopies stageCopies;
+                for (size_t k = 0; k < reqs.size(); ++k) {
+                    if (shiftOffsets[k] < 0) continue;
+                    const int i = reqs[k];
+                    const int keepPrev = keepPrevRows[i];
+                    stageCopies.destinations.push_back((uint8_t *)r.projected.cudaData + size_t(shiftOffsets[k]) * rowBytes);
+                    stageCopies.sources.push_back((const uint8_t *)owners[i]->prefixHidden.cudaData +
+                        size_t(oldPrefixRows[i] - keepPrev) * rowBytes);
+                    stageCopies.bytes.push_back(size_t(keepPrev) * rowBytes);
+                }
+                stageCopies.Submit();
+            }
+            PrefixWindowCopies copies, shortSnapCopies;
+            for (size_t k = 0; k < reqs.size(); ++k) {
+                const int i = reqs[k];
                 auto &context = *owners[i];
-                for (size_t j = 0; j < layers; ++j)
-                    src[j] = (const uint8_t *)capture.hidden.at(draftTargetLayers[j]).cudaData +
-                        size_t(ends[i] - keep) * rowBytes;
-                AssertInFastLLM(FastllmCudaBatchCopy2DAsyncCurrentThread(dst.data(), src.data(),
-                    destPitch.data(), sourcePitch.data(), widths.data(), heights.data(), int(layers)),
-                    "Cannot gather draft prefill tails.");
-                DraftLinear(r.combined, *fc.multiDeviceDatas.at(r.device), r.projected);
-                KimiK3RMSNorm(r.projected, *norm.multiDeviceDatas.at(r.device), draftEps, r.committedHidden);
-                Data tail;
-                tail.FakeFrom(r.committedHidden, size_t(keep - kvRows) * rowBytes);
-                tail.Resize({1, kvRows, embed_dim});
+                const int take = takeRows[i], keepPrev = keepPrevRows[i];
+                const int newRows = keepPrev + take;
+                auto *storageBase = (uint8_t *)context.workspace->prefixStorage.cudaData;
+                const auto *newBase = (const uint8_t *)ownerHidden->cudaData + size_t((tailBegin[i] - startRow)) * rowBytes;
+                if (shiftOffsets[k] >= 0) {
+                    copies.destinations.push_back(storageBase);
+                    copies.sources.push_back((const uint8_t *)r.projected.cudaData + size_t(shiftOffsets[k]) * rowBytes);
+                    copies.bytes.push_back(size_t(keepPrev) * rowBytes);
+                }
+                copies.destinations.push_back(storageBase + size_t(keepPrev) * rowBytes);
+                copies.sources.push_back(newBase);
+                copies.bytes.push_back(size_t(take) * rowBytes);
                 const int end = context.committed + lengths[i];
-                AppendDraftKVOnRank(tail, end - kvRows, context, rank);
-                PrefixWindowCopies copies;
-                copies.destinations.push_back(context.workspace->prefixStorage.cudaData);
-                copies.sources.push_back(r.committedHidden.cudaData);
-                copies.bytes.push_back(size_t(keep) * rowBytes);
                 if (size_t(i) < capture.prefixes.size()) for (const auto &snapshot : capture.prefixes[i]) {
                     const int rows = std::min(snapshot->length, kvRows);
-                    const int begin = snapshot->length - rows - (end - keep);
-                    if (begin < 0 || begin + rows > keep) continue;
-                    Data &storage = prefixPool->DraftShard(snapshot->slot);
-                    copies.destinations.push_back((uint8_t *)storage.cudaData + prefixPool->DraftOffset(snapshot->slot));
-                    copies.sources.push_back((const uint8_t *)r.committedHidden.cudaData + size_t(begin) * rowBytes);
-                    copies.bytes.push_back(size_t(rows) * rowBytes);
+                    const int begin = snapshot->length - rows - (end - newRows);
+                    if (begin < 0 || begin + rows > newRows) continue;
+                    Data &shard = prefixPool->DraftShard(snapshot->slot);
+                    void *snapDst = (uint8_t *)shard.cudaData + prefixPool->DraftOffset(snapshot->slot);
+                    auto &pending = keepPrev ? shortSnapCopies : copies;
+                    pending.destinations.push_back(snapDst);
+                    pending.sources.push_back((keepPrev ? storageBase : newBase) + size_t(begin) * rowBytes);
+                    pending.bytes.push_back(size_t(rows) * rowBytes);
                 }
-                copies.Submit();
             }
+            if (!copies.bytes.empty()) copies.Submit();
+            if (!shortSnapCopies.bytes.empty()) shortSnapCopies.Submit();
         } catch (...) { FastllmCudaSyncCurrentThreadStream(); throw; }
         FastllmCudaSyncCurrentThreadStream();
     });
@@ -1472,14 +1813,15 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
     for (size_t i = 0; i < owners.size(); ++i) {
         if (!collect[i]) continue;
         auto &context = *owners[i];
+        const int newRows = keepPrevRows[i] + takeRows[i];
         context.committed += lengths[i];
         ClearDraftPrefixHidden(context.prefixHidden);
         context.prefixHidden.FakeFrom(context.workspace->prefixStorage, 0);
-        context.prefixHidden.Resize({1, keep, embed_dim});
+        context.prefixHidden.Resize({1, newRows, embed_dim});
         if (i < capture.prefixes.size()) for (const auto &snapshot : capture.prefixes[i]) {
             const int rows = std::min(snapshot->length, kvRows);
-            const int begin = snapshot->length - rows - (context.committed - keep);
-            if (begin >= 0 && begin + rows <= keep) snapshot->draftReady = true;
+            const int begin = snapshot->length - rows - (context.committed - newRows);
+            if (begin >= 0 && begin + rows <= newRows) snapshot->draftReady = true;
         }
     }
     return true;
@@ -1489,7 +1831,8 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
 }
 
 bool NaiveN05FlashModel::CommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
-        const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor, int ownerRank) {
+        const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor, int ownerRank,
+        const std::function<void()> &overlapTarget) {
     if (ownerRank < 0 && TryCommitDraftContexts(capture,lengths,counts,contexts,nextAnchor)) return true;
 #ifdef USE_CUDA
     if (GetLowMemMode() || (draftTP && !draftContextStorage) ||
@@ -1693,15 +2036,24 @@ bool NaiveN05FlashModel::CommitDraftContexts(TargetCapture &capture, const std::
         if (ownerRank >= 0) commitRank(ownerRank);
         else {
             draftTP->Run(commitRank);
-            for (int rank = 1; rank < ranks; ++rank)
-                FastllmCudaEventSynchronize(ws.tpRanks[rank]->done);
+            struct DraftCommitSyncGuard {
+                DraftWorkspace &ws;
+                int ranks, rootDevice;
+                ~DraftCommitSyncGuard() {
+                    for (int rank = 1; rank < ranks; ++rank)
+                        FastllmCudaEventSynchronize(ws.tpRanks[rank]->done);
+                    FastllmCudaSetDevice(rootDevice);
+                    FastllmCudaSyncCurrentThreadStream();
+                }
+            } syncGuard{ws, ranks, devices.front()};
+            if (overlapTarget) overlapTarget();
         }
     } else project(0, hidden);
     for (size_t i = 0; i < contexts.size(); ++i) {
         contexts[i]->committed += counts[i];
         ClearDraftPrefixHidden(contexts[i]->prefixHidden);
     }
-    if (draftTP || tpDevices.size() > 1) FastllmCudaSyncCurrentThreadStream();
+    if (draftTP ? ownerRank >= 0 : tpDevices.size() > 1) FastllmCudaSyncCurrentThreadStream();
     return true;
 #else
     return false;
@@ -2003,6 +2355,17 @@ void NaiveN05FlashModel::PrepareDraftSamplingMemory(int count, int steps, int vo
     allocate(shared.mask, INT32, {rows, words});
     allocate(shared.plainMask, INT32, {rows, words});
     shared.constraints = FastllmCudaCreateTokenConstraintBatch(rows, steps);
+    if (rank >= 0 && DeviceContinuationEnabled() && !pdPrefillOnly) {
+        FastllmCudaReserveTokenConstraintPrograms(shared.constraints.get());
+        if (draftTP->dataParallel && GetFastllmEnv().cudaGraph) {
+            // The owner can fill its spare SWA slots as well as its even share.
+            // Reserve before sizing KV, so growing a live verify batch never
+            // replaces both full-vocabulary arrays on the sampler stream.
+            const int ownerLimit = WindowRequestsPerGroup(rows, draftTP->devices.size());
+            if (ownerLimit >= 1)
+                FastllmCudaMtpReserveRelay(storage->acceptTicket, ownerLimit, steps, vocab);
+        }
+    }
     allocate(shared.target, FLOAT32, {rows * (steps + 1), vocab});
     allocate(shared.verifyProposal, FLOAT32, {rows * steps, vocab});
     if (rank >= 0) {
@@ -2023,9 +2386,15 @@ void NaiveN05FlashModel::DraftWorkspace::SamplingProposal::PrepareConstraintRows
     for (size_t i = 0; i < rounds.size(); ++i) {
         const auto &round = *rounds[i];
         if (!round.config.tool_call_grammar) continue;
-        auto config = round.config;
-        round.model.PrepareToolCallConstraint(config);
-        std::tie(programs[i], states[i]) = config.tool_call_grammar->Compile(config.tool_call_grammar_state);
+        try {
+            std::tie(programs[i], states[i]) = round.config.tool_call_grammar->Compile(
+                round.config.tool_call_grammar_state);
+        } catch (const std::logic_error &) {
+            auto config = round.config;
+            round.model.PrepareToolCallConstraint(config);
+            std::tie(programs[i], states[i]) = config.tool_call_grammar->Compile(
+                config.tool_call_grammar_state);
+        }
     }
     FastllmCudaPrepareTokenConstraintBatch(constraints.get(), programs, states, vocab);
 }
@@ -2036,7 +2405,7 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
 #ifdef USE_CUDA
     const int live = rounds.size(), vocab = baseLogits.dims.back();
     const bool bucketed = draftTP && draftTP->dataParallel && !draftConfidenceThreshold;
-    const int count = bucketed ? DraftGraphBucket(std::max(reserveRows, live),
+    const int count = bucketed ? NaiveSpeculativeGraphBucket(std::max(reserveRows, live),
         WindowRequestsPerGroup(maxBatch > 0 ? maxBatch : 512, draftTP->devices.size())) : live;
     const int steps = bucketed ? std::min(draftTokens, draftBlock) : rounds.front()->limit;
     int baseRows = 0;
@@ -2134,10 +2503,9 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
     if (constrained) p.PrepareConstraintRows(rounds, vocab);
     temperatures.resize(count, 1.0f);
     p.base.FakeFrom(*base, 0); p.base.Resize(base->dims);
-    std::vector<float> anchors;
-    for (auto &r : rounds) anchors.push_back(r->anchor);
-    anchors.resize(count, 0);
     auto prepareReplay = [&] {
+        std::vector<float> anchors(count, 0);
+        for (int row = 0; row < live; ++row) anchors[row] = rounds[row]->anchor;
         return FastllmCudaMtpPrepareDraftReplay(p.sampler, static_cast<float *>(p.ids.cudaData),
             count, anchors.data(), temperatures.data());
     };
@@ -2154,8 +2522,19 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
         body();
         if (!graph.Capture(body, p.disabled)) return false;
     }
-    if (!prepareReplay()) return false;
-    AssertInFastLLM(FastllmCudaGraphLaunch(graph.exec), "Cannot replay batch draft sampling graph.");
+    // A captured bucket may first be used for a newly admitted request while
+    // the preceding verification is still running. Prepare its host mirror at
+    // capture time so the first lookahead has the same resources as later ones.
+    if (preparingGraphs && bucketed && rank >= 0 && DeviceContinuationEnabled() && !p.idsReady &&
+        !FastllmCudaMtpReadDraftIdsAsync(static_cast<const float *>(p.ids.cudaData) + count,
+            size_t(steps) * count, p.hostIds, p.idsReady)) return false;
+    // The private verified frame also checks grammar ownership. A fallback
+    // replays constrained draws from its authoritative host cursors.
+    if (constrained || !rounds.front()->gatheredHead ||
+        !draftBatchStorage->tpRanks[rank]->ownerReplay.ConsumeHead(graph.exec, temperatures)) {
+        if (!prepareReplay()) return false;
+        AssertInFastLLM(FastllmCudaGraphLaunch(graph.exec), "Cannot replay batch draft sampling graph.");
+    }
     for (int row = 0; row < live; ++row) {
         auto &r = *rounds[row]; r.vocab = vocab; r.greedy = false;
         r.selection = SelectLogits(r.config, true); r.selection.count = 0; r.selection.cudaLogits = true;
@@ -2407,10 +2786,12 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
     std::vector<std::vector<DraftRound *>> groups(ranks);
     std::vector<std::vector<int>> offsets(ranks);
     int offset = 0;
-    for (auto &round : rounds) {
+    for (size_t row = 0; row < rounds.size(); ++row) {
+        auto &round = rounds[row];
         round->collectiveDynamicKV = headShards.collectiveDynamicKV;
         const int rank = round->context.deviceRank;
-        groups[rank].push_back(round.get()); offsets[rank].push_back(offset);
+        groups[rank].push_back(round.get());
+        offsets[rank].push_back(headShards.sourceOffsets.empty() ? offset : headShards.sourceOffsets[row]);
         offset += round->limit;
     }
     std::vector<const Data *> shards;
@@ -2440,7 +2821,9 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
             if (initializing) FastllmCudaSyncCurrentThreadStream();
             return;
         }
-        if (sharded) for (int peer = 0; peer < ranks; ++peer) if (peer != rank)
+        const void *gathered = headShards.gatheredBuffers.empty() ? nullptr : headShards.gatheredBuffers[rank];
+        if (gathered) FastllmCudaCurrentThreadStreamWaitEvent(draftBatchStorage->tpRanks[rank]->gatheredHeadReady);
+        else if (sharded) for (int peer = 0; peer < ranks; ++peer) if (peer != rank || !headShards.gatheredBuffers.empty())
             FastllmCudaCurrentThreadStreamWaitEvent(draftBatchStorage->tpRanks[peer]->done);
         std::vector<int> sourceRows;
         if (sharded) sourceRows.reserve(groups[rank].size() * size_t(steps));
@@ -2452,11 +2835,14 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
         }
         const bool fixed = GetFastllmEnv().cudaGraph && std::all_of(groups[rank].begin(), groups[rank].end(),
             [&](const DraftRound *r) { return r->limit == std::min(draftTokens, draftBlock) &&
-                !r->config.tool_call_grammar && !r->config.IsSimpleGreedy(); });
+                !DraftIsGreedy(r->config) && r->config.output_token_least <= 0 &&
+                !(r->config.tool_call_token_mask && !r->config.tool_call_grammar) &&
+                SupportsCudaRejectionSampling(r->config); });
         Data &input = fixed ? storage.sampling.verifyProposal : storage.samplingInput;
         Data local;
         local.FakeFrom(input, 0); local.dataType = BFLOAT16; local.UpdateUnitSize(); local.Resize({1, rows, vocab});
-        if (sharded && !headShards.ownerLogits && !FastllmCudaNaiveGatherDraftLogits(shards, tpDevices, total, sourceRows, local)) {
+        if (sharded && !headShards.ownerLogits && gathered != local.cudaData && !FastllmCudaNaiveGatherDraftLogits(
+                shards, tpDevices, headShards.sourceRows ? headShards.sourceRows : total, sourceRows, local)) {
             // Unequal vocabulary shards and wider topologies keep the pitched copies.
             std::vector<void *> dst;
             std::vector<const void *> src;
@@ -2491,6 +2877,7 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
             AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                 dst.data(), src.data(), bytes.data(), dst.size()), "Cannot distribute draft proposal logits.");
         }
+        groups[rank].front()->gatheredHead = gathered && gathered == local.cudaData;
         AssertInFastLLM(PrepareDraftBatchLocal(groups[rank], local, rank), "Cannot sample local draft batch.");
         // All consumers finish before this owner prepares another batch.
         // Allocate a fresh descriptor array on growth to avoid copying CUDA views.
@@ -2683,9 +3070,10 @@ void NaiveN05FlashModel::PrepareDraftAcceptance(std::vector<std::unique_ptr<Draf
 }
 
 void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
-        const std::vector<int> *verifyLengths, TargetCapture *capture) {
+        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect, void *featureReady,
+        bool rawBf16Logits, bool directBf16Logits) {
 #ifdef USE_CUDA
-    if (logits.dataDevice != DataDevice::CUDA || logits.dataType != FLOAT32 || rounds.empty()) return;
+    if (logits.dataDevice != DataDevice::CUDA || (logits.dataType != FLOAT32 && !(directBf16Logits && logits.dataType == BFLOAT16)) || rounds.empty()) return;
     const int vocab = logits.dims.back();
     int steps = 0;
     for (const auto &round : rounds) steps = std::max(steps, (int)round->proposed.size());
@@ -2698,6 +3086,17 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
     auto owner = rounds.front()->proposalOwner;
     const bool deviceMasks = owner && owner->sampling.constrained &&
         std::all_of(rounds.begin(), rounds.end(), [&](const auto *r) { return r->proposalOwner == owner; });
+    if (rawBf16Logits) {
+        const bool needExpand = deviceMasks || std::any_of(rounds.begin(), rounds.end(), [&](const DraftRound *r) {
+            return r->greedy || bool(r->config.tool_call_grammar);
+        });
+        if (needExpand) {
+            AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                static_cast<float *>(logits.cudaData), logits.dims[0], vocab),
+                "Cannot expand raw BF16 verification logits.");
+            rawBf16Logits = false;
+        }
+    }
     int maskedUntil = 0;
     int offset = 0;
     for (int i = 0; i < (int)rounds.size(); ++i) {
@@ -2732,15 +3131,61 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         const bool greedy = entry.first.first;
         const int drafts = entry.first.second, rows = drafts + 1, count = entry.second.size();
         // Collective graphs reload KV pointers from the binding table on each replay.
+        const bool smallReject = FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
+            !(FastllmCudaRuntimeArch() == 103 && verifiedResultConsumer && DeviceContinuationEnabled());
         bool masked = !greedy && rank >= 0 && rounds[entry.second.front()]->feature.data &&
-            !FastllmMtpUsesSmallRejection(count, drafts, vocab) && draftContextStorage &&
+            (!smallReject || (verifiedResultConsumer && DeviceContinuationEnabled())) && draftContextStorage &&
             (rounds[entry.second.front()]->collectiveDynamicKV || CanSlideDraftKV());
-        // Launch the two shape-only projections while the host packs sampling
-        // parameters and checks where each accepted prefix may be appended.
-        if (masked) masked = ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+        // Launch the two shape-only projections on a helper stream so they
+        // overlap on GPU with logit gather and rejection sampling.
+        bool asyncProjected = false;
+        DraftWorkspace *projWs = nullptr;
+        struct AsyncProjectGuard {
+            DraftWorkspace *ws = nullptr;
+            bool active = false;
+            ~AsyncProjectGuard() { if (active && ws) { try { ws->asyncProject.Join(); } catch (...) {} } }
+        } asyncGuard;
+        if (masked) {
+            if (groups.size() == 1 && verifiedResultConsumer && draftTP && draftTP->dataParallel &&
+                rank >= 0 && draftContextStorage) {
+                projWs = draftContextStorage->tpRanks.at(rank).get();
+                void *waitEv = featureReady;
+                if (!waitEv) {
+                    if (!projWs->asyncProject.startEvent) projWs->asyncProject.startEvent = FastllmCudaEventCreate();
+                    FastllmCudaEventRecordCurrentThread(projWs->asyncProject.startEvent);
+                    waitEv = projWs->asyncProject.startEvent;
+                }
+                projWs->asyncProject.Start(draftTP->devices[rank], waitEv, [&, rank, rows]() {
+                    return ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+                });
+                asyncProjected = true;
+                asyncGuard.ws = projWs;
+                asyncGuard.active = true;
+            } else {
+                masked = ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+            }
+        }
         Data target(FLOAT32, {count * rows, vocab}), proposal(FLOAT32, {count * drafts, vocab});
         const int first = entry.second.front();
-        bool targetView = true, proposalView = !greedy && rounds[first]->proposalOwner;
+        bool useTargetSlotMap = !greedy && DeviceContinuationEnabled() &&
+            !smallReject &&
+            count <= kFastllmMtpMaxTargetSlotMap && vocab >= 16384 &&
+            std::all_of(entry.second.begin(), entry.second.end(), [&](int idx) {
+                return rounds[idx]->targetLogitSlot >= 0;
+            });
+        std::vector<int> targetSlots;
+        if (useTargetSlotMap) {
+            targetSlots.reserve(count);
+            bool identity = true;
+            for (int b = 0; b < count; ++b) {
+                const int s = rounds[entry.second[b]]->targetLogitSlot;
+                targetSlots.push_back(s);
+                if (s != b) identity = false;
+            }
+            if (identity) useTargetSlotMap = false;
+        }
+        bool targetView = !useTargetSlotMap;
+        bool proposalView = !greedy && rounds[first]->proposalOwner;
         for (int b = 0; b < count; ++b) {
             const int i = entry.second[b];
             targetView = targetView && offsets[i] == offsets[first] + b * rows;
@@ -2751,8 +3196,11 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         auto borrow = [](Data &data, Data &backing) {
             auto shape = data.dims; data.FakeFrom(backing, 0); data.Resize(shape);
         };
-        if (targetView) {
-            target.FakeFrom(logits, (size_t)offsets[first] * vocab * sizeof(float));
+        if (useTargetSlotMap) {
+            target.FakeFrom(logits, 0);
+            target.Resize({count * rows, vocab});
+        } else if (targetView) {
+            target.FakeFrom(logits, (size_t)offsets[first] * vocab * (directBf16Logits ? sizeof(uint16_t) : sizeof(float)));
             target.Resize({count * rows, vocab});
         } else borrow(target, packing.target);
         if (proposalView) {
@@ -2764,7 +3212,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         std::vector<float> temperatures, ps;
         for (int b = 0; b < count; ++b) {
             const int i = entry.second[b]; auto &r = *rounds[i];
-            if (!targetView) {
+            if (!targetView && !useTargetSlotMap) {
                 dst.push_back((float *)target.cudaData + (size_t)b * rows * vocab);
                 src.push_back((const float *)logits.cudaData + (size_t)offsets[i] * vocab);
                 bytes.push_back((size_t)rows * vocab * sizeof(float));
@@ -2782,31 +3230,58 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         AssertInFastLLM(dst.empty() || FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(dst.data(), src.data(), bytes.data(), dst.size()),
             "Cannot pack verification sampling batch.");
         const int kvWidth = draftKvHeads * draftHeadDim;
-        if (masked) for (int i : entry.second) {
-            auto &r = *rounds[i];
-            if (!r.context.PrepareKVAppend(rows, draftWindow, draftWindow + draftBlock, kvWidth)) {
-                masked = false;
-                break;
+        std::vector<FastllmNaiveTrimItem> pendingTrims;
+        if (masked) {
+            pendingTrims.reserve(entry.second.size() * size_t(draftLayers));
+            for (int i : entry.second) {
+                auto &r = *rounds[i];
+                if (!r.context.PrepareKVAppend(rows, draftWindow, draftWindow + draftBlock, kvWidth, &pendingTrims)) {
+                    masked = false;
+                    break;
+                }
             }
+            if (!pendingTrims.empty()) FastllmCudaNaiveTrimCacheBatch(pendingTrims);
         }
         struct Write {
             Data *raw = nullptr;
             void *slots = nullptr;
             void *targetGraph = nullptr;
+            void *projectDone = nullptr;
             int count, rows, layers, heads, dim;
             float eps, theta;
-        } write{nullptr, nullptr, nullptr, count, rows, draftLayers, draftKvHeads, draftHeadDim, draftEps, draftTheta};
+            std::function<void(const int *, const int *)> submit;
+            std::shared_ptr<std::function<void(bool)>> bindTarget;
+            void Append(const int *emitted, const int *output) {
+                if (projectDone) FastllmCudaCurrentThreadStreamWaitEvent(projectDone);
+                FastllmCudaNaiveWriteAcceptedDraftKV(*raw, slots, emitted, count, rows, layers, heads, dim, eps, theta);
+                if (targetGraph) {
+                    if (bindTarget) (*bindTarget)(true);
+                    const bool launched = FastllmCudaGraphLaunch(targetGraph);
+                    if (bindTarget) (*bindTarget)(false);
+                    AssertInFastLLM(launched, "Cannot replay accepted SWA commit.");
+                }
+                if (submit) submit(emitted, output);
+            }
+        } write{nullptr, nullptr, nullptr, nullptr, count, rows, draftLayers, draftKvHeads, draftHeadDim, draftEps, draftTheta};
         std::vector<FastllmNaiveDraftKVSlot> slots;
         if (masked) {
             auto &ws = *draftContextStorage->tpRanks[rank];
             const auto &first = rounds[entry.second.front()]->feature;
-            if (first.targetCommit && first.targetRows == count &&
+            if (first.targetCommit && (first.targetRows == count || first.sparseTargetTable) &&
                 std::all_of(entry.second.begin(), entry.second.end(), [&](int i) {
                     const auto &r = *rounds[i];
                     return r.feature.device == draftTP->devices[rank] && r.feature.targetCommit == first.targetCommit &&
+                           r.feature.bindTargetCommit == first.bindTargetCommit &&
                            r.oldLength == r.context.committed;
-                }))
+                })) {
+                if (first.sparseTargetTable) {
+                    std::vector<int> zeros(size_t(2) * first.sparseTargetRows);
+                    AssertInFastLLM(FastllmCudaUploadHostSnapshot(first.sparseTargetTable, zeros.data(),
+                        zeros.size() * sizeof(int)), "Cannot clear retired SWA rows.");
+                }
                 write.targetGraph = first.targetCommit;
+                write.bindTarget = first.bindTargetCommit;
+            }
             slots.reserve((size_t)draftLayers * count);
             for (int l = 0; l < draftLayers; ++l) {
                 auto name = "dspark.layers." + std::to_string(l) + ".self_attn.k_norm.weight";
@@ -2820,14 +3295,62 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                     const size_t offset = (size_t)pair.first.dims[1] * kvWidth;
                     slots.push_back({(uint16_t *)pair.first.cudaData + offset, (uint16_t *)pair.second.cudaData + offset,
                                      (const float *)norm.cudaData, c.committed, write.targetGraph ? rounds[i]->feature.targetPair : nullptr,
-                                     rounds[i]->feature.paddingAfter});
+                                     rounds[i]->feature.paddingAfter, pair.first.dims[1], rounds[i]->continuationSlot});
                 }
             }
-            // The FC output is dead after hidden norm, and its stream orders
-            // that read before this descriptor upload. No extra GPU workspace.
-            masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.projected);
-            write.raw = &ws.contextRaw; write.slots = ws.projected.cudaData;
+            // Keep slot descriptors in a tiny dedicated buffer so they never alias
+            // ws.projected while ProjectVerifyDraftRows runs on the helper stream.
+            if (masked && verifiedResultConsumer) {
+                const size_t bytes = slots.size() * sizeof(slots.front());
+                if (bytes) {
+                    const int words = int((bytes + sizeof(int) - 1) / sizeof(int));
+                    if (ws.kvSlots.GetBytes() < bytes || ws.kvSlots.dataDevice != CUDA) {
+                        ws.kvSlots.dataType = INT32; ws.kvSlots.UpdateUnitSize();
+                        ws.kvSlots.Resize({words});
+                        ws.kvSlots.ToDevice(CUDA, std::vector<int>{draftTP->devices[rank]}, false);
+                        ws.kvSlots.Allocate(false);
+                    }
+                    masked = ws.kvSlots.GetBytes() >= bytes &&
+                        FastllmCudaUploadHostSnapshot(ws.kvSlots.cudaData, slots.data(), bytes);
+                } else masked = false;
+            } else masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.kvSlots);
+            write.raw = &ws.contextRaw; write.slots = ws.kvSlots.cudaData;
         }
+        if (asyncProjected) {
+            const bool projOk = projWs->asyncProject.Join();
+            asyncGuard.active = false;
+            if (!projOk) masked = false;
+            else write.projectDone = projWs->asyncProject.doneEvent;
+        }
+        auto publish = [this, group = [&] {
+            std::vector<DraftRound *> group;
+            for (int i : entry.second) group.push_back(rounds[i]);
+            return group;
+        }(), rows, masked, kvWidth, written = write.targetGraph != nullptr]
+                (const std::vector<int> &tokens, const std::vector<int> &prefix,
+                 const std::vector<unsigned char> &recovered) {
+            for (size_t b = 0; b < group.size(); ++b) {
+                auto &r = *group[b];
+                r.sampledAccepted = std::min(prefix[b], r.maxAccepted);
+                r.sampledNext = tokens[b * rows + r.sampledAccepted];
+                r.recoveredAnchor = !recovered.empty() && recovered[b];
+                if (!masked) continue;
+                const int n = r.sampledAccepted + 1;
+                r.context.SlideKV(n, draftWindow, draftWindow + draftBlock, kvWidth);
+                for (auto &pair : r.context.kv) {
+                    pair.first.dims[1] += n;
+                    pair.second.dims[1] += n;
+                }
+                r.context.committed += n;
+                r.draftCommitted = true;
+                r.targetPayloadWritten = written;
+                ClearDraftPrefixHidden(r.context.prefixHidden);
+            }
+        };
+        std::vector<int> caps;
+        for (int i : entry.second) caps.push_back(std::min(drafts, rounds[i]->maxAccepted));
+        const bool capped = std::any_of(caps.begin(), caps.end(), [=](int cap) { return cap < drafts; });
+        std::vector<unsigned char> recovered(count);
         if (greedy) {
             Data top; TopK(target, top, 1); top.ToDevice(DataDevice::CPU);
             for (int b = 0; b < count; ++b) {
@@ -2837,20 +3360,58 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 output[b * rows + keep] = (int)((float *)top.cpuData)[(b * rows + keep) * 2];
             }
         } else if (masked) {
-            auto append = [](void *opaque, const int *emitted) {
-                auto &w = *static_cast<Write *>(opaque);
-                FastllmCudaNaiveWriteAcceptedDraftKV(*w.raw, w.slots, emitted, w.count, w.rows, w.layers,
-                                                     w.heads, w.dim, w.eps, w.theta);
-                if (w.targetGraph)
-                    AssertInFastLLM(FastllmCudaGraphLaunch(w.targetGraph), "Cannot replay local accepted SWA commit");
-            };
-            AssertInFastLLM(FastllmCudaMtpRejectionWithAccepted((float *)target.cudaData, (float *)proposal.cudaData,
-                temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
-                count, drafts, vocab, append, &write), "Device draft KV acceptance failed");
+            if (count == int(rounds.size()) && verifiedResultConsumer) {
+                write.submit = [&](const int *prefix, const int *output) {
+                    for (auto *r : rounds) r->targetPayloadWritten = write.targetGraph != nullptr;
+                    if (SubmitAcceptedDraftBody(rounds, rank, write.slots, prefix, output, rows, vocab))
+                        for (auto *r : rounds) r->submittedBody = true;
+                };
+            }
+            if (DeviceContinuationEnabled()) {
+                auto append = [](void *w, const int *prefix, const int *output) {
+                    static_cast<Write *>(w)->Append(prefix, output);
+                };
+                // Draft KV and its successor body are private to this owner. They
+                // can run while the host collects a target without a bound SWA commit.
+                if (collect && count == int(rounds.size()) && write.submit &&
+                    FastllmCudaMtpReserveRelay(storage->acceptTicket, count, drafts, vocab)) {
+                    void *&ticket = storage->acceptTicket;
+                    if (!FastllmCudaMtpSubmitRelay(ticket, (float *)target.cudaData, (float *)proposal.cudaData,
+                        temperatures.data(), ks.data(), ps.data(), ids.data(), count, drafts, vocab, append, &write, capped ? caps.data() : nullptr,
+                        rawBf16Logits, useTargetSlotMap ? targetSlots.data() : nullptr, directBf16Logits))
+                        throw std::runtime_error("Cannot submit owner rejection.");
+                    std::shared_ptr<void> outstanding(ticket, FastllmCudaMtpDiscardRelay);
+                    *collect = [outstanding, publish = std::move(publish), count, rows] {
+                        std::vector<int> output(size_t(count) * rows), accepted(count);
+                        if (!FastllmCudaMtpResolveRelay(outstanding.get(), output.data(), accepted.data()))
+                            throw std::runtime_error("Cannot collect owner rejection.");
+                        publish(output, accepted, {});
+                    };
+                    continue;
+                }
+                if (!FastllmCudaMtpRejectionWithRelay((float *)target.cudaData, (float *)proposal.cudaData,
+                    temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
+                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr, rawBf16Logits,
+                    useTargetSlotMap ? targetSlots.data() : nullptr, directBf16Logits))
+                    throw std::runtime_error("Device draft continuation sampling failed.");
+            } else {
+                if (rawBf16Logits)
+                    AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                        static_cast<float *>(target.cudaData), count * rows, vocab),
+                        "Cannot expand raw BF16 verification logits.");
+                auto append = [](void *w, const int *prefix) { static_cast<Write *>(w)->Append(prefix, nullptr); };
+                AssertInFastLLM(FastllmCudaMtpRejectionWithAccepted((float *)target.cudaData, (float *)proposal.cudaData,
+                    temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
+                    count, drafts, vocab, append, &write), "Device draft KV acceptance failed.");
+            }
         } else if (capture && FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
                    std::all_of(ks.begin(), ks.end(), [&](int k) { return k <= 0 || k >= vocab; })) {
+            if (rawBf16Logits)
+                AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                    static_cast<float *>(target.cudaData), count * rows, vocab),
+                    "Cannot expand raw BF16 verification logits.");
             std::function<void(const int *)> ready;
-            if (capture && count == (int)rounds.size()) ready = [&](const int *deviceAccepted) {
+            if (!capped && capture && count == (int)rounds.size()) ready = [&](const int *deviceAccepted) {
                 std::lock_guard<std::mutex> guard(historyMutex);
                 std::vector<DraftContext *> contexts;
                 std::vector<int> lengths;
@@ -2865,25 +3426,29 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab,
                 ready ? +enqueue : nullptr,&ready),"Batch rejection sampling failed.");
         }
-        else AssertInFastLLM(FastllmCudaMtpRejectionSamplingTopKFirst((float *)target.cudaData, (float *)proposal.cudaData,
-            temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab),
-            "Batch rejection sampling failed.");
-        for (int b = 0; b < count; ++b) {
-            auto &r = *rounds[entry.second[b]];
-            r.sampledAccepted = accepted[b]; r.sampledNext = output[b * rows + accepted[b]];
-        }
-        if (masked) for (int b = 0; b < count; ++b) {
-            auto &r = *rounds[entry.second[b]];
-            const int n = accepted[b] + 1;
-            r.context.SlideKV(n, draftWindow, draftWindow + draftBlock, kvWidth);
-            for (auto &pair : r.context.kv) {
-                pair.first.dims[1] += n; pair.second.dims[1] += n;
+        else {
+            if (useTargetSlotMap) {
+                borrow(target, packing.target);
+                std::vector<void *> cDst(count);
+                std::vector<const void *> cSrc(count);
+                std::vector<size_t> cBytes(count, (size_t)rows * vocab * sizeof(float));
+                for (int b = 0; b < count; ++b) {
+                    cDst[b] = (float *)target.cudaData + (size_t)b * rows * vocab;
+                    cSrc[b] = (const float *)logits.cudaData + (size_t)targetSlots[b] * rows * vocab;
+                }
+                AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    cDst.data(), cSrc.data(), cBytes.data(), count),
+                    "Cannot compact slot-mapped verification logits.");
             }
-            r.context.committed += n;
-            r.draftCommitted = true;
-            r.targetPayloadWritten = write.targetGraph != nullptr;
-            ClearDraftPrefixHidden(r.context.prefixHidden);
+            if (rawBf16Logits)
+                AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                    static_cast<float *>(target.cudaData), count * rows, vocab),
+                    "Cannot expand raw BF16 verification logits.");
+            AssertInFastLLM(FastllmCudaMtpRejectionSamplingTopKFirst((float *)target.cudaData, (float *)proposal.cudaData,
+                temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab),
+                "Batch rejection sampling failed.");
         }
+        publish(output, accepted, recovered);
     }
 #endif
 }
@@ -2949,7 +3514,7 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
                 std::lock_guard<std::mutex> guard(historyMutex);
                 TryCommitDraftContexts(capture,{rows},{rows},{&context},-1,deviceAccepted);
             };
-            const bool fused = DraftDeviceVerification() && config.top_k >= vocab;
+            const bool fused = DraftDeviceVerification() && config.top_k >= vocab && round.maxAccepted >= int(proposed.size());
             auto consume = [](const int *counts, void *arg) { (*static_cast<std::function<void(const int *)> *>(arg))(counts); };
             AssertInFastLLM(fused ? FastllmCudaMtpRejectionSamplingWithConsumer((float *)logits.cudaData,
                 round.ProposalData(), temperatures.data(), topKs.data(), topPs.data(),
@@ -2996,6 +3561,10 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
             }
         }
     }
+    if (accepted > round.maxAccepted) {
+        accepted = round.maxAccepted;
+        next = proposed.at(accepted);
+    }
     int committed = accepted + 1;
     const int nextAnchor = round.NextBackboneAnchor(accepted, next);
     if (!round.targetCommitted && !round.draftCommitted &&
@@ -3007,28 +3576,104 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
     return round.Publish(accepted, next);
 }
 
+// The scheduler owns the request configs and KV dictionary until collection.
+struct NaiveN05FlashModel::SubmittedDraftBatch {
+    std::vector<std::shared_ptr<DraftContext>> owners;
+    std::vector<std::vector<std::pair<Data, Data>> *> caches;
+    std::vector<std::unique_ptr<DraftRound>> rounds;
+    std::deque<GenerationConfig> grammarConfigs;
+    std::vector<int> selected, lengths, pending;
+    TargetCapture capture;
+    LogitsSelection selection;
+    Data logits;
+    bool inFlight = false, accepted = false;
+    const std::vector<int> &devices;
+    explicit SubmittedDraftBatch(const std::vector<int> &devices) : devices(devices) {}
+    ~SubmittedDraftBatch() {
+#ifdef USE_CUDA
+        if (inFlight) {
+            const int saved = FastllmCudaGetDevice();
+            for (int device : devices) { FastllmCudaSetDevice(device); ForceDeviceSync(); }
+            FastllmCudaSetDevice(saved);
+        }
+#endif
+    }
+};
+
 std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &inputIds,
         const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
         std::vector<std::pair<Data *, Data *>> &pastKeyValues,
         const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
         std::vector<std::vector<float> *> *retLogits) {
+    std::shared_ptr<SubmittedDraftBatch> ticket;
+    auto result = SubmitDraftBatch(batch, inputIds, positionIds, seqLens, pastKeyValues,
+                                   configs, lastTokens, retLogits, ticket);
+    if (!ticket) return result;
+    return ReceiveDraftBatch(ticket);
+}
+
+std::vector<int> NaiveN05FlashModel::ReceiveDraftBatch(const std::shared_ptr<SubmittedDraftBatch> &ticket) {
+    // The target is in flight. Retire the preceding ticket and prepare PD arrivals
+    // while the device executes; input descriptors remain immutable until collection.
+    if (verifiedResultConsumer) {
+#ifdef USE_CUDA
+        // Sampling stays on the original producer, including rank zero's CUDA
+        // stream and RNG. Only prior output and private PD receivers use the
+        // other lane. Their unopened contexts own independent KV descriptors.
+        const bool privatePD = IsPDDecode() && AttentionTPSize() == 1 && !HasPDResidentPrefixCache() &&
+            draftTP && draftTP->dataParallel && !draftExperts && ticket->capture.packedRows.size() == ticket->rounds.size() &&
+            std::all_of(ticket->rounds.begin(), ticket->rounds.end(), [](const auto &r) { return r->samplingRank >= 0; });
+        if (privatePD) {
+            static thread_local PersistentWorkerGroup publication;
+            static const std::vector<int> lanes{0, 1};
+            std::vector<std::exception_ptr> errors(2);
+            std::vector<int> result;
+            publication.RunWithCaller(lanes, [&](int lane) {
+                if (lane) (*verifiedResultConsumer)();
+                else result = CollectDraftBatch(*ticket);
+            }, errors);
+            for (const auto &error : errors) if (error) std::rethrow_exception(error);
+            return result;
+        } else
+#endif
+            (*verifiedResultConsumer)();
+    }
+    return CollectDraftBatch(*ticket);
+}
+
+std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inputIds,
+        const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
+        std::vector<std::pair<Data *, Data *>> &pastKeyValues,
+        const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
+        std::vector<std::vector<float> *> *retLogits,
+        std::shared_ptr<SubmittedDraftBatch> &ticket, const std::vector<ResponseContext *> *roster) {
     AssertInFastLLM(batch > 0 && (int)seqLens.size() == batch &&
         (int)configs.size() == batch && (int)positionIds.size() == batch &&
         (int)pastKeyValues.size() == batch * block_cnt &&
         std::all_of(seqLens.begin(), seqLens.end(), [](int n) { return n > 0; }),
         "DSpark batch expects complete nonempty request descriptors.");
-    std::vector<std::vector<std::pair<Data, Data>> *> caches(batch, nullptr);
-    std::vector<std::shared_ptr<DraftContext>> owners(batch);
+    auto state = std::make_shared<SubmittedDraftBatch>(tpDevices);
+    auto &caches = state->caches;
+    auto &owners = state->owners;
+    caches.resize(batch);
+    owners.resize(batch);
     {
         std::lock_guard<std::mutex> guard(historyMutex);
         std::unordered_map<const Data *, decltype(draftContexts)::iterator> byFirstKey;
-        byFirstKey.reserve(draftContexts.size());
-        for (auto it = draftContexts.begin(); it != draftContexts.end(); ++it)
-            if (!it->first->empty()) byFirstKey.emplace(&it->first->front().first, it);
+        if (!roster) {
+            byFirstKey.reserve(draftContexts.size());
+            for (auto it = draftContexts.begin(); it != draftContexts.end(); ++it)
+                if (!it->first->empty()) byFirstKey.emplace(&it->first->front().first, it);
+        }
         for (int i = 0; i < batch; ++i) {
-            auto found = byFirstKey.find(pastKeyValues[i * block_cnt].first);
-            if (found == byFirstKey.end()) continue;
-            auto &entry = *found->second;
+            auto item = draftContexts.end();
+            if (roster) item = draftContexts.find(&roster->at(i)->pastKeyValues);
+            else {
+                auto found = byFirstKey.find(pastKeyValues[i * block_cnt].first);
+                if (found != byFirstKey.end()) item = found->second;
+            }
+            if (item == draftContexts.end()) continue;
+            auto &entry = *item;
             caches[i] = const_cast<std::vector<std::pair<Data, Data>> *>(entry.first);
             if (!entry.second) entry.second = CreateDraftContext(entry.first->front().first.dataDeviceIds);
             owners[i] = entry.second;
@@ -3042,13 +3687,17 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
                        "DSpark request has no registered draft context.");
         const auto &cache = *caches[i];
         const auto first = pastKeyValues.begin() + size_t(i) * block_cnt;
-        AssertInFastLLM(cache.size() == size_t(block_cnt) &&
+        // The private scheduler copies every layer from the same owner and
+        // compacts complete rows. Other callers supply arbitrary layer lists.
+        AssertInFastLLM(cache.size() == size_t(block_cnt) && (roster ?
+            first->first == &cache.front().first && (first + block_cnt - 1)->second == &cache.back().second :
             std::equal(cache.begin(), cache.end(), first, [](const auto &layer, const auto &binding) {
                 return binding.first == &layer.first && binding.second == &layer.second;
-            }), "DSpark batch mixed request KV descriptors.");
+            })), "DSpark batch mixed request KV descriptors.");
         prefill |= configs[i].prefill_chunk_remaining >= 0 || seqLens[i] != 1 || owners[i]->committed == 0 || owners[i]->kv.empty();
     }
     if (prefill) {
+        DrainContinuedVerification();
         // Preserve the scheduler's coalescing target while reusing KVMem's
         // existing bounded prefill workspace. All projections/MoE still batch
         // within each group; oversized single requests use the normal path.
@@ -3111,27 +3760,75 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         capture.collectHidden = false;
         capture.tailRows.resize(batch);
         std::vector<bool> collect(batch);
+#ifdef USE_CUDA
+        bool canDirectOwner = draftTP && draftContextStorage && saveHistoryChat &&
+            prefixPool && prefixPool->draftSlotBytes && !GetLowMemMode() &&
+            draftTP->devices == tpDevices && !draftTargetLayers.empty() &&
+            weight.weight.count("dspark.fc.weight") && weight.weight.count("dspark.hidden_norm.weight") &&
+            weight["dspark.fc.weight"].IsTensorParallelReplicated() &&
+            weight["dspark.hidden_norm.weight"].IsTensorParallelReplicated() &&
+            weight["dspark.fc.weight"].dataType == BFLOAT16;
+#else
+        constexpr bool canDirectOwner = false;
+#endif
+        const int directKeep = draftWindow + GetPageLen() - 1;
         for (int i = 0; i < batch; ++i) {
             const auto &key = caches[i]->front().first;
             const int past = key.dims.empty() ? 0 : key.dims[1];
             AssertInFastLLM(owners[i]->committed == past, "Naive target/draft cache length mismatch.");
             collect[i] = NeedsDraftPrefillHidden(key, past + seqLens[i], configs[i].input_token_length);
             capture.collectHidden |= collect[i];
-            if (collect[i]) capture.tailRows[i] = std::min(seqLens[i], draftWindow + GetPageLen() - 1);
+            if (collect[i]) {
+                capture.tailRows[i] = std::min(seqLens[i], directKeep);
+#ifdef USE_CUDA
+                const auto &ctx = *owners[i];
+                if (canDirectOwner && (ctx.deviceRank < 0 || size_t(ctx.deviceRank) >= tpDevices.size() ||
+                    !ctx.workspace || ctx.kv.size() != size_t(draftLayers) ||
+                    ctx.workspace->prefixStorage.dataDeviceIds != std::vector<int>{tpDevices.front()} ||
+                    !ctx.workspace->prefixStorage.cudaData ||
+                    ctx.workspace->prefixStorage.expansionBytes < size_t(directKeep) * size_t(embed_dim) * sizeof(uint16_t) ||
+                    ctx.workspace->prefixStorage.dataType != BFLOAT16))
+                    canDirectOwner = false;
+#endif
+            }
+        }
+        if (canDirectOwner && capture.collectHidden) {
+            capture.tailDevices.assign(batch, -1);
+            for (int i = 0; i < batch; ++i)
+                if (collect[i]) capture.tailDevices[i] = owners[i]->deviceRank;
         }
         auto tokens = ForwardTargetBatch(batch, inputIds, {}, positionIds, seqLens,
             pastKeyValues, configs, lastTokens, retLogits, &capture);
-        // Long rows overwrite their entire bounded draft history. A short
-        // continuation in the same batch still needs its inherited prefix.
-        auto ownerRows = collect;
+        // Keep single-token continuation semantics and bound per-owner scratch space.
+        std::vector<bool> committed(batch, false);
         const int keep = draftWindow + GetPageLen() - 1;
-        for (int i = 0; i < batch; ++i)
-            ownerRows[i] = collect[i] && seqLens[i] >= keep;
-        const bool ownersDone = std::find(ownerRows.begin(), ownerRows.end(), true) != ownerRows.end() &&
-            CommitPrefillDraftOwners(capture, seqLens, ownerRows, owners);
+        for (int first = 0; first < batch;) {
+            std::vector<int> rankRows(tpDevices.size(), 0);
+            std::vector<bool> ownerRows(batch, false);
+            bool hasShort = false, hasLong = false;
+            int end = first;
+            for (; end < batch; ++end) {
+                if (!collect[end] || seqLens[end] <= 1) continue;
+                const int rank = owners[end]->deviceRank;
+                if (rank < 0 || size_t(rank) >= rankRows.size()) continue;
+                const int take = std::min(keep, seqLens[end]);
+                if (rankRows[rank] && rankRows[rank] + take > 4096) break;
+                rankRows[rank] += take;
+                ownerRows[end] = true;
+                hasShort |= seqLens[end] < keep;
+                hasLong |= seqLens[end] >= keep;
+            }
+            bool done = (hasShort || hasLong) && CommitPrefillDraftOwners(capture, seqLens, ownerRows, owners);
+            if (!done && hasShort && hasLong) {
+                for (int i = first; i < end; ++i) ownerRows[i] = ownerRows[i] && seqLens[i] >= keep;
+                done = CommitPrefillDraftOwners(capture, seqLens, ownerRows, owners);
+            }
+            if (done) for (int i = first; i < end; ++i) committed[i] = ownerRows[i];
+            first = end;
+        }
         int offset = 0;
         for (int i = 0; i < batch; offset += seqLens[i++]) {
-            if (ownersDone && ownerRows[i]) continue;
+            if (committed[i]) continue;
             if (!collect[i]) {
                 owners[i]->committed += seqLens[i];
                 ClearDraftPrefixHidden(owners[i]->prefixHidden);
@@ -3142,18 +3839,39 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             // Views borrow this prefill's features until all commits finish.
             TargetCapture features;
             for (int layer : draftTargetLayers) {
-                const Data &source = capture.hidden.at(layer);
                 auto &view = features.hidden[layer];
-                view.FakeFrom(source, (size_t)offset * embed_dim * source.unitSize);
-                view.Resize({1, seqLens[i], embed_dim});
+                if (capture.ownerHidden.empty()) {
+                    const Data &source = capture.hidden.at(layer);
+                    view.FakeFrom(source, size_t(offset) * embed_dim * source.unitSize);
+                    view.Resize({1, seqLens[i], embed_dim});
+                }
+#ifdef USE_CUDA
+                else {
+                    // Generic commit consumes only the bounded tail. Restore its root layout
+                    // if this request could not use the batched owner path.
+                    const int rank = owners[i]->deviceRank, rows = capture.tailRows[i];
+                    const Data &source = capture.ownerHidden.at(rank).at(layer);
+                    view.dataType = BFLOAT16; view.UpdateUnitSize();
+                    view.Resize({1, seqLens[i], embed_dim});
+                    view.ToDevice(CUDA, {tpDevices.front()}, false); view.Allocate(false);
+                    const size_t pitch = size_t(embed_dim) * sizeof(uint16_t);
+                    FastllmCudaCopyOrderedPeer(tpDevices.front(),
+                        (uint8_t *)view.cudaData + size_t(seqLens[i] - rows) * pitch, tpDevices[rank],
+                        static_cast<uint8_t *>(source.cudaData) + size_t(capture.ownerTailOffset[i]) * pitch, size_t(rows) * pitch);
+                }
+#endif
             }
             if (i < (int)capture.prefixes.size()) features.prefixes = {capture.prefixes[i]};
             CommitDraftContext(features, seqLens[i], *owners[i], *caches[i]);
         }
         return tokens;
     }
-    Data ids(inputIds);
-    ids.ToDevice(DataDevice::CPU);
+    Data downloaded;
+    if (inputIds.dataDevice != DataDevice::CPU) {
+        downloaded.CopyFrom(inputIds);
+        downloaded.ToDevice(DataDevice::CPU);
+    }
+    const auto &ids = inputIds.dataDevice == DataDevice::CPU ? inputIds : downloaded;
     AssertInFastLLM(ids.dataType == FLOAT32 && ids.Count(0) == (size_t)batch,
                    "DSpark batch token count mismatch.");
     std::vector<int> anchors(batch), result(batch);
@@ -3170,15 +3888,25 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         Data input(FLOAT32, {1, 1}, {(float)anchors[i]});
         LastTokensManager tokens;
         tokens.units.push_back(history(i));
+        if (configs[i].tool_call_grammar && !configs[i].tool_call_token_mask) {
+            auto cfg = configs[i];
+            PrepareToolCallConstraint(cfg);
+            return ForwardDraft(input, *positionIds[i], *caches[i], cfg, tokens,
+                retLogits && i < (int)retLogits->size() ? (*retLogits)[i] : nullptr, false);
+        }
         return ForwardDraft(input, *positionIds[i], *caches[i], configs[i], tokens,
             retLogits && i < (int)retLogits->size() ? (*retLogits)[i] : nullptr, false);
     };
     const bool needRound = std::any_of(owners.begin(), owners.end(),
         [](const auto &owner) { return owner->pending.empty(); });
-    std::vector<int> selected, limits;
+    auto &selected = state->selected;
+    std::vector<int> limits, acceptedCaps;
+    const bool padOutputTails = verifiedResultConsumer && IsPDDecode() &&
+        !saveHistoryChat && !HasPDResidentPrefixCache();
     // Requests drain one token per scheduler turn but accept different amounts
     // per round. Allow one batch worth of bounded lookahead to absorb that
     // skew, while retaining the existing two-round limit for small batches.
+    if (needRound && adaptiveDraft) SelectDraftWidth(batch);
     const size_t pendingLimit = (size_t)draftTokens * std::max(2, batch);
     if (needRound && tpDevices.size() > 1 && draftConfidenceThreshold == 0) {
         for (int i = 0; i < batch; ++i) {
@@ -3202,24 +3930,37 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             if (config.output_token_limit > 0)
                 limit = std::min(limit, config.output_token_limit -
                     (context.committed - config.input_token_length) - 1);
-            if (limit > 0) { selected.push_back(i); limits.push_back(limit); }
+            int physical = limit;
+            // Keep a near-terminal PD row in the single combined target graph.
+            // Its output budget clips the accepted prefix before both KV writes.
+            if (padOutputTails && !DraftIsGreedy(config) && config.output_token_limit > 0 && limit >= 0 && context.pending.empty() &&
+                max_positions - context.committed - 1 >= draftTokens)
+                physical = draftTokens;
+            if (physical > 0) {
+                selected.push_back(i); limits.push_back(physical); acceptedCaps.push_back(limit);
+            }
         }
     }
     if (selected.empty() || (selected.size() == 1 && !CanRunSingleOwnerProposal())) {
+        DrainContinuedVerification();
         for (int i = 0; i < batch; ++i) result[i] = single(i);
         return result;
     }
-    std::vector<std::unique_ptr<DraftRound>> rounds;
+    auto &rounds = state->rounds;
     rounds.reserve(selected.size());
 #ifdef USE_CUDA
     const bool deferIds = attentionDP > 1 && tpServingState && !GetLowMemMode() &&
         draftTP && draftTP->dataParallel && draftTP->devices == tpDevices;
 #endif
     // Only grammar cursors advance privately. Other rounds borrow the caller's config.
-    std::deque<GenerationConfig> grammarConfigs;
+    auto &grammarConfigs = state->grammarConfigs;
     const bool fullBatch = selected.size() == size_t(batch);
-    std::vector<int> pending, lengths;
+    auto &pending = state->pending;
+    auto &lengths = state->lengths;
     std::vector<float> verifyIds, verifyPositions;
+    verifyIds.reserve(selected.size() * size_t(draftTokens + 1));
+    verifyPositions.reserve(selected.size() * size_t(draftTokens + 1));
+    pending.reserve(selected.size());
     std::vector<GenerationConfig> verifyConfigs;
     std::vector<std::pair<Data *, Data *>> verifyCaches;
     if (!fullBatch) {
@@ -3230,7 +3971,7 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         const int i = selected[row];
         auto &context = *owners[i];
         const GenerationConfig *config = &configs[i];
-        if (config->tool_call_grammar) {
+        if (config->tool_call_grammar && (!verifiedResultConsumer || !context.pending.empty())) {
             auto &cursor = grammarConfigs.emplace_back(*config);
             for (const auto &item : context.pending) AdvanceToolCallGrammar(cursor, item.second);
             PrepareToolCallConstraint(cursor);
@@ -3238,6 +3979,7 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
         int anchor = context.pending.empty() ? anchors[i] : context.pending.back().second;
         rounds.emplace_back(new DraftRound(*this, context, *config, anchor, limits[row]));
+        rounds.back()->maxAccepted = acceptedCaps[row];
 #ifdef USE_CUDA
         rounds.back()->deferIds = deferIds;
 #endif
@@ -3248,11 +3990,22 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
     }
     const int verifyRows = draftTokens + 1;
     const bool fullVerificationBudget = std::all_of(limits.begin(), limits.end(), [&](int n) { return n == draftTokens; });
-    TargetCapture capture;
-    LogitsSelection selection;
+    auto &capture = state->capture;
+    auto &selection = state->selection;
     selection.cudaLogits = true;
     capture.verifying = capture.borrowOutputs = true;
     capture.selection = &selection;
+#ifdef USE_CUDA
+    if (fullBatch && verifiedResultConsumer &&
+        AdoptContinuedVerification(rounds, caches, capture)) {
+        state->inFlight = true;
+        lengths.assign(rounds.size(), verifyRows);
+        pending.assign(rounds.size(), 0);
+        ticket = std::move(state);
+        return {};
+    }
+    DrainContinuedVerification();
+#endif
     Data earlyLogits;
     bool earlyVerified = false;
     if (DraftDeviceVerification() && !preparingGraphs && fullVerificationBudget && HasVerificationGraph(selected.size(),verifyRows)) {
@@ -3338,6 +4091,8 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
                          fullBatch ? configs : verifyConfigs, lengths, block_cnt};
 #ifdef USE_CUDA
     DraftVerifyInput proposals;
+    proposals.rows.reserve(rounds.size());
+    proposals.strides.reserve(rounds.size());
     bool materialized = false;
     for (const auto &round : rounds) {
         if (round->proposalRow < 0) continue;
@@ -3370,41 +4125,67 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         // Draft DP established peer access for this device domain. Target DP
         // consumes global scheduler order even when owners are interleaved.
         if (proposals.rows.size() != rounds.size()) proposals.rows.clear();
+        if (verifiedResultConsumer && proposals.rows.size() == rounds.size()) {
+            proposals.continuationRows.reserve(rounds.size());
+            proposals.promptPositions.reserve(rounds.size());
+            std::set<void *> ready;
+            for (size_t i = 0; i < rounds.size(); ++i) {
+                const auto &r = *rounds[i];
+                const auto &saved = r.context.verifyContinuation;
+                const auto &key = caches[selected[i]]->front().first;
+                const bool valid = saved.deviceRow && saved.round == r.context.rounds &&
+                    saved.position == r.oldLength && saved.anchor == r.anchor &&
+                    key.kvStorageOwner && saved.lease.lock() == key.kvStorageOwner;
+                proposals.continuationRows.push_back(valid ? saved.deviceRow : nullptr);
+                proposals.promptPositions.push_back(r.oldLength);
+                if (valid) ready.insert(saved.ready);
+            }
+            proposals.ready.insert(proposals.ready.end(), ready.begin(), ready.end());
+        }
         requests.proposals = &proposals;
     }
 #endif
     capture.consumePacked = true;
-    if (attentionDP > 1 && std::all_of(rounds.begin(), rounds.end(),
-            [](const auto &r) { return r->samplingRank >= 0; }))
-        for (auto &round : rounds) capture.logitsDestinations.push_back(round->targetLogits);
 #ifdef USE_CUDA
+    if (attentionDP > 1 && std::all_of(rounds.begin(), rounds.end(),
+            [](const auto &r) { return r->samplingRank >= 0; })) {
+        capture.logitsDestinations.reserve(rounds.size());
+        for (auto &round : rounds) capture.logitsDestinations.push_back(round->targetLogits);
+        const int vocab = weight["lm_head.weight"].dims[0];
+        if (!earlyVerified && vocab >= 16384 && (vocab & 7) == 0) {
+            std::vector<int> perRank(tpDevices.size(), 0);
+            for (const auto &r : rounds)
+                if (r->samplingRank >= 0 && r->samplingRank < int(perRank.size()))
+                    ++perRank[r->samplingRank];
+            const int smallLimit = (FastllmCudaRuntimeArch() == 103 && verifiedResultConsumer && DeviceContinuationEnabled())
+                ? 0 : kFastllmMtpSmallRejectionMaxBatch;
+            const bool noSmallOwner = std::all_of(perRank.begin(), perRank.end(), [&](int n) {
+                return n == 0 || n > smallLimit;
+            });
+            capture.rawBf16Logits = noSmallOwner && std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
+                return !r->greedy && !r->config.tool_call_grammar &&
+                       (r->config.top_k <= 0 || r->config.top_k >= vocab);
+            });
+        }
+    }
     if (!earlyVerified && requests.proposals && CanShardDraftHead() &&
         capture.logitsDestinations.size() == rounds.size() && proposals.rows.size() == rounds.size()) {
         proposals.logitsReady.resize(tpDevices.size(), nullptr);
         for (const auto &round : rounds) {
             const int rank = round->samplingRank;
             auto *event = draftSamplingRanks.at(rank)->verifyLogitsReady;
-            if (!event || round->targetLogits->dataDeviceIds != std::vector<int>{tpDevices.at(rank)}) {
+            const auto &devIds = round->targetLogits->dataDeviceIds;
+            if (!event || devIds.size() != 1 || devIds[0] != tpDevices.at(rank)) {
                 proposals.logitsReady.clear();
                 break;
             }
             proposals.logitsReady[rank] = event;
         }
     }
-    struct DeferredVerifyGuard {
-        const std::vector<int> &devices;
-        bool armed;
-        ~DeferredVerifyGuard() {
-            if (armed) {
-                const int device = FastllmCudaGetDevice();
-                for (int rankDevice : devices) { FastllmCudaSetDevice(rankDevice); ForceDeviceSync(); }
-                FastllmCudaSetDevice(device);
-            }
-        }
-    } verifyGuard{tpDevices, !proposals.logitsReady.empty()};
+    state->inFlight = !proposals.logitsReady.empty() || earlyVerified;
 #endif
     std::vector<std::pair<Data, Data>> unused;
-    Data logits;
+    auto &logits = state->logits;
     if (earlyVerified) {
         JoinDraftVerification(capture);
         logits.FakeFrom(earlyLogits, 0); logits.Resize(earlyLogits.dims);
@@ -3412,18 +4193,55 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         logits = RunDraftTarget(input, positions, unused, requests.configs.front(), capture, &requests);
     }
     if (requests.proposals) requests.proposals->materialize();
-    const int vocab = rounds.front()->vocab;
-    int offset = 0;
+    // Target submission consumed all temporary input descriptors. Only the
+    // captured outputs, owners, config cursors and proposal values cross this boundary.
+    capture.prepareDraft = {};
+    for (auto &round : rounds) {
+        round->earlyCapture = nullptr;
+        round->enqueueVerification = {};
+    }
+    if (fullBatch) {
+        ticket = std::move(state);
+        return {};
+    }
+    if (verifiedResultConsumer) (*verifiedResultConsumer)();
+    result = CollectDraftBatch(*state);
+    for (int i = 0; i < batch; ++i) if (result[i] < 0) result[i] = single(i);
+    return result;
+}
+
+void NaiveN05FlashModel::AcceptSubmittedDraftBatch(SubmittedDraftBatch &state) {
+    auto &rounds = state.rounds;
+    auto &capture = state.capture;
+    auto &lengths = state.lengths;
+    auto &caches = state.caches;
+    auto &selected = state.selected;
+    const bool fullBatch = selected.size() == state.owners.size();
 #ifdef USE_CUDA
     // The sampler checks the entire local group before submitting its commit graph.
     if (fullBatch && capture.packedRows.size() == rounds.size()) {
+        int minOwnerRows = INT_MAX;
+        for (size_t i = 0; i < rounds.size(); ++i) {
+            const auto &f = capture.packedRows[i];
+            if (f.targetCommit && f.targetRows > 0) minOwnerRows = std::min(minOwnerRows, f.targetRows);
+        }
+        const bool allOwnersBatched = minOwnerRows >= 1 && minOwnerRows != INT_MAX;
         for (size_t i = 0; i < rounds.size(); ++i) {
             const auto &feature = capture.packedRows[i];
             auto &r = *rounds[i];
             if (!r.greedy && r.samplingRank >= 0 && r.samplingRank == r.context.deviceRank &&
-                feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch &&
-                r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank))
+                feature.data && ((feature.targetCommit && (allOwnersBatched || feature.targetRows > kFastllmMtpSmallRejectionMaxBatch)) ||
+                    (verifiedResultConsumer && !feature.targetCommit)) &&
+                r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank)) {
                 r.feature = feature;
+                r.bodyOwnerKey = caches[selected[i]];
+                const auto &key = r.bodyOwnerKey->front().first;
+                if (activeWindowSlots && key.kvStorageOwner && attentionDP == int(tpDevices.size())) {
+                    const auto lease = std::static_pointer_cast<WindowLease>(key.kvStorageOwner);
+                    if (lease->slots == activeWindowSlots && lease->id >= 0 && lease->id % attentionDP == r.samplingRank)
+                        r.continuationSlot = lease->id / attentionDP;
+                }
+            }
         }
     }
     if (capture.packedRows.size() == rounds.size() && draftContextStorage && draftTP && draftTP->dataParallel &&
@@ -3439,16 +4257,34 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
     }
 #endif
-    DraftContextFence contextFence{*this};
-    PrepareDraftAcceptance(rounds, logits, &lengths, &capture);
+    PrepareDraftAcceptance(rounds, state.logits, &lengths, &capture);
 #ifdef USE_CUDA
-    verifyGuard.armed = false;
+    state.inFlight = false;
 #endif
+    state.accepted = true;
+}
+
+std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &state) {
+    auto &rounds = state.rounds;
+    auto &capture = state.capture;
+    auto &lengths = state.lengths;
+    auto &owners = state.owners;
+    auto &caches = state.caches;
+    auto &selected = state.selected;
+    auto &logits = state.logits;
+    const auto &pending = state.pending;
+    std::vector<int> result(owners.size(), -1);
+    const int vocab = rounds.front()->vocab;
+    int offset = 0;
+    DraftContextFence contextFence{*this};
+    if (!state.accepted) AcceptSubmittedDraftBatch(state);
     const bool singlePacked = rounds.size() == 1 && capture.packedRows.size() == 1;
     if (std::all_of(rounds.begin(), rounds.end(), [](const auto &r) { return r->sampledAccepted >= 0; })) {
         std::vector<int> past, counts;
         std::vector<char> written;
         std::vector<std::vector<std::pair<Data, Data>> *> commitCaches;
+        past.reserve(selected.size()); counts.reserve(selected.size());
+        written.reserve(selected.size()); commitCaches.reserve(selected.size());
         for (size_t row = 0; row < selected.size(); ++row) {
             past.push_back(rounds[row]->oldLength); counts.push_back(rounds[row]->sampledAccepted + 1);
             commitCaches.push_back(caches[selected[row]]);
@@ -3456,9 +4292,13 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
         std::vector<DraftContext *> draftContexts;
         std::vector<int> nextAnchors;
-        if (DraftDeviceVerification()) for (auto &round : rounds) {
+        if (DraftDeviceVerification()) {
+            draftContexts.reserve(rounds.size());
+            nextAnchors.reserve(rounds.size());
+            for (auto &round : rounds) {
             draftContexts.push_back(&round->context);
             nextAnchors.push_back(round->NextBackboneAnchor(round->sampledAccepted, round->sampledNext));
+            }
         }
         if (!draftContexts.empty() && CommitSpeculativeCaches(capture, lengths, counts, draftContexts, commitCaches, past, nextAnchors)) {
             for (auto &round : rounds) { round->targetCommitted = true; round->draftCommitted = true; }
@@ -3471,20 +4311,27 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
                     round.NextBackboneAnchor(round.sampledAccepted, round.sampledNext));
                 round.draftCommitted = true;
             }
-            CommitTargetCaches(commitCaches, past, counts, capture.ringVerify, &written);
             std::vector<DraftContext *> contexts;
-            for (auto &round : rounds) {
-                round->targetCommitted = true;
+            for (auto &round : rounds)
                 if (!round->draftCommitted) contexts.push_back(&round->context);
-            }
             const int nextAnchor = rounds.size()==1 ? rounds[0]->NextBackboneAnchor(rounds[0]->sampledAccepted,rounds[0]->sampledNext) : -1;
-            if (contexts.size() == rounds.size() && CommitDraftContexts(capture, lengths, counts, contexts,nextAnchor))
+            bool targetCommitted = false;
+            auto commitTarget = [&] {
+                CommitTargetCaches(commitCaches, past, counts, capture.ringVerify, &written);
+                targetCommitted = true;
+                for (auto &round : rounds) round->targetCommitted = true;
+            };
+            if (singlePacked || contexts.size() != rounds.size()) commitTarget();
+            if (contexts.size() == rounds.size() &&
+                CommitDraftContexts(capture, lengths, counts, contexts, nextAnchor, -1,
+                    singlePacked ? std::function<void()>{} : std::function<void()>{commitTarget})) {
                 for (auto &round : rounds) round->draftCommitted = true;
+            }
+            if (!targetCommitted) commitTarget();
         }
     }
     if (!singlePacked && std::any_of(rounds.begin(), rounds.end(), [](const auto &r) { return !r->draftCommitted; }))
         UnpackDraftFeatures(capture, lengths);
-    std::vector<bool> handled(batch, false);
     for (size_t row = 0; row < selected.size(); ++row) {
         const int i = selected[row], count = lengths[row];
         auto &context = *owners[i];
@@ -3492,6 +4339,15 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         int token;
         if (round.sampledAccepted >= 0 && round.targetCommitted && round.draftCommitted) {
             token = round.Publish(round.sampledAccepted, round.sampledNext);
+#ifdef USE_CUDA
+            if (round.submittedBody && !round.recoveredAnchor) {
+                const auto &worker = *draftBatchStorage->tpRanks.at(round.samplingRank);
+                context.verifyContinuation = {
+                    static_cast<const int *>(worker.continuation.cudaData) + 2 * round.continuationSlot,
+                    round.continuationReady, caches[i]->front().first.kvStorageOwner,
+                    context.rounds, round.sampledNext, context.committed};
+            }
+#endif
         } else {
             Data rows(FLOAT32, {count, vocab});
             if (rounds[row]->samplingRank >= 0) rows.FakeFrom(*rounds[row]->targetLogits, 0);
@@ -3512,11 +4368,47 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             context.pending.pop_front();
         }
         result[i] = token;
-        handled[i] = true;
         offset += count;
     }
-    for (int i = 0; i < batch; ++i) if (!handled[i]) result[i] = single(i);
+    if (adaptiveDraft && (++adaptiveRound % 128 == 0 || adaptiveRound == 1)) {
+        int emitted = 0;
+        for (const auto &r : rounds) emitted += r->context.committed - r->oldLength;
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        printf("[DSpark round] unix_ms=%lld round=%llu width=%d batch=%zu verify_rows=%d emitted=%d\n",
+               (long long)wallMs, (unsigned long long)adaptiveRound, draftTokens, rounds.size(), offset, emitted);
+    }
     return result;
+}
+
+bool NaiveN05FlashModel::TakeVerifiedSuffixes(const std::vector<ResponseContext *> &contexts,
+        const std::vector<int> &first, int totalLimit, std::vector<std::vector<int>> &suffixes) {
+    if (!draftEnabled || first.size() != contexts.size()) return false;
+    suffixes.resize(contexts.size());
+    std::lock_guard<std::mutex> guard(historyMutex);
+    for (size_t row = 0; row < contexts.size(); ++row) {
+        auto &block = suffixes[row];
+        block.clear();
+        const auto &ctx = *contexts[row];
+        if (ctx.generationConfig.output_logits || ctx.isEnding) continue;
+        auto owner = draftContexts.find(&ctx.pastKeyValues);
+        if (owner == draftContexts.end() || !owner->second) continue;
+        auto &pending = owner->second->pending;
+        int budget = (totalLimit > 0 ? std::min(totalLimit, max_positions) : max_positions)
+                     - (int)ctx.allTokens.size() - 1;
+        const auto &config = ctx.generationConfig;
+        if (config.output_token_limit > 0)
+            budget = std::min(budget, config.output_token_limit - ctx.curTokens - 1);
+        int previous = first[row];
+        while (!pending.empty() && budget-- > 0 && previous != eos_token_id &&
+               !eos_token_ids.count(previous) && !config.stop_token_ids.count(previous)) {
+            AssertInFastLLM(pending.front().first == previous, "DSpark published token chain is out of sync.");
+            previous = pending.front().second;
+            block.push_back(previous);
+            pending.pop_front();
+        }
+    }
+    return true;
 }
 
 bool NaiveN05FlashModel::PopPendingResponseToken(ResponseContext *response,

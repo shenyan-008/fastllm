@@ -48,9 +48,9 @@ __global__ void ToDouble(const BF *input, double *output, int count, bool absolu
 int main() {
     try {
         FastllmCudaSetDevice(0);
-        if (FastllmCudaRuntimeArch() != 90) {
-            std::cout << "SKIP: Hopper Indexer projection" << std::endl;
-            return 0;
+        if (FastllmCudaRuntimeArch() != 90 && FastllmCudaRuntimeArch() != 103) {
+            std::cout << "SKIP: packed Indexer projection unsupported" << std::endl;
+            return 77;
         }
         Data wq(BFLOAT16), wk(BFLOAT16), ws(BFLOAT16);
         std::vector<uint16_t> original;
@@ -65,7 +65,7 @@ int main() {
         }
         Data input(BFLOAT16), query(BFLOAT16), key(BFLOAT16), scores(BFLOAT16), scratch(BFLOAT16);
         // One extra row exercises the large-batch fallback with real storage.
-        constexpr int capacity = 257;
+        constexpr int capacity = 1025;
         Allocate(input, {1, capacity, 4096});
         Fill<<<capacity * 16, 256>>>((BF *)input.cudaData, capacity * 4096, 713);
         Allocate(query, {1, capacity, 2048}); Allocate(key, {1, capacity, 128});
@@ -87,7 +87,7 @@ int main() {
         Check(cudaMemcpy(packed.data(), owner, packed.size() * 2, cudaMemcpyDeviceToHost));
         Require(original == packed, "packing changed weights");
         const void *pointers[] = {query.cudaData, key.cudaData, scores.cudaData, scratch.cudaData};
-        input.Resize({1, 257, 4096});
+        input.Resize({1, capacity, 4096});
         Require(!project() && query.dims[1] == capacity, "large batch fallback changed output");
         input.Resize({1, 256, 4096});
         input.dataType = FLOAT16;
@@ -109,7 +109,7 @@ int main() {
         auto handle = getFastllmCublasHandle();
         std::shared_ptr<void> lease;
         FastllmCudaLinearGraphScope scope(lease);
-        std::vector<int> batches{256, 128, 64, 32, 16, 8, 7, 6, 5, 4, 3, 2, 1};
+        std::vector<int> batches{1024, 512, 257, 256, 129, 128, 127, 96, 65, 64, 32, 16, 8, 7, 6, 5, 4, 3, 2, 1};
         std::vector<cudaGraphExec_t> graphs;
         for (int rows : batches) {
             input.Resize({1, rows, 4096});

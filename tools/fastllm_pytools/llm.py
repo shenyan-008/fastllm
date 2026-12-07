@@ -1111,7 +1111,7 @@ class tokenizer:
         if (id != -99999):
             self.model = id
         else:
-            if path.lower().endswith(".gguf") and os.path.isfile(path):
+            if path.lower().endswith((".gguf", ".basalt")) and os.path.isfile(path):
                 self.model = fastllm_lib.create_llm_tokenizer_fromhf(path.encode())
             elif os.path.isfile(path):
                 self.model = fastllm_lib.create_llm_tokenizer(path.encode());
@@ -1469,13 +1469,16 @@ def _hf_tokenizer_compat_kwargs(path):
 
 
 def try_load_hf_tokenizer(path):
+    # Qwen4 ships the Jinja template and Hugging Face tokenizer together.
+    compat = os.path.join(path, "tokenizer-compat")
+    if not os.path.isfile(os.path.join(path, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
+        path = compat
     if _is_step3p5_model_dir(path):
         ret = _load_fast_tokenizer_from_tokenizer_json(path)
         if ret is not None:
             return ret
     try:
         import logging
-        import os
         # 1. 保存当前的日志级别
         original_level = logging.root.manager.disable
         original_use_torch = os.environ.get("USE_TORCH")
@@ -1489,6 +1492,16 @@ def try_load_hf_tokenizer(path):
             try:
                 ret = AutoTokenizer.from_pretrained(
                     path, trust_remote_code = True, **compat_kwargs)
+            except (ValueError, AttributeError):
+                # Transformers versions that lack the model config can still
+                # load the checkpoint's Python tokenizer directly.
+                with open(os.path.join(path, "tokenizer_config.json"), encoding="utf-8") as f:
+                    tokenizer_class = json.load(f).get("tokenizer_class")
+                if tokenizer_class != "ErnieChatTokenizer":
+                    raise
+                from transformers.dynamic_module_utils import get_class_from_dynamic_module
+                cls = get_class_from_dynamic_module("tokenization_ernie.ErnieChatTokenizer", path)
+                ret = cls.from_pretrained(path)
             except TypeError as error:
                 # Newer Qwen2 tokenizers already supply this keyword to their
                 # backend. Retry without our compatibility override.
@@ -1561,11 +1574,12 @@ class model:
         if not isinstance(rope_scaling, str):
             raise ValueError("rope_scaling must be yarn or a JSON object")
         context_requested = max_context_length > 0 or bool(rope_scaling)
-        is_gguf = os.path.isfile(path) and str(path).lower().endswith(".gguf")
+        is_basalt = str(path).lower().endswith(".basalt")
+        is_gguf_container = os.path.isfile(path) and (is_basalt or str(path).lower().endswith(".gguf"))
         if context_requested and (id != -99999 or graph is not None or model_json or
-                                  not (os.path.isdir(path) or is_gguf)):
-            raise ValueError("Context options require a Hugging Face model directory or GGUF file")
-        context_loader = ("create_llm_model_from_gguf_with_context" if is_gguf else
+                                  not (os.path.isdir(path) or is_gguf_container)):
+            raise ValueError("Context options require a Hugging Face model directory, GGUF file, or Basalt file")
+        context_loader = ("create_llm_model_from_gguf_with_context" if is_gguf_container else
                           "create_llm_model_fromhf_with_context")
         if context_requested and not hasattr(fastllm_lib, context_loader):
             raise RuntimeError("The native FastLLM library must be rebuilt to support context options")
@@ -1632,8 +1646,7 @@ class model:
             # 使用已存在的 model id，无法自动关联配置文件，保持默认配置
             self.model = id
         else:
-            if len(path) > 5 and path[-5:].lower() == ".gguf":
-                # GGUF 文件
+            if is_gguf_container:
                 ori_config_path = os.path.join(ori_model_path, "config.json")
                 if ori_model_path and os.path.isfile(ori_config_path):
                     with open(ori_config_path, "r", encoding="utf-8") as f:
@@ -1656,7 +1669,8 @@ class model:
                             self.hf_tokenizer = try_load_gguf_tokenizer(path)
                     finally:
                         report_model_load_progress("tokenizer", 1, 1)
-                if external_mtp_path and mmproj_path and self.config.get("gguf_architecture") != "deepseek41":
+                if (external_mtp_path and mmproj_path and self.config.get("gguf_architecture") not in ("deepseek41", "qwen4exp")
+                        and self.config.get("model_type") not in ("qwen4_moe", "qwen4_exp", "qwen3_8_flash_next")):
                     raise ValueError("external MTP and mmproj cannot be used together")
                 if self.config.get("gguf_architecture") == "deepseek41":
                     from .deepseek_v41_gguf import dspark_config, vision_config
@@ -1664,7 +1678,12 @@ class model:
                         self.config.update(dspark_config(external_mtp_path, self.config))
                     if mmproj_path:
                         self.config.update(vision_config(mmproj_path, self.config))
-                if context_requested or (external_mtp_path and mmproj_path):
+                if mmproj_path and self.config.get("gguf_architecture") == "qwen4exp":
+                    from .gguf_metadata import read_gguf_metadata
+                    fields = ("patch_size", "spatial_merge_size")
+                    vision = read_gguf_metadata(mmproj_path, {"clip.vision." + k for k in fields})
+                    self.config["vision_config"] = {k: vision["clip.vision." + k] for k in fields}
+                if context_requested or is_basalt or (external_mtp_path and mmproj_path):
                     if not hasattr(fastllm_lib, "create_llm_model_from_gguf_with_context"):
                         raise RuntimeError("the loaded FastLLM library does not support combined GGUF add-ons")
                     self.model = fastllm_lib.create_llm_model_from_gguf_with_context(
@@ -1994,6 +2013,10 @@ class model:
             return False
         return str(config.get("model_type", "")).startswith("qwen3_5")
 
+    def _uses_qwen35_vision(self) -> bool:
+        return (self._is_qwen35() or self._get_architecture() == "Qwen4MoeForConditionalGeneration" or
+                (bool(getattr(self, "mmproj_path", "")) and self.config.get("gguf_architecture") == "qwen4exp"))
+
     def _render_qwen35_text_prompt(
             self, conversation, add_generation_prompt=True,
             enable_thinking=None) -> str:
@@ -2136,15 +2159,15 @@ class model:
         chat_template = getattr(self.hf_tokenizer, "chat_template", None)
         return isinstance(chat_template, str) and chat_template != ""
 
+    def _uses_python_chat_renderer(self) -> bool:
+        return self._is_kimi_k3() or self._get_architecture() == "Ernie5_5_MoeForCausalLM"
+
     def _can_apply_hf_chat_template(self) -> bool:
         if self._has_hf_chat_template():
             return True
-        # Kimi K3 deliberately ships a Python XTML renderer instead of a
-        # Jinja chat_template.  Its tokenizer overrides apply_chat_template,
-        # so a missing tokenizer.chat_template does not mean rendering is
-        # unavailable.
+        # These checkpoint tokenizers implement their conversation format in Python.
         return (
-            self._is_kimi_k3()
+            self._uses_python_chat_renderer()
             and self.hf_tokenizer is not None
             and callable(getattr(self.hf_tokenizer,
                                  "apply_chat_template", None))
@@ -2429,7 +2452,7 @@ class model:
                     enable_thinking = enable_thinking,
                 )
                 return len(native_inputs["input_ids"])
-            if self._is_qwen35():
+            if self._uses_qwen35_vision():
                 qwen_conversation = normalize_qwen35_conversation(
                     copy.deepcopy(conversation),
                     len(multimodal_images),
@@ -2742,6 +2765,11 @@ class model:
                 history = [];
             if (type == "ChatGLM3"):
                 input = tokenizer.build_chat_input(query, history=history)["input_ids"].reshape(-1).tolist()
+            elif self._get_architecture() == "Ernie5_5_MoeForCausalLM" and (conversation or not self.direct_query):
+                messages = conversation or self._build_messages(query, history)
+                input = apply_hf_chat_template(tokenizer, self.trans_conversation(messages),
+                                               add_generation_prompt=add_generation_prompt,
+                                               tokenize=True, enable_thinking=self.enable_thinking)
             else:
                 prompt = ""
                 if (conversation != None and len(conversation) != 0):
@@ -2940,9 +2968,12 @@ class model:
         self.thread_local_obj.pending_text_input_token_cache = None
         self._apply_tool_call_constraint_to_native(tool_call_constraint)
         conversation = None
-        if _prepared_input_ids is None and isinstance(query, list):
-            conversation = query
-            conversation = self.trans_conversation(conversation)
+        if _prepared_input_ids is None:
+            if isinstance(query, list):
+                conversation = self.trans_conversation(query)
+            elif (isinstance(query, str) and not self.direct_query and
+                  self._get_architecture() == "Ernie5_5_MoeForCausalLM"):
+                conversation = self.trans_conversation(self._build_messages(query, history or []))
 
         #print("query", query)
         #print("conversation", conversation)
@@ -3059,7 +3090,7 @@ class model:
                     False, stop_token_len, stop_token_list
                 )
                 return handle
-            elif self._is_qwen35():
+            elif self._uses_qwen35_vision():
                 tokenizer = self.hf_tokenizer
                 qwen_conversation = None
                 if (conversation != None and len(conversation) != 0):
@@ -3190,7 +3221,7 @@ class model:
                         prompt = encode_messages(
                             rendered_conversation,
                             thinking_mode=thinking_mode)
-                    elif self._is_kimi_k3():
+                    elif self._uses_python_chat_renderer():
                         direct_template_tokens = apply_hf_chat_template(
                             tokenizer,
                             self.trans_conversation(conversation),
@@ -3911,9 +3942,10 @@ class model:
         sliding_host_tokens sets the requested retained history for sliding layers (0 uses their native window).
         Draft attention follows its native rules.
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
-        resident budget is exceeded. Qwen3.5 also supports DFlash/MTP.
+        resident budget is exceeded. FP16/BF16 activations support matching KV or FP8 E4M3 KV.
+        Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
-        exact FP16 KV in pinned host memory, caching at most resident_tokens per layer
+        FP16 or FP8 E4M3 KV in pinned host memory, caching at most resident_tokens per layer
         on its CUDA device. Prefill temporarily stages one full attention layer
         on each device, reusing that workspace between layers. This also supports
         PP/TP and CUDA Graph; sink/recent/retrieval policy parameters do not apply

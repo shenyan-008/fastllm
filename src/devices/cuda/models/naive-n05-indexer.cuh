@@ -1,5 +1,6 @@
 #pragma once
 #include "devices/cuda/naive-n05-kv.cuh"
+#include "devices/cuda/naive-n05-dsa.h"
 
 // Hopper prefill scoring for sixteen E4M3-rounded Q heads and unchanged K.
 // No global scratch beyond the caller's existing score matrix.
@@ -27,4 +28,33 @@ bool StageRefinementKeys(const FP8Entry &entry, int consumedRows);
 // Rescore the selected candidate IDs with the original BF16 arithmetic.
 void RefineFP8(const FP8Entry &entry, unsigned long long *candidates, const int *ends, int count,
               const __nv_bfloat16 *expanded);
+
+// Native Hopper SM90a WGMMA (m64n64k32) decode/verify FP8 indexer scoring.
+struct WgmmaGroup {
+    FastllmNaiveKV key;
+    const void *const *cache;
+    int stride;
+    const __nv_bfloat16 *query[8];
+    const float *scale[8];
+    unsigned *scores[8];
+    const int *live[8];
+    int sequence[8];
+};
+bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
+                       int scoreBlocks, const __nv_bfloat16 *weights);
 }
+
+// Hopper SM90a Flash-DSA FP8 decode/verify attention (supports Split-K for small batches).
+int FastllmCudaSm90FlashDsaDecodeSplits(int numRows, int heads);
+int FastllmCudaSm90FlashDsaDecodeBatchLimit();
+bool FastllmCudaTrySm90FlashDsaDecodeFp8(const __nv_bfloat16 *query, const float *sink,
+                                         const FastllmNaiveDSARow *rows, int numRows,
+                                         int heads, int kvHeads, __nv_bfloat16 *output,
+                                         float *splitScratch, int splits);
+
+// Hopper SM90a on-the-fly 3-term BF16-split WGMMA exact FP32 Router + fused Top-8 selection.
+size_t FastllmCudaSm90VerifyRouterPartialBytes(int rows);
+bool FastllmCudaTrySm90VerifyRouter(const __nv_bfloat16 *input, const float *weight,
+                                    const float *bias, float *partialScratch,
+                                    int *indices, float *scores,
+                                    int rows, bool normalize, float scale);

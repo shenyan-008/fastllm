@@ -150,11 +150,35 @@ static void CheckTransferReservation(const std::vector<int> &devices) {
     FastllmCudaClearBigBufferAll();
     std::cout << "PASS reserved row transfer, cache reclaim and skewed DP layouts" << std::endl;
 }
+static void Check1DWeightShards(std::vector<int> devices) {
+    // The same staging allocation used to be recycled between consecutive layers.
+    // Check after all splits so that reads on other devices cannot mask the race.
+    constexpr int layers = 48, width = 64;
+    DivisionScheme ranges;
+    for (int rank = 0; rank < int(devices.size()); ++rank)
+        ranges[devices[rank]] = {{rank * 4, rank * 4 + 4}, {32 + rank * 4, 36 + rank * 4}};
+    std::vector<std::unique_ptr<fastllm::Data>> weights;
+    for (int layer = 0; layer < layers; ++layer) {
+        std::vector<float> values(width);
+        for (int i = 0; i < width; ++i) values[i] = float(layer * width + i);
+        auto weight = std::make_unique<fastllm::Data>(fastllm::FLOAT32, std::vector<int>{width}, values);
+        Require(SplitMultiCudaWeight1D(*weight, devices, ranges), "1D weight split failed");
+        weights.push_back(std::move(weight));
+    }
+    for (int layer = 0; layer < layers; ++layer) for (int device : devices) {
+        auto &shard = *weights[layer]->multiDeviceDatas.at(device);
+        shard.ToDevice(fastllm::CPU);
+        int offset = 0;
+        for (auto range : ranges.at(device)) for (int i = range.first; i < range.second; ++i)
+            Require(((const float *)shard.cpuData)[offset++] == float(layer * width + i), "1D shard contains another layer's weight");
+    }
+}
 int main() {
     int count = 0;
     Cuda(cudaGetDeviceCount(&count));
     if (count < 8) { std::cout << "SKIP: requires eight CUDA devices\n"; return 77; }
     std::vector<int> devices{6, 2, 7, 0, 5, 1, 4, 3};
+    Check1DWeightShards(devices);
     CheckPeerLogitGather(devices);
     CheckTransferReservation(devices);
     for (auto type : {fastllm::FLOAT32, fastllm::FLOAT16, fastllm::BFLOAT16, fastllm::FP8_E4M3})
@@ -330,14 +354,29 @@ int main() {
                 // Same row counts, new request ordering: graph operands stay
                 // fixed while select/unpack maps are uploaded independently.
                 std::reverse(owners.begin(), owners.end());
-                transfer.Reset(RowPartition(dp, owners));
-                for (int replay = 0; replay < 3; ++replay) runtime.Run([&](int r, int) {
-                    Require(FastllmCudaGraphLaunch(execs[r]), "parallel graph replay failed");
-                });
+                for (int replay = 0; replay < 3; ++replay) {
+                    if (replay) std::reverse(owners.begin(), owners.end());
+                    if (dp >= 4) transfer.ResetForReplay(RowPartition(dp, owners));
+                    else transfer.Reset(RowPartition(dp, owners));
+                    runtime.Enqueue([&](int r, int) {
+                        if (dp >= 4) transfer.PublishReplayRows(r);
+                        Require(FastllmCudaGraphLaunch(execs[r]), "parallel graph replay failed");
+                    });
+                }
+                const RowPartition finalRows(dp, owners);
                 runtime.Run([&](int r, int) {
                     float values[5];
+                    const auto &indices = finalRows.localToGlobal[runtime.Layout().AttentionOwner(r)];
+                    std::vector<unsigned char> firstField(indices.size() * widths[0]);
+                    if (!firstField.empty())
+                        Cuda(cudaMemcpyAsync(firstField.data(), local[r], firstField.size(),
+                                             cudaMemcpyDeviceToHost, cudaStreamPerThread));
                     Cuda(cudaMemcpyAsync(values, sums[r], sizeof(values), cudaMemcpyDeviceToHost, cudaStreamPerThread));
                     Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+                    for (size_t slot = 0; slot < indices.size(); ++slot)
+                        Require(std::equal(firstField.begin() + slot * widths[0],
+                                           firstField.begin() + (slot + 1) * widths[0],
+                                           input.begin() + indices[slot] * widths[0]), "stale physical replay slot");
                     float expected = 0;
                     for (int member : runtime.Layout().groups[runtime.Layout().attention[
                             runtime.Layout().AttentionOwner(r)]].ranks) expected += member + 1;

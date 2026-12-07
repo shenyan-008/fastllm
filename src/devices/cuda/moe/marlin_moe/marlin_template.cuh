@@ -245,7 +245,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -432,6 +432,9 @@ __device__ __forceinline__ void MarlinBody(
     part2_mn_tiles = 0;
   }
 
+  // Full tiles have already been issued by the SM75 prefill kernel. Keep
+  // the original stripe boundaries and FP32 reduction order for the tail.
+  if constexpr (split_k_tail_only) part1_mn_iters = 0;
   int iters = div_ceil(k_tiles * part2_mn_tiles, grid_width);
 
   if constexpr (!has_act_order && group_blocks != -1) {
@@ -456,6 +459,12 @@ __device__ __forceinline__ void MarlinBody(
   }
   int slice_row = 0;
   int slice_col_par = cta;
+  if constexpr (paired_prefix) {
+    // The two CTAs alternate complete M/N tiles. Only lane zero runs the
+    // original split-K tail, with exactly the original locks and K boundaries.
+    slice_col_par += group * grid_width;
+    part1_mn_iters = (part1_mn_iters + 1 - int(group)) / 2;
+  }
   int slice_col;
   int slice_iters =
       k_tiles;  // number of threadblock tiles in the current slice
@@ -503,6 +512,13 @@ __device__ __forceinline__ void MarlinBody(
   int prob_m_top_k = prob_m * top_k;
   // read moe block data given block_id
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
+  auto route_weight = [&](int route) {
+    float value = topk_weights_ptr[route < prob_m_top_k ? route : 0];
+    if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f &&
+                  s_type == fastllm_marlin_moe_types::kFE4M3fn)
+      value *= global_scale_f32;
+    return Cdtype::num2num2(Cdtype::float2num(value));
+  };
   auto read_moe_block_data = [&](int block_id) {
     if constexpr (fused) {
       // Each warp sees all eight route slots, so it can count valid rows
@@ -514,7 +530,7 @@ __device__ __forceinline__ void MarlinBody(
         sh_block_sorted_ids[lane] = route;
         sh_rd_block_sorted_ids[lane] = route / top_k;
         if (mul_topk_weights)
-          sh_block_topk_weights[lane] = Cdtype::num2num2(Cdtype::float2num(topk_weights_ptr[route < prob_m_top_k ? route : 0]));
+          sh_block_topk_weights[lane] = route_weight(route);
       }
       __syncthreads();
       return;
@@ -571,14 +587,7 @@ __device__ __forceinline__ void MarlinBody(
       sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
 
       if (mul_topk_weights) {
-        idx = idx < prob_m_top_k ? idx : 0;
-        float topk_weight_tmp = topk_weights_ptr[idx];
-        if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_f32;
-        }
-        c_scalar_t2 topk_weight_val =
-            Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
-        sh_block_topk_weights[threadIdx.x] = topk_weight_val;
+        sh_block_topk_weights[threadIdx.x] = route_weight(idx);
       }
     }
 
@@ -712,6 +721,9 @@ __device__ __forceinline__ void MarlinBody(
       return;
     }
     if (!in_part2 && !part1_mn_iters) {
+      if constexpr (paired_prefix) {
+        if (group) { slice_iters = 0; return; }
+      }
       if constexpr (divide_gate) {
         if (prefix_only) { slice_iters = 0; return; }
       }
@@ -2304,7 +2316,7 @@ __device__ __forceinline__ void MarlinBody(
       }
       slice_row = 0;
       if (!in_part2) {
-        slice_col_par += grid_width;
+        slice_col_par += (paired_prefix ? 2 : 1) * grid_width;
       } else {
         slice_col_par++;
         slice_col++;

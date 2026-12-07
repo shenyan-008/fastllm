@@ -1,4 +1,5 @@
 #include "fastkv/fastkv.h"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -100,7 +101,20 @@ int main(int argc, char **argv) {
             Check(metadata == Bytes{19} && sizes == std::vector<size_t>{123457,4099}, "wire descriptor"); return spans;
         };
         Message request; std::future<Message> future;
-        Check(client.TrySubmit(server.Address(), request, future, {}, {}, target), "submit");
+        std::promise<void> finishEntered, release;
+        auto enteredFuture = finishEntered.get_future();
+        auto releaseFuture = release.get_future();
+        Check(client.TrySubmit(server.Address(), request, future, {}, {}, target, {}, [&] {
+            unsigned char got[7]{};
+            host.Read(got, 8192, sizeof(got));
+            Check(std::equal(got, got + sizeof(got), bytes.begin()), "finish ran before transport writes");
+            finishEntered.set_value();
+            releaseFuture.wait();
+        }), "submit with private response staging");
+        bool ran = enteredFuture.wait_for(5s) == std::future_status::ready;
+        bool waiting = future.wait_for(0s) != std::future_status::ready;
+        release.set_value();
+        Check(ran && waiting, "response was published before private staging finished");
         auto reply = future.get();
         Check(reply.buffers.size() == 4, "target result must preserve spans");
         size_t at = 0;
@@ -108,6 +122,22 @@ int main(int argc, char **argv) {
         Check(actual == bytes, "scatter receive bytes differ");
         actual.resize(4099); reply.buffers[3].Read(actual.data(),0,4099);
         Check(std::equal(actual.begin(),actual.end(),bytes.begin()+11), "mixed target bytes differ");
+        Message privateRequest;
+        std::future<Message> metadata;
+        Budget transferCredit(1);
+        ReceiveTarget privateTarget = [&](const Bytes &m, const std::vector<size_t> &sizes) {
+            auto destinations = target(m, sizes);
+            auto credit = transferCredit.Reserve(1);
+            for (auto &group : destinations)
+                for (auto &span : group) span = span.WithLease(credit);
+            return destinations;
+        };
+        Check(client.TrySubmit(server.Address(), privateRequest, metadata, {}, {}, privateTarget, {},
+            [&] { Check(transferCredit.Used() == 1, "leases released before staging"); },
+            TargetReply::MetadataOnly), "metadata-only submit");
+        auto completed = metadata.get();
+        Check(completed.metadata == Bytes{19} && completed.buffers.empty() && transferCredit.Used() == 0,
+              "metadata-only completion retained transfer spans");
         lease.reset(); spans.clear(); target = {};
         // Reject bad target lengths before any write, then reuse the service.
         Message bad; std::future<Message> failed;
@@ -116,6 +146,14 @@ int main(int argc, char **argv) {
         }), "bad submit");
         bool rejected = false; try { (void)failed.get(); } catch (const std::exception &) { rejected = true; }
         Check(rejected, "invalid target was accepted");
+        Message finishRequest; std::future<Message> failedFinish;
+        Check(client.TrySubmit(server.Address(), finishRequest, failedFinish, {}, {}, target, {}, [] {
+            throw std::runtime_error("private stage failed");
+        }), "submit failing finish");
+        rejected = false;
+        try { (void)failedFinish.get(); }
+        catch (const std::runtime_error &e) { rejected = std::string(e.what()) == "private stage failed"; }
+        Check(rejected, "private stage failure was not delivered to its request");
         Check(client.Call(server.Address(),{}).buffers.size() == 2, "default receive regressed");
         // Per-request maps must survive asynchronous submission independently
         // of the service default and other in-flight requests.

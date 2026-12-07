@@ -5,12 +5,17 @@
 #include "utils/persistent_worker_group.h"
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-sampling.h"
 #endif
 namespace fastllm {
     struct Qwen4ExpModel::ThreadTpState {
         std::vector<int> devices;
         HybridTpState hybrid;
         bool mtpGpuExperts = false;
+        bool hasDFlash = false;
+        int dflashLookahead = 0;
+        bool bf16MoeReduce = false;
+        bool bf16PrefillMoeReduce = false;
         int loadingExpertLayer = -1;
         std::vector<std::string> loadingReplicas;
         std::vector<int> votes;
@@ -21,6 +26,20 @@ namespace fastllm {
         std::vector<DraftCandidate> draftCandidates;
         std::vector<const Data *> shardLogits;
         Data gatheredLogits;
+        std::vector<int> sharedProposals;
+        std::vector<std::vector<int>> sharedVerifiedTokens;
+        std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
+        std::vector<std::vector<int>> sharedBatchProposals;
+#ifdef USE_CUDA
+        std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
+        std::vector<int> verifyTopKBaseOffsets;
+#endif
+        std::atomic<bool> rankFailed{false};
+#ifdef USE_CUDA
+        void GatherLogits(int rank, const Data &shard);
+#endif
+        int BroadcastToken(int rank, int token);
+        void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
         bool TrySampleLogits(int rank, Data &logits,
                 const GenerationConfig &config, int cacheLength, int &token,
                 std::vector<int> *tokens = nullptr, float *topProbability = nullptr);
@@ -60,10 +79,17 @@ namespace fastllm {
         // Destroy workers before the rank models and synchronization state.
         PersistentWorkerGroup workers;
 
+        void RunRanks(const std::function<void(int)> &run, bool syncStreams = true);
+        struct MtpOutput {
+            int pendingToken = -1;
+            bool hasProposals = false;
+        };
+        MtpOutput ReadMtpOutput(const Data *key, bool consumePending);
         void ReleaseCache(const Data *key, std::unique_ptr<RequestCache> &cache);
 
         ~ThreadTpState();
 
         void Barrier();
+        std::shared_ptr<PinnedInputStaging> prefillPleUpload;
     };
 } // namespace fastllm

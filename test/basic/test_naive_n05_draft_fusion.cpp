@@ -46,28 +46,28 @@ static float Float(uint16_t bits) {
     std::memcpy(&value, &word, sizeof(value)); return value;
 }
 #ifndef USE_ROCM
-static void OwnerDraftHeadReplay() {
+static void OwnerDraftHeadReplay(int owners) {
     constexpr int V = 65568, S = 3; // Partial last vocabulary tile.
     auto allocate = [](DataType type, std::vector<int> dims) {
         Data value(type, dims);
         value.ToDevice(CUDA, std::vector<int>{0}, false); value.Allocate(false);
         return value;
     };
-    Data base = BF({1,S,V}, 31, .2f), w1 = BF({V,256}, 91, .04f), w2 = BF({V,256}, 113, .04f);
-    Data ids = allocate(FLOAT32,{S+1,1}), refIds = allocate(FLOAT32,{S+1,1});
-    Data q = allocate(FLOAT32,{1,S,V}), ref = allocate(FLOAT32,{1,S,V});
-    Data mask = allocate(INT32,{1,V/32}), bias = allocate(BFLOAT16,{1,1,V}), logits;
+    Data base = BF({1,owners*S,V}, 31, .2f), w1 = BF({V,256}, 91, .04f), w2 = BF({V,256}, 113, .04f);
+    Data ids = allocate(FLOAT32,{S+1,owners}), refIds = allocate(FLOAT32,{S+1,owners});
+    Data q = allocate(FLOAT32,{owners,S,V}), ref = allocate(FLOAT32,{owners,S,V});
+    Data mask = allocate(INT32,{owners,V/32}), bias = allocate(BFLOAT16,{1,owners,V}), logits;
     Require(cudaMemset(mask.cudaData, 0xff, mask.GetBytes()) == cudaSuccess, "proposal mask");
-    float temperature = .4f, topP = 1.f, anchor = 19.f;
-    int topK = 0;
+    std::vector<float> temperature(owners, .4f), topP(owners, 1.f), anchor(owners, 19.f);
+    std::vector<int> topK(owners, 0);
     std::unique_ptr<void, decltype(&FastllmCudaMtpDestroyDraftSampler)> sampler(
-        FastllmCudaMtpCreateDraftSamplerBatch(1, V, &temperature, &topK, &topP), FastllmCudaMtpDestroyDraftSampler);
+        FastllmCudaMtpCreateDraftSamplerBatch(owners, V, temperature.data(), topK.data(), topP.data()), FastllmCudaMtpDestroyDraftSampler);
     Require(bool(sampler), "create owner sampler");
     DraftProjectedHead head{base,w1,w2,ids,q,sampler.get()};
     auto prepare = [&] {
-        Require(FastllmCudaMtpPrepareDraftReplay(sampler.get(), (float *)ids.cudaData, 1, &anchor, &temperature),
+        Require(FastllmCudaMtpPrepareDraftReplay(sampler.get(), (float *)ids.cudaData, owners, anchor.data(), temperature.data()),
                 "prepare owner replay");
-        Require(cudaMemcpyAsync(refIds.cudaData, ids.cudaData, sizeof(float), cudaMemcpyDeviceToDevice,
+        Require(cudaMemcpyAsync(refIds.cudaData, ids.cudaData, size_t(owners)*sizeof(float), cudaMemcpyDeviceToDevice,
                 cudaStreamPerThread) == cudaSuccess, "reference anchor");
     };
     prepare();
@@ -77,14 +77,24 @@ static void OwnerDraftHeadReplay() {
     Require(FastllmCudaGraphBeginCapture() && TryCudaDraftHead(head,S) && FastllmCudaGraphEndCapture(&graph) &&
             FastllmCudaGraphInstantiate(graph,&exec), "owner head capture");
     for (float t : {.4f, 1.f, 1.5f}) {
-        temperature = t; anchor += 31; prepare();
+        for (int owner = 0; owner < owners; ++owner) {
+            temperature[owner] = t + .03f * owner;
+            anchor[owner] += 31 + owner;
+        }
+        prepare();
         Require(FastllmCudaGraphLaunch(exec), "owner head replay");
         for (int j = 0; j < S; ++j) {
-            Data token; token.FakeFrom(refIds, size_t(j)*sizeof(float)); token.Resize({1,1});
-            Require(FastllmCudaIndexedBf16Gemv(token,w1,w2,bias), "reference Markov projection");
+            Data token(FLOAT32, {1, owners}), latent;
+            token.FakeFrom(refIds, size_t(j)*owners*sizeof(float));
+            if (owners == 1)
+                Require(FastllmCudaIndexedBf16Gemv(token,w1,w2,bias), "reference Markov projection");
+            else {
+                EmbeddingDirect(token, w1, latent);
+                MatMulTransB(latent, w2, bias);
+            }
             FastllmCudaNaiveBatchDraftSamplingLogits(base,bias,mask,logits,j,S);
             Require(FastllmCudaMtpDraftSamplerRunBatchStrided(sampler.get(),(float *)logits.cudaData,
-                    (float *)ref.cudaData + size_t(j)*V,(float *)refIds.cudaData + j + 1,4*j,S*V), "reference draw");
+                    (float *)ref.cudaData + size_t(j)*V,(float *)refIds.cudaData + (j + 1)*owners,4*j,S*V), "reference draw");
         }
         auto read = [](const Data &v) {
             std::vector<float> out(v.Count(0));
@@ -93,7 +103,7 @@ static void OwnerDraftHeadReplay() {
         };
         Require(read(ids) == read(refIds), "fused draw differs from seeded reference");
         const auto got = read(q), want = read(ref);
-        for (int j = 0; j < S; ++j) {
+        for (int j = 0; j < owners*S; ++j) {
             double mass = 0., err = 0., norm = 0.;
             for (int i = j*V; i < (j+1)*V; ++i) {
                 double delta = double(got[i])-want[i]; mass += got[i]; err += delta*delta; norm += double(want[i])*want[i];
@@ -101,6 +111,7 @@ static void OwnerDraftHeadReplay() {
             Require(std::abs(mass-1.) < 2e-5 && std::sqrt(err/norm) < 1e-3, "owner head distribution");
         }
     }
+    std::printf("OWNER_HEAD_PASS owners=%d replay_temperatures=3\n", owners);
     FastllmCudaGraphExecDestroy(exec); FastllmCudaGraphDestroy(graph);
 }
 #endif
@@ -395,6 +406,80 @@ static void DraftMlpFallback() {
         Bits(x) == inputBefore && Bits(hidden) == hiddenBefore, "declined MLP changed inputs or workspace");
 }
 #ifdef FASTLLM_ENABLE_DRAFT_FUSED
+static void CheckAttentionOwners(int owners, Data &qkv, Data &wo, Data &qn, Data &kn, Data &gamma) {
+    constexpr int rows=7, window=128, width=4096, cap=window+rows, kw=512;
+    const std::vector<int> devices{0}, shape{1,rows*owners,width};
+    auto allocate=[&](DataType type,const std::vector<int> &dims) {
+        Data x(type,dims); x.ToDevice(CUDA,devices,false); x.Allocate(false); return x;
+    };
+    auto view=[](Data &dst,const Data &src,size_t offset,const std::vector<int> &dims) {
+        dst.FakeFrom(src,offset); dst.Resize(dims);
+    };
+    auto copy=[](void *dst,const void *src,size_t bytes,cudaMemcpyKind kind) {
+        Require(cudaMemcpy(dst,src,bytes,kind)==cudaSuccess,"draft owner copy");
+    };
+    Data x=BF(shape,23), h=BF(shape,27), hidden=BF(shape,3), normalized=BF(shape,5);
+    Data positions=allocate(FLOAT32,{1,rows*owners}), live=allocate(INT32,{owners});
+    Data bindings=allocate(INT32,{owners,4}), raw,att,branch,scratch;
+    std::vector<Data> pos(owners), length(owners), key(owners), value(owners), rk(owners), rv(owners);
+    std::vector<FastllmNaiveDraftRow> requests;
+    const DraftLayerParallel local{devices,0,1};
+    const DraftAttentionGeometry geometry{32,4,128,window,1e-5f,10000.f};
+    const DraftAttentionWeights weights{&qkv,wo,qn,kn,gamma};
+    for (int i=0;i<owners;++i) {
+        view(pos[i],positions,i*rows*sizeof(float),{1,rows});
+        view(length[i],live,i*sizeof(int),{1});
+        key[i].CopyFrom(BF({1,cap,kw},83+i)); value[i].CopyFrom(BF({1,cap,kw},91+i));
+        rk[i].CopyFrom(key[i]); rv[i].CopyFrom(value[i]);
+        for (auto *v:{&key[i],&value[i],&rk[i],&rv[i]}) { v->expansionDims={1,cap,kw}; v->Resize({1,0,kw}); }
+        requests.push_back({&key[i],&value[i],&pos[i],&length[i]});
+    }
+    auto run=[&]{return TryCudaDraftAttention(local,geometry,requests,&bindings,normalized,weights,hidden,raw,att,branch,scratch);};
+    auto reset=[&]{
+        copy(normalized.cudaData,x.cudaData,x.GetBytes(),cudaMemcpyDeviceToDevice);
+        copy(hidden.cudaData,h.cudaData,h.GetBytes(),cudaMemcpyDeviceToDevice);
+    };
+    Require(cudaMemset(live.cudaData,0,live.GetBytes())==cudaSuccess &&
+            cudaMemset(bindings.cudaData,0,bindings.GetBytes())==cudaSuccess,"idle owners");
+    reset(); Require(run(),"multi-owner admission");
+    cudaGraph_t graph; cudaGraphExec_t exec; size_t nodes=0;
+    Require(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal)==cudaSuccess &&
+            run() && cudaStreamEndCapture(cudaStreamPerThread,&graph)==cudaSuccess &&
+            cudaGraphGetNodes(graph,nullptr,&nodes)==cudaSuccess && nodes==1 &&
+            cudaGraphInstantiateWithFlags(&exec,graph,0)==cudaSuccess,"one multi-owner attention node");
+    for (int replay=0;replay<3;++replay) {
+        std::vector<const void*> table;
+        std::vector<int> lengths(owners);
+        std::vector<float> p(owners*rows);
+        for (int i=0;i<owners;++i) {
+            int bank=(i+replay)%owners;
+            lengths[i]=i==replay%owners ? 0 : 19+(i+replay)*35;
+            table.push_back(key[bank].cudaData); table.push_back(value[bank].cudaData);
+            for (int j=0;j<rows;++j) p[i*rows+j]=float(lengths[i]+j);
+        }
+        copy(bindings.cudaData,table.data(),bindings.GetBytes(),cudaMemcpyHostToDevice);
+        copy(live.cudaData,lengths.data(),live.GetBytes(),cudaMemcpyHostToDevice);
+        copy(positions.cudaData,p.data(),positions.GetBytes(),cudaMemcpyHostToDevice);
+        reset(); Require(cudaGraphLaunch(exec,cudaStreamPerThread)==cudaSuccess,"multi-owner replay");
+        for (int i=0;i<owners;++i) {
+            const int bank=(i+replay)%owners;
+            Data in,src,actual,actualH,b=allocate(INT32,{1,4}),one,h1,r,a,tmp,ws;
+            const size_t off=size_t(i)*rows*width*2;
+            view(in,x,off,{1,rows,width}); view(src,h,off,{1,rows,width});
+            view(actual,normalized,off,{1,rows,width}); view(actualH,hidden,off,{1,rows,width});
+            one.CopyFrom(in); h1.CopyFrom(src);
+            const void *pair[]{rk[bank].cudaData,rv[bank].cudaData};
+            copy(b.cudaData,pair,sizeof(pair),cudaMemcpyHostToDevice);
+            Require(TryCudaDraftAttention(local,geometry,{{&rk[bank],&rv[bank],&pos[i],&length[i]}},&b,
+                one,weights,h1,r,a,tmp,ws),"single-owner reference");
+            Require(Bits(actual)==Bits(one) && Bits(actualH)==Bits(h1) &&
+                Bits(key[bank],cap*kw)==Bits(rk[bank],cap*kw) && Bits(value[bank],cap*kw)==Bits(rv[bank],cap*kw),
+                "owner output, idle row or rebound KV differs");
+        }
+    }
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
+}
+
 static void ReplicaAttentionReplay() {
     const std::vector<int> devices{0};
     int scratchSize;
@@ -406,7 +491,12 @@ static void ReplicaAttentionReplay() {
         a.ToDevice(CUDA,std::vector<int>{0}); return a;
     };
     Data qn=scale(128), kn=scale(128), gamma=scale(4096);
-    for (int rows : {7,8}) {
+    if (FastllmCudaRuntimeArch()==103) {
+        Require(FastllmDraftBatchAttentionPlan(0, 4, 6, 32, 4, 128, 1024, &scratchSize) &&
+                !FastllmDraftBatchAttentionPlan(0, 5, 5, 32, 4, 128, 1024, &scratchSize), "attention row crossover");
+        for (int owners : {2,3}) CheckAttentionOwners(owners,qkvWeight,wo,qn,kn,gamma);
+    }
+    for (int rows = FastllmCudaRuntimeArch() == 120 ? 7 : 1; rows <= 8; ++rows) {
         const std::vector<int> dims{1,rows,4096};
         const int cap=1024+rows;
         Data x=BF(dims,23), src=BF(dims,29), normed=BF(dims,1), hidden=BF(dims,2);
@@ -441,7 +531,28 @@ static void ReplicaAttentionReplay() {
             req,&bindings,normed,{&qkvWeight,wo,qn,kn,gamma},hidden,raw,att,branch,scratch);};
         reset(0,0);
         Require(!run(2) && raw.dims.empty() && scratch.dims.empty(),"declined attention changed workspace");
+        // Model a failed capture without allowing a regressed kernel to write out of bounds.
+        // The borrowed address is backed by a full guard allocation, but the tensor owns zero elements.
+        Data guard;
+        if (rows == 7) {
+            Require(FastllmDraftLocalAttentionPlan(0, rows, 32, 4, 128, 1024, &scratchSize) > 0,
+                    "replica attention scratch plan");
+            guard.dataType = FLOAT32;
+            guard.Resize({scratchSize});
+            guard.ToDevice(CUDA, devices, false);
+            guard.Allocate(false);
+            scratch.dataType = FLOAT32;
+            scratch.Resize(guard.dims);
+            scratch.dataDevice = CUDA;
+            scratch.dataDeviceIds = devices;
+            scratch.cudaData = guard.cudaData;
+            scratch.cudaDataBorrowed = true;
+            scratch.expansionBytes = guard.expansionBytes;
+        }
         Require(run(1),"warmup replica attention");
+        if (rows == 7)
+            Require(!scratch.cudaDataBorrowed && scratch.cudaData != guard.cudaData &&
+                    scratch.expansionSize >= size_t(scratchSize), "capture placeholder reused for attention scratch");
         cudaGraph_t graph; cudaGraphExec_t exec;
         Require(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal)==cudaSuccess &&
             run(1) && cudaStreamEndCapture(cudaStreamPerThread,&graph)==cudaSuccess,"capture replica attention");
@@ -455,8 +566,35 @@ static void ReplicaAttentionReplay() {
             Data rq,query,ws,scores,ra,ro,rn,rh;
             rh.CopyFrom(src); MatMulTransB(x,qkvWeight,rq);
             std::vector<FastllmNaiveDraftRow> rr{{&refK[owner],&refV[owner],&pos,&live}};
-            Require(FastllmCudaNaiveBatchDraftQKV(rq,qn,kn,rr,query,32,4,128,1024,1e-5f,10000,&ws,&refBindings) &&
-                FastllmCudaNaiveBatchDraftAttention(query,rr,32,4,128,1024,scores,ra,&refBindings),"attention reference");
+            if (rows == 1) {
+                Require(FastllmCudaNaiveDraftQKV(rq,qn,kn,pos,live,refK[owner],refV[owner],
+                    query,32,4,128,1024,1e-5f,10000),"single-row draft QKV reference");
+                // The batched reference adds every draft position to the softmax.
+                // Compute the singleton directly so a second key cannot change its denominator.
+                const auto q = Bits(query), k = Bits(refK[owner], cap * 512), v = Bits(refV[owner], cap * 512);
+                std::vector<float> values(4096), logits(base + 1);
+                auto round = [](float n) { return Float(Float32ToBFloat16RNEBits(n)); };
+                for (int head = 0; head < 32; ++head) {
+                    for (int t = 0; t <= base; ++t) {
+                        float dot = 0;
+                        for (int c = 0; c < 128; ++c) dot += Float(q[head*128+c])*Float(k[t*512+head/8*128+c]);
+                        logits[t] = round(round(dot) / std::sqrt(128.f));
+                    }
+                    const float maximum = *std::max_element(logits.begin(), logits.end());
+                    float sum = 0;
+                    for (int t = 0; t <= base; ++t) {
+                        const float weight = std::exp(logits[t] - maximum);
+                        sum += weight;
+                        for (int c = 0; c < 128; ++c) values[head*128+c] += weight*Float(v[t*512+head/8*128+c]);
+                    }
+                    for (int c = 0; c < 128; ++c) values[head*128+c] /= sum;
+                }
+                Data host(FLOAT32,{1,1,4096},values);
+                ToDataType(host,BFLOAT16); host.ToDevice(CUDA,devices); ra.CopyFrom(host);
+            } else {
+                Require(FastllmCudaNaiveBatchDraftQKV(rq,qn,kn,rr,query,32,4,128,1024,1e-5f,10000,&ws,&refBindings) &&
+                    FastllmCudaNaiveBatchDraftAttention(query,rr,32,4,128,1024,scores,ra,&refBindings),"attention reference");
+            }
             MatMulTransB(ra,wo,ro); FastllmCudaNaiveAddDecodeRMSNorm(rh,ro,gamma,1e-5f,rn);
             auto compare=[&](const Data &a,const Data &b,int width,int offset=0) {
                 const auto av=Bits(a,(offset+rows)*size_t(width)),bv=Bits(b,(offset+rows)*size_t(width));
@@ -466,7 +604,11 @@ static void ReplicaAttentionReplay() {
                         const int i=row*width+c; double r=Float(bv[i]),diff=Float(av[i])-r;
                         err+=diff*diff;sum+=r*r;
                     }
-                    Require(std::sqrt(err/std::max(sum,1e-20))<0.012,"draft attention row relative L2");
+                    if (!(std::sqrt(err/std::max(sum,1e-20)) < 0.012)) {
+                        std::cerr << "rows=" << rows << " past=" << past << " width=" << width
+                                  << " relative L2=" << std::sqrt(err/std::max(sum,1e-20)) << std::endl;
+                        throw std::runtime_error("draft attention row relative L2");
+                    }
                 }
             };
             compare(key[owner],refK[owner],512,base); compare(val[owner],refV[owner],512,base);
@@ -484,22 +626,48 @@ static void ReplicaMlpReplay() {
     gamma.Allocate();
     for (int i = 0; i < 4096; ++i) ((float *)gamma.cpuData)[i] = 0.5f + float(i % 127) / 128;
     gamma.ToDevice(CUDA, std::vector<int>{0});
-    for (const int rows : {7, 8}) {
+    std::vector<int> cases{7, 8};
+    if (FastllmCudaRuntimeArch() != 120) cases = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 23, 31, 33, 65, 127, 128};
+    for (int rows : cases) {
         const std::vector<int> dims{1, rows, 4096};
         Data input = BF(dims, 1), middle = BF(dims, 2), branch = BF(dims, 3);
         Data hidden = BF(dims, 4), tail = BF(dims, 5);
         Data &output = rows == 7 ? input : tail;
+        const DraftMlpWeights weights{&gu, down};
+        void *outputAddress = output.cudaData;
+        if (rows == 8) {
+            Data padded(BFLOAT16, dims);
+            padded.dataDevice = CUDA;
+            padded.dataDeviceIds = devices;
+            padded.Expansion({1, rows, 4104});
+            for (int logicalRows : {rows, rows - 1}) {
+                padded.Resize({1, logicalRows, 4096});
+                Require(!TryCudaDraftMlp(local, 1, input, weights, hidden, gamma, 1e-5f, middle, branch, padded),
+                        "replica MLP accepted a padded output");
+                Require(padded.dims[1] == logicalRows && padded.strides[1] == 4104, "padded output layout changed");
+            }
+            output.Resize({rows, 4096});
+        }
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         Require(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
                 "capture replica MLP");
-        const DraftMlpWeights weights{&gu, down};
         Require(!TryCudaDraftMlp({devices, 0, 2}, 1, input, weights, hidden, gamma,
                     1e-5f, middle, branch, output) &&
-                !TryCudaDraftMlp(local, 2, input, weights, hidden, gamma, 1e-5f, middle, branch, output),
-                "replica MLP cannot take a partial TP result or multiple requests");
-        Require(TryCudaDraftMlp(local, 1, input, weights, hidden,
+                !TryCudaDraftMlp(local, rows + 1, input, weights, hidden, gamma, 1e-5f, middle, branch, output),
+                "replica MLP cannot take a partial TP result or more requests than rows");
+        if (rows > 16) {
+            Require(!TryCudaDraftMlp(local, (rows + 7) / 8, input, weights, hidden,
+                gamma, 1e-5f, middle, branch, output), "wide draft MLP must use the batched GEMM");
+            size_t nodes = 1;
+            Require(cudaStreamEndCapture(cudaStreamPerThread,&graph) == cudaSuccess &&
+                cudaGraphGetNodes(graph,nullptr,&nodes) == cudaSuccess && nodes == 0,"wide MLP launched work");
+            cudaGraphDestroy(graph);
+            continue;
+        }
+        Require(TryCudaDraftMlp(local, (rows + 7) / 8, input, weights, hidden,
             gamma, 1e-5f, middle, branch, output), "replica MLP dispatch");
+        if (rows == 8) Require(output.cudaData == outputAddress && output.dims == dims, "dense MLP output reuse");
         Require(cudaStreamEndCapture(cudaStreamPerThread, &graph) == cudaSuccess, "end replica MLP capture");
         size_t nodes = 0;
         Require(cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 1, "replica MLP node count");
@@ -548,7 +716,7 @@ int main() {
         SetCudaEmbedding(true);
         DraftMlpFallback();
 #ifndef USE_ROCM
-        OwnerDraftHeadReplay();
+        for (int owners = 1; owners <= 8; ++owners) OwnerDraftHeadReplay(owners);
 #endif
 #ifdef FASTLLM_ENABLE_DRAFT_FUSED
         ReplicaMlpReplay();

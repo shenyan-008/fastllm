@@ -1,6 +1,6 @@
 # 算子注册与预热选择（第一版）
 
-`--kernel-tune quick` 在实际算子形状首次预热时，对已注册且满足硬件、格式和布局约束的候选做数值校验与测速，然后固定该形状的执行方案。使用 `--auto`（含 `--autotune`）时默认启用 `quick`；非自动模式默认 `off`，使用各后端的默认分派，不参与测速。显式 `--kernel-tune off` 或 JSON 配置中的 `kernel_tune: "off"` 可关闭调优；显式 `cache` 同样保留。日志显示最终生效的模式，硬件、格式与数值校验不通过的候选仍走原有回退。
+`--kernel-tune quick` 在实际算子形状首次预热时，对已注册且满足硬件、格式和布局约束的候选做数值校验与测速，然后固定该形状的执行方案。`--auto` 通常使用 `quick`，非自动模式默认使用 `off`。Qwen4-35B-A3B-NVFP4 的全部专家常驻 GPU 时，`--auto` 默认采用后端分派（`off`），内存或磁盘 PLE 均可。命令行或 JSON 配置显式指定的 `off`、`quick`、`cache` 优先。在 `--auto` 下单独传入 `--kernel-policy` 或 `--kernel-profile` 会启用 `quick`。日志显示最终生效的模式，硬件、格式与数值校验不通过的候选仍走原有回退。
 
 当前接入 NVFP4 模型中的三类 GPU 热点：普通 FP8/BF16 投影、分组 FP8/BF16 投影，以及 NVFP4 的 gate/SwiGLU/down 专家融合计算。后者按整个计算块比较，允许一个候选包含多个 kernel。框架不依赖 CUDA；CPU 可以使用同一注册、校验、计时回调及选择接口。EXL3 普通及分组投影也已接入 `linear.exl3`；共享输入投影复用逐投影选择，全部选择压缩路径时仍合并启动。普通 GGUF IQ 专家计算也已接入 `moe.gguf.gate_swiglu_down`；生产 CPU 算子的迁移尚未包含在这一版中，其现有路径保持可用。
 
@@ -98,6 +98,16 @@ EXL3 后端仅通过统一算子策略配置，导入内核不读取第三方工
 分组候选支持 IQ2_XXS/XS/S、IQ3_XXS/S、IQ4_NL/XS，可与原路径处理的其他 down/gate 格式组合；保持 FP32、FP16、BF16 激活的原量化与归约顺序。支持 canonical 和后端原有 NUMA/R4 布局。候选使用通用 CUDA 算术，不要求某个 SM 型号；实际能力仍受构建包含的架构、格式对齐和工作区容量限制。物理 tile 大小不限制逻辑行数，32 行以上也保留同一 Q8 数值路径。
 
 签名区分实际行数、hidden/inter、top-k、gate/down 格式、NUMA 布局、激活类型及子 warp 分派模式。混推图在捕获前仅使用当前层已驻留的专家记录测速，构造重复和独立专家混合的路由；冷缓存尚无合法记录时保留原核。路由分布尚未单独作为调优维度，端到端收益仍须结合实际负载检查。小批量可能原核更快，不以固定行数阈值强制分组。
+
+## SM120 上的 block-16 NVFP4 专家
+
+`moe.nvfp4.e4m3.grouped` 支持每 16 个 E2M1 权重带一个 E4M3 scale 的平面布局。候选 `cuda.moe.block16.marlin`、`cuda.moe.block16.sm120.w4a4`、`cuda.moe.block16.sm120.w4a8` 共享已重排的专家权重。后两者分别量化为 FP4 和 FP8 激活。调优会用相同输入、路由和权重，对整段专家输出做相对 L2 校验，通过后才计时。单行、设备或工作区不支持时沿用 Marlin。
+
+Qwen3.8-Flash-Next 的纯 GPU 路径允许量化专家激活。SM120 上满足布局、共享内存和工作区条件的多行稀疏专家默认使用 W4A8。普通 `MergeMOE` 调用、混推以及自定义专家激活沿用原精度。兼容的 TP 设备按 64 列划分专家；Qwen3.8-Flash-Next 的中间维 640 在双卡上均分为 320/320。激活量化和分片归约顺序会影响输出。要重新校验、测速并选择候选，可使用 `--kernel-tune quick --kernel-policy policy.json`。下面的配置允许最高 5% 的专家算子相对 L2，整模型 logits 需单独评估。
+
+```json
+{"families": ["moe.nvfp4.e4m3.grouped"], "max_l2": 0.05}
+```
 
 ## 本版边界
 

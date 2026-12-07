@@ -1,6 +1,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "utils/kernel_registry.h"
 #include "fastllm.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <random>
@@ -90,8 +91,108 @@ static void Sparse(int rows,int width=2051,int dim=256,int heads=24,int keyHeads
  FastllmCudaGraphExecDestroy(exec);FastllmCudaGraphDestroy(graph);
  printf("SPARSE rows=%d width=%d dim=%d heads=%d groups=%d PASS\n",rows,width,dim,heads,groups);
 }
+static void IndependentRows(int rows, int inner, int columns) {
+    Data x(FLOAT32,{rows,inner}), w(FLOAT16,{columns,inner}), actual(FLOAT32,{rows,columns});
+    Data expected(FLOAT32,actual.dims), bias;
+    for (Data *d : {&x,&w,&actual,&expected}) GPU(*d);
+    Fill(x,11); Fill(w,29,.03f);
+    for (int row=0;row<rows;++row) {
+        Data a,y;
+        a.FakeFrom(x,size_t(row)*inner*sizeof(float)); a.Resize({1,inner});
+        y.FakeFrom(expected,size_t(row)*columns*sizeof(float)); y.Resize({1,columns});
+        Check(FastllmCudaMatMulFloat16(a,w,bias,y,1,inner,columns),"scalar PLE projection");
+    }
+    Check(FastllmCudaFp32Fp16IndependentRows(x,w,actual),"packed PLE projection");
+    Check(Host(expected)==Host(actual),"independent projection rounding differs");
+}
+static void FusedHyper(int rows, int width, int rank, DataType mixedType = FLOAT32) {
+    constexpr int groups = 4;
+    Data down(FLOAT16,{rank,width}), inject(FLOAT16,{groups,width});
+    Data norm(FLOAT32, {1,rows,width}), halfNorm(FLOAT16, norm.dims), up(FLOAT16, {width,rank});
+    Data expectedLow(FLOAT32,{1,rows,rank}), expectedGate(FLOAT32,{1,rows,groups});
+    Data expectedMix(FLOAT32,{1,rows,width/groups}), mix, gate;
+    for (auto *d : {&down,&inject,&norm,&halfNorm,&up,&expectedLow,&expectedGate,&expectedMix}) GPU(*d);
+    Fill(down, 13, 1/std::sqrt(float(width)));
+    Fill(inject, 31, 1/std::sqrt(float(width)));
+    Fill(up, 7, 1/std::sqrt(float(rank)));
+    auto prepareInput = [&](int seed) {
+        Fill(norm, seed, 1.0f);
+        auto x = Host(norm);
+        std::vector<half> h(x.size());
+        for (size_t i=0; i<x.size(); ++i) h[i] = __float2half_rz(x[i]);
+        C(cudaMemcpy(halfNorm.cudaData, h.data(), h.size()*sizeof(half), cudaMemcpyHostToDevice));
+    };
+    auto reference = [&] {
+        Check(FastllmCudaQwen4HyperProject(halfNorm,down,inject,expectedLow,expectedGate,groups), "reference projection");
+        Check(FastllmCudaQwen4HyperMixProjected(norm,expectedLow,up,expectedMix,groups), "reference mix");
+    };
+    auto referenceMix = [&] {
+        auto values = Host(expectedMix);
+        if (mixedType == FLOAT16) for (auto &v : values) v = __half2float(__float2half_rz(v));
+        return values;
+    };
+    prepareInput(77);
+    if (rows < 32) Check(!qwen4::TryHyperMix(false, norm, &halfNorm, down, inject, up,
+                                            groups, mixedType, mix, gate), "verification fallback");
+#if defined(CUDA_NO_TENSOR_CORE) || defined(USE_ROCM)
+    Check(!qwen4::TryHyperMix(true, norm, &halfNorm, down, inject, up,
+                             groups, mixedType, mix, gate), "unsupported build fallback");
+    return;
+#else
+    if (FastllmCudaRuntimeArch() < 70) return;
+#endif
+    reference();
+    Check(qwen4::TryHyperMix(true, norm,nullptr,down,inject,up,groups,mixedType,mix,gate), "HC admission");
+    // The fused and staged projections round at different points. Compare both to
+    // the staged implementation and require bit-identical eager/graph execution.
+    constexpr double projectionTolerance = 1e-4;
+    Equal(referenceMix(),mix,"fused HC mix",projectionTolerance);
+    Equal(Host(expectedGate),gate,"fused HC injection",projectionTolerance);
+    Check(FastllmCudaGraphPrepareCaptureDevice() && FastllmCudaGraphBeginCapture(), "HC capture");
+    Check(qwen4::TryHyperMix(true, norm,&halfNorm,down,inject,up,groups,mixedType,mix,gate), "HC capture");
+    void *graph=nullptr,*exec=nullptr;
+    Check(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphInstantiate(graph,&exec), "HC instantiate");
+    for (int seed : {43, 83}) {
+        prepareInput(seed);
+        reference();
+        Check(qwen4::TryHyperMix(true, norm, &halfNorm, down, inject, up, groups, mixedType, mix, gate),
+              "HC eager replay reference");
+        const auto eagerMix = Host(mix), eagerGate = Host(gate);
+        Check(FastllmCudaGraphLaunch(exec), "HC replay");
+        Equal(eagerMix, mix, "HC replay matches eager mix", 0.0);
+        Equal(eagerGate, gate, "HC replay matches eager injection", 0.0);
+        Equal(referenceMix(),mix,"fused HC replay mix",projectionTolerance);
+        Equal(Host(expectedGate),gate,"fused HC replay injection",projectionTolerance);
+    }
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+}
+static void PackedProjectionReload() {
+    constexpr int rows = 32, columns = 512, width = 64;
+    Data x(FLOAT16, {rows, columns}), w0(FLOAT16, {width, columns}), w1(FLOAT16, w0.dims);
+    Data replacement(FLOAT16, w0.dims), a(FLOAT16, {rows, width}), b(FLOAT16, a.dims);
+    for (Data *d : {&x, &w0, &w1, &replacement, &a, &b}) GPU(*d);
+    w0.isModelWeight = w1.isModelWeight = true;
+    auto fill = [](Data &d, float value) {
+        std::vector<half> host(d.Count(0), __float2half(value));
+        C(cudaMemcpy(d.cudaData, host.data(), host.size() * sizeof(half), cudaMemcpyHostToDevice));
+    };
+    fill(x, 1); fill(w0, 1); fill(w1, 2); fill(replacement, 3);
+    const Data *weights[] = {&w0, &w1};
+    Data *outputs[] = {&a, &b};
+    Policy();
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        if (iteration) w0.CopyFrom(replacement);
+        Check(FastllmCudaHalfMultiLinear(x, weights, outputs, 2), "packed projection after weight reload");
+        for (float value : Host(a)) Check(value == columns * (iteration ? 3 : 1), "reloaded weight");
+        for (float value : Host(b)) Check(value == 2 * columns, "second packed weight");
+    }
+}
 extern "C" int main(int argc,char **argv){try{
  int n=0;C(cudaGetDeviceCount(&n));Check(n>0,"no CUDA device");C(cudaSetDevice(0));
+ PackedProjectionReload();
+ FusedHyper(1,128,24); FusedHyper(9,128,24,FLOAT16); FusedHyper(64,10240,320); FusedHyper(64,10240,320,FLOAT16);
+ IndependentRows(19,2560,2560); IndependentRows(8,2560,10240); IndependentRows(3,777,37);
  if(argc>1 && std::string(argv[1])=="--memcheck") {
   Hyper(9,128,24);Sparse(4,2051,256,24,2,"cuda.attention.indexed.cublas_qk",3.0f);
   Policy();puts("PASS focused fusion graph memory check");return 0;

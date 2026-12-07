@@ -12,6 +12,13 @@
 std::vector <long long> FastllmCudaGetFreeSizes();
 std::vector <long long> FastllmCudaGetTotalSizes();
 
+bool FastllmTryTP2HostAllReduce(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmInitTP2DraftHead(int dev0, int dev1);
+bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes);
+bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes);
+bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes);
+bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes);
+
 struct FastllmNaiveRopeCacheRow;
 struct FastllmMoePreparedInput;
 
@@ -52,6 +59,7 @@ bool FastllmCudaPeerAccessInit(const std::vector<int>& devices);
 // paths without the startup tests; 0 disables custom. Unsupported, disabled,
 // or capture-registration-missing calls return false so NCCL remains the fallback.
 bool FastllmCudaCustomAllReduceEnabled();
+bool FastllmCudaCustomAllReduceMatches(const std::vector<int>& devices);
 bool FastllmCudaCustomAllReduceCanRun(int count, int dataType, int deviceId);
 bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
 // Disable the published policy, drain the old device group and release all
@@ -214,9 +222,12 @@ bool FastllmNcclAllReduceMaxUint64(void *data, int count, int deviceId);
 // Multi-rank eager calls rendezvous before and after NCCL host submission;
 // callers do not need another pair of host barriers. Capture bypasses both.
 void FastllmNcclAllReduceNoCustom(void* data, void* dest, int count, int dataType, int deviceId);
+void FastllmNcclAllReduceInPlaceOnStream(void *data, int count, int dataType, int deviceId, void *stream);
 // Bounded host spin for callers with spare submission cores (nonpositive uses the default wait).
 void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count, int dataType,
                                        int deviceId, int hostSpinMicroseconds);
+// Communicator order can differ from model order when an existing group is reused.
+int FastllmNcclDeviceRank(int deviceId);
 // Requires an initialized TP communicator and matching submissions on every rank.
 bool FastllmNcclAllGather(const void* data, void* dest, int count, int dataType, int deviceId);
 // Variable counts in communicator-rank order, identical on every rank. Each
@@ -236,6 +247,7 @@ bool FastllmCanUseTP2P2PAllReduceAdd(int count, int dataType, int deviceId);
 bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count, int dataType, int deviceId);
 // Eager TP=2 small-tensor sum, including in-place reduction. Both ranks must
 // submit matching tensors. Unsupported configurations leave the tensors alone.
+void FastllmWarmTP2P2PAllReduce();
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
 void FastllmNcclReduce(void* data, void* dest, int count, int dataType, int root, int deviceId);
 void FastllmCudaPackMoeEpPacket(void *packet, const void *hidden, size_t hiddenBytes,

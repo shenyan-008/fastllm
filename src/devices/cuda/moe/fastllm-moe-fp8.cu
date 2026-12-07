@@ -5,6 +5,9 @@
 #include "fastllm-moe-stages.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-cuda.cuh"
+#ifndef USE_ROCM
+#include "devices/cuda/fastllm-awq-sm70.cuh"
+#endif
 #include "fastllm.h"
 
 #include <algorithm>
@@ -15,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __CUDACC__
@@ -173,7 +177,7 @@ __device__ __forceinline__ float FastllmMoeNVFP4ApplyScale(float value, const ui
     }
 }
 
-template <fastllm::DataType SCALE_FORMAT, typename T>
+template <fastllm::DataType SCALE_FORMAT, bool linearOrder = false, typename T>
 __device__ __forceinline__ void FastllmMoeNVFP4Block16Accumulate4(const T *A, int offset,
                                                                   const uint8_t *rowData, int m,
                                                                   float &sum) {
@@ -188,8 +192,17 @@ __device__ __forceinline__ void FastllmMoeNVFP4Block16Accumulate4(const T *A, in
     if (remaining == 4) {
         uint8_t packed01 = blockData[local >> 1];
         uint8_t packed23 = blockData[(local + 2) >> 1];
-        blockSum += FastllmMoeFp8Traits<T>::toFloat(A[offset + 0]) * FastllmMoeNVFP4PseudoBFloat16ToFloat(packed01 & 0xF);
-        blockSum += FastllmMoeFp8Traits<T>::toFloat(A[offset + 1]) * FastllmMoeNVFP4PseudoBFloat16ToFloat(packed01 >> 4);
+        const float x0 = FastllmMoeFp8Traits<T>::toFloat(A[offset]);
+        const float x1 = FastllmMoeFp8Traits<T>::toFloat(A[offset + 1]);
+        const float w0 = FastllmMoeNVFP4PseudoBFloat16ToFloat(packed01 & 15);
+        const float w1 = FastllmMoeNVFP4PseudoBFloat16ToFloat(packed01 >> 4);
+        if constexpr (linearOrder) {
+            // The coalesced FP32 GEMV rounds lane 1's product before adding lane 0.
+            blockSum = fmaf(x0, w0, __fmul_rn(x1, w1));
+        } else {
+            blockSum += x0 * w0;
+            blockSum += x1 * w1;
+        }
         blockSum += FastllmMoeFp8Traits<T>::toFloat(A[offset + 2]) * FastllmMoeNVFP4PseudoBFloat16ToFloat(packed23 & 0xF);
         blockSum += FastllmMoeFp8Traits<T>::toFloat(A[offset + 3]) * FastllmMoeNVFP4PseudoBFloat16ToFloat(packed23 >> 4);
     } else {
@@ -204,7 +217,12 @@ __device__ __forceinline__ void FastllmMoeNVFP4Block16Accumulate4(const T *A, in
             }
         }
     }
-    sum += FastllmMoeNVFP4ApplyScale<SCALE_FORMAT>(blockSum, blockData, rowData);
+    if constexpr (linearOrder) {
+        static_assert(SCALE_FORMAT == fastllm::NVFP4_BLOCK_16);
+        sum += blockSum * (*reinterpret_cast<const float *>(blockData + 8) * FastllmMoeNVFP4MagicScale());
+    } else {
+        sum += FastllmMoeNVFP4ApplyScale<SCALE_FORMAT>(blockSum, blockData, rowData);
+    }
 }
 
 template <typename T>
@@ -2277,6 +2295,90 @@ __device__ __forceinline__ float FastllmMoeNVFP4OrderedWarpReduce(float value) {
     return value;
 }
 
+#ifndef USE_ROCM
+// A warp owns the two virtual halves of the original 64-lane dot product.
+// Folding them before the shuffles preserves its FP32 tree and FP16 rounding.
+namespace pascal_block16 {
+template<int Inner, bool Gate>
+__device__ __forceinline__ void dot(const half *input, const uint8_t *row, int upOffset,
+                                    float &projection, float &up) {
+    const int lane = threadIdx.x & 31;
+    float sums[2] = {}, ups[2] = {};
+    for (int base = lane * 4; base < Inner; base += 256) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int i = base + 128 * part;
+            union_half4 x;
+            x.in = *reinterpret_cast<const uint2 *>(input + i);
+            const float2 xy = __half22float2(x.out2[0]), zw = __half22float2(x.out2[1]);
+            const uint8_t *block = row + (i / 16) * 12;
+            auto accumulate = [&](const uint8_t *b, float &sum) {
+                FastllmMoeNVFP4PackedFour w{*reinterpret_cast<const uint16_t *>(b + (i & 15) / 2),
+                                            *reinterpret_cast<const float *>(b + 8)};
+                FastllmMoeNVFP4AccumulatePackedFour(xy.x, xy.y, zw.x, zw.y, w, sum);
+            };
+            accumulate(block, sums[part]);
+            if constexpr (Gate) accumulate(block + upOffset, ups[part]);
+        }
+    }
+    projection = FastllmMoeNVFP4OrderedWarpReduce(sums[0] + sums[1]);
+    if constexpr (Gate) up = FastllmMoeNVFP4OrderedWarpReduce(ups[0] + ups[1]);
+}
+
+constexpr int hidden = 2048, inter = 512, experts = 8;
+__global__ void GateUp(const half *input, const int32_t *ids, uint8_t **weights, half *middle) {
+    constexpr int rowBytes = hidden / 16 * 12;
+    const int task = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
+    const uint8_t *gate = weights[ids[task]] + row * rowBytes;
+    float g, u;
+    dot<hidden, true>(input + (task / experts) * hidden, gate, inter * rowBytes, g, u);
+    if ((threadIdx.x & 31) == 0) {
+        g = FastllmMoeFp8Round<half>(g);
+        u = FastllmMoeFp8Round<half>(u);
+        middle[task * inter + row] = __float2half_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+
+__global__ void DownReduce(const half *middle, const int32_t *ids, uint8_t **weights,
+                           const float *scores, half *output, bool single) {
+    constexpr int rowBytes = inter / 16 * 12;
+    __shared__ float values[experts];
+    const int row = blockIdx.x, token = blockIdx.y, slot = threadIdx.x / 32;
+    const int task = token * experts + slot;
+    float sum, unused;
+    dot<inter, false>(middle + task * inter, weights[ids[task]] + row * rowBytes, 0, sum, unused);
+    if ((threadIdx.x & 31) == 0) values[slot] = FastllmMoeFp8Round<half>(sum);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mixed = 0.f;
+#pragma unroll
+        for (int e = 0; e < experts; ++e) {
+            float scale = scores[token * experts + e];
+            // The batch-one reference stores the weighted result before summing.
+            mixed = single ? mixed + __fmul_rn(values[e], scale) : fmaf(values[e], scale, mixed);
+        }
+        output[token * hidden + row] = __float2half_rn(mixed);
+    }
+}
+
+template<typename T>
+bool launch(T *input, T *middle, T *output, const int32_t *ids, const float *scores,
+            uint8_t **gate, uint8_t **down, fastllm::DataType layout, int batch, int topk, int m, int k) {
+    if constexpr (std::is_same_v<T, half>) {
+        if (layout == fastllm::NVFP4_BLOCK_16 && m == hidden && k == inter && topk == experts &&
+            ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(middle)) & 7) == 0 &&
+            FastllmCudaRuntimeArch() == 60) {
+            GateUp<<<dim3(inter / 4, batch * experts), 128, 0, cudaStreamPerThread>>>(input, ids, gate, middle);
+            DownReduce<<<dim3(hidden, batch), experts * 32, 0, cudaStreamPerThread>>>(
+                middle, ids, down, scores, output, batch == 1);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace pascal_block16
+#endif
+
 __global__ void FastllmGemvBFloat16NVFP4PackedTopKSwigluIndexedKernel(
         __nv_bfloat16 *input, const int32_t *indices, uint8_t **weights,
         __nv_bfloat16 *output, int m, int k, int perRow) {
@@ -2349,6 +2451,14 @@ __global__ void FastllmGemvBFloat16NVFP4PackedTopKDownReduceIndexedKernel(
     }
 }
 
+// Match the two-warp row sum of the unfused FP32 block-16 GEMV.
+__device__ __forceinline__ float FastllmMoeNVFP4RowSum64(float value, float *scratch, int lane) {
+    value = FastllmMoeNVFP4OrderedWarpReduce(value);
+    if ((lane & 31) == 0) scratch[lane] = value;
+    __syncthreads();
+    return lane == 0 ? scratch[0] + scratch[32] : 0.f;
+}
+
 template <fastllm::DataType SCALE_FORMAT, typename T, int THREAD_PER_BLOCK>
 __global__ void FastllmGemvTypedNVFP4Block16TopKSwigluIndexedKernel(T *A, const int32_t *indices,
                                                                     uint8_t **weights, T *C,
@@ -2366,11 +2476,19 @@ __global__ void FastllmGemvTypedNVFP4Block16TopKSwigluIndexedKernel(T *A, const 
     const uint8_t *baseGate = B + (size_t)p * perRow;
     const uint8_t *baseUp = B + (size_t)(p + k) * perRow;
 
+    constexpr bool linearOrder = std::is_same_v<T, float> && SCALE_FORMAT == fastllm::NVFP4_BLOCK_16 &&
+                                 THREAD_PER_BLOCK == 64;
     sdataGate[tid] = 0.0f;
     sdataUp[tid] = 0.0f;
     for (int i = tid * 4; i < m; i += THREAD_PER_BLOCK * 4) {
-        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT>(A, i, baseGate, m, sdataGate[tid]);
-        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT>(A, i, baseUp, m, sdataUp[tid]);
+        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT, linearOrder>(A, i, baseGate, m, sdataGate[tid]);
+        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT, linearOrder>(A, i, baseUp, m, sdataUp[tid]);
+    }
+    if constexpr (linearOrder) {
+        const float gate = FastllmMoeNVFP4RowSum64(sdataGate[tid], sdataGate, tid);
+        const float up = FastllmMoeNVFP4RowSum64(sdataUp[tid], sdataUp, tid);
+        if (tid == 0) C[(size_t)topkSlot * k + p] = (gate / (1.f + expf(-gate))) * up;
+        return;
     }
     __syncthreads();
 
@@ -2452,29 +2570,37 @@ __global__ void FastllmGemvTypedNVFP4Block16TopKDownReduceIndexedParallelKernel(
     uint8_t *B = weights[expertIdx];
     const uint8_t *baseB = B + (size_t)st * perRow;
     T *expertInput = A + (size_t)group * m;
+    constexpr bool linearOrder = std::is_same_v<T, float> && SCALE_FORMAT == fastllm::NVFP4_BLOCK_16 &&
+                                 GROUP_THREADS == 64;
     float value = 0.0f;
     for (int i = local * 4; i < m; i += GROUP_THREADS * 4) {
-        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT>(expertInput, i, baseB, m, value);
+        FastllmMoeNVFP4Block16Accumulate4<SCALE_FORMAT, linearOrder>(expertInput, i, baseB, m, value);
     }
-    int sharedIdx = group * GROUP_THREADS + local;
-    partials[sharedIdx] = value;
-    __syncthreads();
-
-    for (int stride = GROUP_THREADS / 2; stride > 0; stride >>= 1) {
-        if (local < stride) {
-            partials[sharedIdx] += partials[sharedIdx + stride];
-        }
+    if constexpr (linearOrder) {
+        float dot = FastllmMoeNVFP4RowSum64(value, partials + group * GROUP_THREADS, local);
+        if (local == 0) expertOutputs[group] = dot;
+    } else {
+        int sharedIdx = group * GROUP_THREADS + local;
+        partials[sharedIdx] = value;
         __syncthreads();
-    }
-    if (local == 0) {
-        expertOutputs[group] = FastllmMoeFp8Round<T>(partials[group * GROUP_THREADS]) * scores[group];
+
+        for (int stride = GROUP_THREADS / 2; stride > 0; stride >>= 1) {
+            if (local < stride) {
+                partials[sharedIdx] += partials[sharedIdx + stride];
+            }
+            __syncthreads();
+        }
+        if (local == 0) {
+            expertOutputs[group] = FastllmMoeFp8Round<T>(partials[group * GROUP_THREADS]) * scores[group];
+        }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
         float output = 0.0f;
         for (int slot = 0; slot < topk; slot++) {
-            output += expertOutputs[slot];
+            if constexpr (linearOrder) output = fmaf(expertOutputs[slot], scores[slot], output);
+            else output += expertOutputs[slot];
         }
         C[st] = FastllmMoeFp8Traits<T>::fromFloat(output);
     }
@@ -4735,6 +4861,7 @@ static FastllmMoeFp8Batch1Scratch &FastllmGetMoeFp8Batch1Scratch(int topk) {
 }
 
 struct FastllmMoeFp8ExpertTable {
+    bool aligned16 = false;
     bool inited = false;
     bool exactHalfScales = false;
     int experts = 0;
@@ -4823,6 +4950,8 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when registering packed MoE down scale table!", state);
 
+    // Replacing an existing table invalidates its original per-expert alignment check.
+    cached.aligned16 = false;
     cached.exactHalfScales = false;
     cached.inited = true;
     cached.experts = experts;
@@ -4857,10 +4986,15 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
+#ifndef USE_ROCM
+    // The host arrays used to initialize the table do not live as long as a captured graph.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+#endif
     // Scaling finite E4M3 by 2^e is exact in FP16 for -15 <= e <= 7.
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
     bool exactHalf = false;
+    uintptr_t addresses = 0;
 #ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
@@ -4882,7 +5016,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         int idx = (e + 1) * 2;
         fastllm::Data *gateup = weights[idx];
         fastllm::Data *down = weights[idx + 1];
-        if (gateup == nullptr || down == nullptr ||
+        if (gateup == nullptr || down == nullptr || gateup->IsRepacked || down->IsRepacked ||
             gateup->dataType != fastllm::DataType::FP8_E4M3 || down->dataType != fastllm::DataType::FP8_E4M3 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
@@ -4903,7 +5037,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         }
 
         exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
-        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
             return false;
@@ -4912,6 +5046,8 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         hDownWeights[e] = (uint8_t*)down->cudaData;
         hGateScales[e] = (float*)gateup->extraCudaData[0];
         hDownScales[e] = (float*)down->extraCudaData[0];
+        addresses |= uintptr_t(hGateWeights[e]) | uintptr_t(hDownWeights[e]) |
+                     uintptr_t(hGateScales[e]) | uintptr_t(hDownScales[e]);
     }
 
     size_t ptrBytes = (size_t)experts * sizeof(void*);
@@ -4929,7 +5065,10 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     checkCudaErrors("Error: CUDA error when caching MoE down pointer table!", state);
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when caching MoE down scale table!", state);
+    // Publish a complete table to consumers on other streams before the host arrays go out of scope.
+    checkCudaErrors("Error: CUDA error when initializing MoE expert tables!", cudaStreamSynchronize(0));
 
+    cached.aligned16 = (addresses & 15) == 0;
     cached.exactHalfScales = exactHalf;
     cached.inited = true;
     cached.experts = experts;
@@ -5051,8 +5190,7 @@ static FastllmMoeNVFP4Batch1Scratch &FastllmGetMoeNVFP4Batch1Scratch(int topk) {
 }
 
 struct FastllmMoeNVFP4ExpertTable {
-    bool inited = false;
-    bool compact = false;
+    std::unordered_set<const fastllm::Data *> members;
     fastllm::DataType weightType = fastllm::DataType::NVFP4_BLOCK_16;
     int experts = 0;
     int hidden = 0;
@@ -5067,26 +5205,26 @@ struct FastllmMoeNVFP4ExpertTable {
     int downScaleCols = 0;
     uint8_t **gateWeights = nullptr;
     uint8_t **downWeights = nullptr;
+    void *gateOperands = nullptr;
+    void *downOperands = nullptr;
 };
 
 static std::map<std::pair<int, const void*>, FastllmMoeNVFP4ExpertTable> fastllmMoeNVFP4ExpertTables;
 static std::mutex fastllmMoeNVFP4ExpertTablesMutex;
 
 static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
-                                          FastllmMoeNVFP4ExpertTable *&table) {
+                                          FastllmMoeNVFP4ExpertTable *&table, bool s884 = false) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1)) {
         return false;
     }
-    int experts = weightsBatch / 2 - 1;
-    if (experts <= 0) {
-        return false;
-    }
+    const int experts = weightsBatch / 2 - 1;
 
     fastllm::Data *firstGate = weights[2];
     fastllm::Data *firstDown = weights[3];
     if (firstGate == nullptr || firstDown == nullptr ||
-        !FastllmMoeNVFP4IsWeightType(firstGate->dataType) ||
-        firstGate->dataType != firstDown->dataType) {
+        (s884 ? firstGate->dataType != fastllm::NVFP4_BLOCK_16_S884 : !FastllmMoeNVFP4IsWeightType(firstGate->dataType)) ||
+        firstGate->dataType != firstDown->dataType ||
+        (firstGate->dataType == fastllm::NVFP4_BLOCK_16 && (firstGate->IsRepacked || firstDown->IsRepacked))) {
         return false;
     }
     fastllm::DataType weightType = firstGate->dataType;
@@ -5105,8 +5243,9 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     int deviceId = FastllmCudaGetDevice();
     auto key = std::make_pair(deviceId, (const void*)weights[2]);
     std::lock_guard<std::mutex> guard(fastllmMoeNVFP4ExpertTablesMutex);
-    FastllmMoeNVFP4ExpertTable &cached = fastllmMoeNVFP4ExpertTables[key];
-    if (cached.inited) {
+    auto found = fastllmMoeNVFP4ExpertTables.find(key);
+    if (found != fastllmMoeNVFP4ExpertTables.end()) {
+        auto &cached = found->second;
         if (cached.experts != experts || cached.hidden != hidden || cached.inter != inter ||
             cached.weightType != weightType ||
             cached.gateBlockK != gateBlockK || cached.gateBlockM != gateBlockM ||
@@ -5117,13 +5256,16 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
         return true;
     }
 
-    std::vector<uint8_t*> hGateWeights(experts), hDownWeights(experts);
+    // The first upload uses host vectors; a captured table must already be resident.
+    if (FastllmCudaGraphIsCapturing()) return false;
+    std::vector<uint8_t *> pointers(2 * experts);
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
         fastllm::Data *gateup = weights[idx];
         fastllm::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
             gateup->dataType != weightType || down->dataType != weightType ||
+            (weightType == fastllm::NVFP4_BLOCK_16 && (gateup->IsRepacked || down->IsRepacked)) ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
             down->dims[1] != inter || down->dims[0] != hidden ||
@@ -5135,28 +5277,51 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
                         !gateup->scales.empty() || !down->scales.empty())) {
             return false;
         }
-        hGateWeights[e] = (uint8_t*)gateup->cudaData;
-        hDownWeights[e] = (uint8_t*)down->cudaData;
+        pointers[e] = static_cast<uint8_t *>(gateup->cudaData);
+        pointers[experts + e] = static_cast<uint8_t *>(down->cudaData);
     }
 
-    size_t ptrBytes = (size_t)experts * sizeof(void*);
-    cached.gateWeights = (uint8_t**)FastllmCudaMalloc(ptrBytes);
-    cached.downWeights = (uint8_t**)FastllmCudaMalloc(ptrBytes);
+    // Gate and down pointers share one allocation. Publish it only after the upload
+    // completes so another stream can use the table as soon as it finds the entry.
+    const size_t bytes = pointers.size() * sizeof(uint8_t *);
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> devicePointers(FastllmCudaMalloc(bytes), FastllmCudaFree);
+    if (!devicePointers) return false;
+    auto status = cudaMemcpyAsync(devicePointers.get(), pointers.data(), bytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(cudaStreamPerThread);
+    if (status != cudaSuccess) {
+        checkCudaErrors("Error uploading NVFP4 MoE expert pointers", status);
+        return false;
+    }
 
-    cudaError_t state = cudaSuccess;
-    state = cudaMemcpyAsync(cached.gateWeights, hGateWeights.data(), ptrBytes, cudaMemcpyHostToDevice);
-    checkCudaErrors("Error: CUDA error when caching NVFP4 MoE gate pointer table!", state);
-    state = cudaMemcpyAsync(cached.downWeights, hDownWeights.data(), ptrBytes, cudaMemcpyHostToDevice);
-    checkCudaErrors("Error: CUDA error when caching NVFP4 MoE down pointer table!", state);
-
-    cached.inited = true;
-    cached.compact = compact;
+    std::unordered_set<const fastllm::Data *> members(weights + 2, weights + weightsBatch);
+    auto &cached = fastllmMoeNVFP4ExpertTables[key];
+    cached.members = std::move(members);
+    cached.gateWeights = static_cast<uint8_t **>(devicePointers.release());
+    cached.downWeights = cached.gateWeights + experts;
+#ifndef USE_ROCM
+    if (s884) {
+        const size_t opBytes = fastllm::awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
+        void *ops = FastllmCudaMalloc(opBytes * 2);
+        if (ops != nullptr) {
+            void *gOps = ops;
+            void *dOps = static_cast<uint8_t *>(ops) + opBytes;
+            if (fastllm::awq_sm70::PrepareResidentNvfp4Operands(cached.gateWeights, experts, hidden, 2 * inter, gOps, cudaStreamPerThread) &&
+                fastllm::awq_sm70::PrepareResidentNvfp4Operands(cached.downWeights, experts, inter, hidden, dOps, cudaStreamPerThread) &&
+                cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess) {
+                cached.gateOperands = gOps;
+                cached.downOperands = dOps;
+            } else {
+                FastllmCudaFree(ops);
+            }
+        }
+    }
+#endif
     cached.weightType = weightType;
     cached.experts = experts;
     cached.hidden = hidden;
     cached.inter = inter;
-    cached.gatePerRow = (int)FastllmMoeNVFP4Block16BytesPerRow(hidden, weightType);
-    cached.downPerRow = (int)FastllmMoeNVFP4Block16BytesPerRow(inter, weightType);
+    cached.gatePerRow = s884 ? 0 : (int)FastllmMoeNVFP4Block16BytesPerRow(hidden, weightType);
+    cached.downPerRow = s884 ? 0 : (int)FastllmMoeNVFP4Block16BytesPerRow(inter, weightType);
     cached.gateBlockK = gateBlockK;
     cached.gateBlockM = gateBlockM;
     cached.gateScaleCols = gateScaleCols;
@@ -5196,20 +5361,31 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const fastllm::Data &inpu
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
 
-    if (table->compact) {
+#ifndef USE_ROCM
+    if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
+                               table->downWeights, table->weightType, 1, topk, hidden, inter)) {
+        FastllmCudaFinishInput(input, cudaInput);
+        return true;
+    }
+#endif
+
+    auto launchBlock16 = [&](auto format) {
+        constexpr auto layout = decltype(format)::value;
+        LaunchFastllmGemmTypedNVFP4TopKSwigluIndexed<layout>(cudaInput, indices, table->gateWeights,
+            cudaW1, topk, hidden, inter, table->gatePerRow);
+        LaunchFastllmGemmTypedNVFP4TopKDownReduceIndexed<layout>(cudaW1, indices, table->downWeights,
+            cudaOutput, scores, topk, inter, hidden, table->downPerRow);
+    };
+    if constexpr (std::is_same_v<T, float>) {
+        // Only the canonical FP32-scale layout has a fused FP32 decode path.
+        launchBlock16(std::integral_constant<fastllm::DataType, fastllm::NVFP4_BLOCK_16>{});
+    } else if (table->weightType == fastllm::NVFP4) {
         LaunchFastllmGemmTypedNVFP4CompactTopKSwigluIndexed(cudaInput, indices, table->gateWeights, cudaW1,
-                                                            topk, hidden, inter,
-                                                            table->gateBlockK, table->gateBlockM, table->gateScaleCols);
-        LaunchFastllmGemmTypedNVFP4CompactTopKDownReduceIndexed(cudaW1, indices, table->downWeights, cudaOutput, scores,
-                                                                topk, inter, hidden,
-                                                                table->downBlockK, table->downBlockM, table->downScaleCols);
+            topk, hidden, inter, table->gateBlockK, table->gateBlockM, table->gateScaleCols);
+        LaunchFastllmGemmTypedNVFP4CompactTopKDownReduceIndexed(cudaW1, indices, table->downWeights, cudaOutput,
+            scores, topk, inter, hidden, table->downBlockK, table->downBlockM, table->downScaleCols);
     } else {
-        DispatchFastllmMoeNVFP4Block16(table->weightType, [&](auto format) {
-            LaunchFastllmGemmTypedNVFP4TopKSwigluIndexed<decltype(format)::value>(cudaInput, indices, table->gateWeights, cudaW1,
-                                                                topk, hidden, inter, table->gatePerRow);
-            LaunchFastllmGemmTypedNVFP4TopKDownReduceIndexed<decltype(format)::value>(cudaW1, indices, table->downWeights, cudaOutput, scores,
-                                                                    topk, inter, hidden, table->downPerRow);
-        });
+        DispatchFastllmMoeNVFP4Block16(table->weightType, launchBlock16);
     }
 
     FastllmCudaFinishInput(input, cudaInput);
@@ -5245,7 +5421,7 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8(
 
     FastllmMoeNVFP4ExpertTable *table = nullptr;
     if (!FastllmGetMoeNVFP4ExpertTable(weights, weightsBatch, hidden, inter, table) ||
-        table == nullptr || !table->compact) {
+        table == nullptr || table->weightType != fastllm::NVFP4) {
         return false;
     }
 
@@ -5329,7 +5505,7 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1ExpertParallel(
     FastllmMoeNVFP4ExpertTable *table = nullptr;
     if (!FastllmGetMoeNVFP4ExpertTable(weights, weightsBatch, hidden,
                                        weights[3] == nullptr ? 0 : weights[3]->dims[1], table) ||
-        table == nullptr || !table->compact) {
+        table == nullptr || table->weightType != fastllm::NVFP4) {
         return false;
     }
     int inter = table->inter;
@@ -5417,7 +5593,15 @@ static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
 
-    if (table->compact) {
+#ifndef USE_ROCM
+    if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
+                               table->downWeights, table->weightType, batch, topk, hidden, inter)) {
+        FastllmCudaFinishInput(input, cudaInput);
+        return true;
+    }
+#endif
+
+    if (table->weightType == fastllm::NVFP4) {
         LaunchFastllmGemmTypedNVFP4CompactSmallBatchTopKSwigluIndexed(cudaInput, indices, table->gateWeights, cudaW1,
                                                                       batch, topk, hidden, inter,
                                                                       table->gateBlockK, table->gateBlockM, table->gateScaleCols);
@@ -5469,7 +5653,7 @@ static bool FastllmCudaTypedMergeMOENVFP4GroupedIndexed(const fastllm::Data &inp
     if (!FastllmGetMoeNVFP4ExpertTable(weights, weightsBatch, hidden, inter, table)) {
         return false;
     }
-    if (table->compact) {
+    if (table->weightType == fastllm::NVFP4) {
         return false;
     }
 
@@ -6375,6 +6559,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
 
 #ifndef USE_ROCM
 #include "fastllm-moe-legacy-experts.cuh"
+#include "fastllm-moe-s884.cuh"
 #include "fastllm-moe-legacy-decode-common.cuh"
 #include "fastllm-moe-pascal-decode.cuh"
 #if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(CUDA_NO_TENSOR_CORE)
@@ -6383,16 +6568,17 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
 #endif
 
 namespace fastllm {
-static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales) {
+static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales, bool requireAlignedFp8 = false) {
     if (!weights || count < 4 || !weights[2] || weights[2]->dims.size() != 2) return false;
     const int hidden = weights[2]->dims[1], inter = weights[2]->dims[0] / 2;
     if (weights[2]->dataType == FP8_E4M3) {
         FastllmMoeFp8ExpertTable *table = nullptr;
         if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table)) return false;
+        if (requireAlignedFp8 && !table->aligned16) return false;
         exactHalfScales = table->exactHalfScales;
         slots = {table->gateWeights, table->downWeights, table->gateScales, table->downScales,
                  table->gateBlockM, table->gateBlockK, table->downBlockM, table->downBlockK};
-    } else if (weights[2]->dataType == NVFP4_BLOCK_16) {
+    } else if (!requireAlignedFp8 && weights[2]->dataType == NVFP4_BLOCK_16) {
         FastllmMoeNVFP4ExpertTable *table = nullptr;
         if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
         slots = {table->gateWeights, table->downWeights};
@@ -6405,9 +6591,31 @@ bool GetCudaIndexedMoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slot
     return getIndexedSlots(weights, count, slots, exactHalf);
 }
 
+bool GetCudaVectorizedFp8MoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
+    bool exactHalf = false;
+    return getIndexedSlots(weights, count, slots, exactHalf, true);
+}
+
 bool PrepareCudaIndexedMoeWeights(Data **weights, int count) {
     CudaIndexedMoeSlots slots{};
     return GetCudaIndexedMoeSlots(weights, count, slots);
+}
+
+void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
+    if (device < 0) device = FastllmCudaGetDevice();
+    std::lock_guard<std::mutex> guard(fastllmMoeNVFP4ExpertTablesMutex);
+    for (auto it = fastllmMoeNVFP4ExpertTables.begin(); it != fastllmMoeNVFP4ExpertTables.end();) {
+        if (it->first.first != device || !it->second.members.count(weight)) {
+            ++it;
+            continue;
+        }
+        const int previous = FastllmCudaGetDevice();
+        if (previous != device) FastllmCudaSetDevice(device);
+        FastllmCudaFree(it->second.gateWeights);
+        if (it->second.gateOperands) FastllmCudaFree(it->second.gateOperands);
+        if (previous != device) FastllmCudaSetDevice(previous);
+        it = fastllmMoeNVFP4ExpertTables.erase(it);
+    }
 }
 
 void ReleaseCudaIndexedMoeWeights(Data **weights) {
@@ -6421,13 +6629,89 @@ void ReleaseCudaIndexedMoeWeights(Data **weights) {
         FastllmCudaFree(t.gateScales); FastllmCudaFree(t.downScales);
         fastllmMoeFp8ExpertTables.erase(it);
     } else {
-        std::lock_guard<std::mutex> guard(fastllmMoeNVFP4ExpertTablesMutex);
-        auto it = fastllmMoeNVFP4ExpertTables.find(key);
-        if (it == fastllmMoeNVFP4ExpertTables.end()) return;
-        FastllmCudaFree(it->second.gateWeights); FastllmCudaFree(it->second.downWeights);
-        fastllmMoeNVFP4ExpertTables.erase(it);
+        ReleaseCudaNvfp4ExpertTables(weights[2], key.first);
     }
 }
+
+#ifndef USE_ROCM
+void ReleaseCudaPackedNvfp4Slots(const Data &owner) {
+    if (!owner.cudaData) return;
+    const int device = owner.dataDeviceIds.empty() ? GetPointerDeviceId(owner.cudaData) : owner.dataDeviceIds.front();
+    if (device >= 0) ReleaseCudaNvfp4ExpertTables(&owner, device);
+}
+
+bool RunCudaPackedNvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count) {
+    if (input.dataType != FLOAT32 || input.dims.size() != 2 || input.dims[0] != 1 ||
+        !weights || count < 4 || !weights[2] || !weights[3] ||
+        weights[2]->dataType != NVFP4_BLOCK_16_E4M3_PACKED || weights[3]->dims.size() != 2 ||
+        indices.dataType != INT32 || scores.dataType != FLOAT32 || indices.dims.size() != 2 ||
+        indices.dims[0] != 1 || indices.dims != scores.dims || indices.dims[1] <= 0 ||
+        indices.dims[1] > 65535 || input.dataDevice != CUDA || indices.dataDevice != CUDA ||
+        scores.dataDevice != CUDA || !input.cudaData || !indices.cudaData || !scores.cudaData)
+        return false;
+    const int hidden = input.dims[1], inter = weights[3]->dims[1], top = indices.dims[1];
+    FastllmMoeNVFP4ExpertTable *table = nullptr;
+    if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
+    middle.dataType = output.dataType = FLOAT32;
+    middle.dataDevice = output.dataDevice = CUDA;
+    middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
+    middle.Resize({top, inter});
+    output.Resize(input.dims);
+    middle.Allocate(false);
+    output.Allocate(false);
+    auto *x = static_cast<float *>(input.cudaData), *mid = static_cast<float *>(middle.cudaData);
+    auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    LaunchFastllmGemmTypedNVFP4TopKSwigluIndexed<NVFP4_BLOCK_16_E4M3_PACKED>(
+        x, ids, table->gateWeights, mid, top, hidden, inter, table->gatePerRow);
+    LaunchFastllmGemmTypedNVFP4TopKDownReduceIndexed<NVFP4_BLOCK_16_E4M3_PACKED>(
+        mid, ids, table->downWeights, static_cast<float *>(output.cudaData),
+        static_cast<const float *>(scores.cudaData), top, inter, hidden, table->downPerRow);
+    return true;
+}
+
+bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                            Data &middle, Data &output, Data **weights, int count, float sharedScale) {
+    if (input.dataType != FLOAT32 || input.dims.size() != 2 || input.dims[0] != 1 ||
+        !weights || count < 4 || !weights[2] || !weights[3] || weights[2]->dataType != NVFP4_BLOCK_16 ||
+        (weights[0] && sharedScale != 0.f) || weights[3]->dims.size() != 2 ||
+        !input.cudaData || indices.dataDevice != CUDA || scores.dataDevice != CUDA ||
+        indices.dataType != INT32 || scores.dataType != FLOAT32 ||
+        indices.dims.size() != 2 || indices.dims[0] != 1 || indices.dims != scores.dims ||
+        indices.dims[1] > count / 2 - 1 || indices.dims[1] > 65535 ||
+        FastllmCudaRuntimeArch() != 70) return false;
+    return FastllmCudaTypedMergeMOENVFP4Batch1Indexed<float>(input, middle, output, weights, count,
+        static_cast<const int32_t *>(indices.cudaData), static_cast<const float *>(scores.cudaData),
+        indices.dims[1], input.dims[1], weights[3]->dims[1]);
+}
+
+bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count) {
+    const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
+    const int inter = weights[3]->dims[1];
+    if (!input.cudaData || rows <= 0 || top <= 0 || rows > 65535 / top) return false;
+    CudaIndexedMoeSlots slots{};
+    if (!GetCudaIndexedMoeSlots(weights, count, slots)) return false;
+    middle.dataDevice = output.dataDevice = input.dataDevice;
+    middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
+    middle.dataType = output.dataType = FLOAT32;
+    middle.Resize({rows * top, inter});
+    output.Resize(input.dims);
+    middle.Allocate(false);
+    output.Allocate(false);
+    auto *x = static_cast<float *>(input.cudaData), *mid = static_cast<float *>(middle.cudaData);
+    auto *out = static_cast<float *>(output.cudaData);
+    const auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    const auto *mix = static_cast<const float *>(scores.cudaData);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel<float, 64>
+        <<<dim3(inter, rows * top), 64, 0, cudaStreamPerThread>>>(x, ids, slots.gate, slots.gateScales,
+            mid, rows, top, hidden, inter, slots.gateBlockM, slots.gateBlockK);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel<float, 64>
+        <<<dim3(hidden, rows), 64, 0, cudaStreamPerThread>>>(mid, ids, slots.down, slots.downScales,
+            out, mix, rows, top, inter, hidden, slots.downBlockM, slots.downBlockK);
+    return true;
+}
+#endif
 
 // Negative slots belong to a host projection. The masked down launch uses top=1
 // so its output has one row per route, in the same order as the host results.

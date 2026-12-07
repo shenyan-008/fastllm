@@ -30,6 +30,24 @@ __global__ void rankRoutes(const int *ids, int *counts, int *rank, int experts, 
 }
 
 __global__ void prefixCounts(int *counts, int experts) {
+    if (blockDim.x == 32) {
+        const int lane = threadIdx.x;
+        int running = 0;
+        for (int base = 0; base < experts; base += 32) {
+            const int e = base + lane;
+            const int val = e < experts ? counts[e] : 0;
+            int sum = val;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int other = __shfl_up_sync(0xffffffffu, sum, off);
+                if (lane >= off) sum += other;
+            }
+            if (e < experts) counts[e] = running + sum - val;
+            running += __shfl_sync(0xffffffffu, sum, 31);
+        }
+        if (lane == 0) counts[experts] = running;
+        return;
+    }
     int base = 0;
     for (int e = 0; e < experts; ++e) {
         int n = counts[e];
@@ -39,23 +57,44 @@ __global__ void prefixCounts(int *counts, int experts) {
     counts[experts] = base;
 }
 
-__global__ void sortRoutes(const int *ids, const int *offsets, int *ranks, int *sorted, int routes,
-                           const float *scores, float *sortedScores) {
+__global__ void sortRoutes(const int *ids, const int *offsets, const int *ranks, int *sorted, int routes,
+                           const float *scores, float *sortedScores, int *positions) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= routes) return;
     const int pos = offsets[ids[r]] + ranks[r];
     sorted[pos] = r;
-    if (sortedScores) {
-        ranks[r] = pos;
-        sortedScores[pos] = scores[r];
-    }
+    if (positions) positions[r] = pos;
+    if (sortedScores) sortedScores[pos] = scores[r];
 }
 
-__global__ void gather(const float *src, half *dst, const int *order, int top, int width) {
-    const int row = blockIdx.x;
-    const float *input = src + size_t(order[row] / top) * width;
-    for (int i = threadIdx.x; i < width; i += blockDim.x)
-        dst[size_t(row) * width + i] = __float2half(input[i]);
+template<typename T>
+__global__ void gather(const T *input, half *packed, const int *order, int top, int hidden) {
+    const int route = blockIdx.x;
+    const T *src = input + size_t(order[route] / top) * hidden;
+    half *dst = packed + size_t(route) * hidden;
+    if constexpr (std::is_same_v<T, half>) {
+        for (int i = threadIdx.x; i < hidden / 8; i += blockDim.x)
+            reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[i];
+    } else if constexpr (std::is_same_v<T, float>) {
+        if ((hidden & 7) == 0) {
+            const float4 *src4 = reinterpret_cast<const float4 *>(src);
+            uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+            for (int i = threadIdx.x; i < hidden / 8; i += blockDim.x) {
+                const float4 a = __ldg(src4 + i * 2 + 0);
+                const float4 b = __ldg(src4 + i * 2 + 1);
+                union { half2 h2[4]; uint4 u4; } pack;
+                pack.h2[0] = __floats2half2_rn(a.x, a.y);
+                pack.h2[1] = __floats2half2_rn(a.z, a.w);
+                pack.h2[2] = __floats2half2_rn(b.x, b.y);
+                pack.h2[3] = __floats2half2_rn(b.z, b.w);
+                dst4[i] = pack.u4;
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = __float2half_rn(src[i]);
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = __float2half_rn(src[i]);
+    }
 }
 
 template<typename T>
@@ -156,7 +195,7 @@ bool run(const Data &input, Data &output, const Data &ids, const Data &scores, D
     half *halfMiddle = static_cast<half *>(middle.cudaData);
     float *sortedScores = ordered ? reinterpret_cast<float *>(halfMiddle + size_t(routes) * inter) : nullptr;
     sortRoutes<<<(routes+255)/256,256,0,stream>>>(indices, offsets, ranks, sorted, routes,
-                                                static_cast<const float *>(scores.cudaData), sortedScores);
+                                                static_cast<const float *>(scores.cudaData), sortedScores, ordered ? ranks : nullptr);
 
     const bool volta = !fp8 && arch == 70 && hidden % 32 == 0 && inter % 32 == 0 && awq_sm70::Nvfp4Supported();
     const size_t largest = size_t(hidden) * 2 * inter;

@@ -89,28 +89,47 @@ int main(int argc, char **) {
     constexpr size_t bytes=32768;
     void *output=nullptr,*input=nullptr;CHECK(cudaMalloc(&output,bytes));CHECK(cudaMalloc(&input,bytes));
     std::vector<size_t> requests;
+    size_t available = 0;
+    bool owned = false;
     {
+        FastllmCudaGraphPreparation prepare;
         FastllmCudaAllocationRecorder record(&requests);
-        void *scratch=FastllmCudaMalloc(bytes);
+        void *scratch = FastllmBorrowDequantScratch(bytes, &available, &owned);
+        REQUIRE(scratch && owned && available >= bytes);
         CHECK(cudaMemsetAsync(scratch,0x11,bytes,cudaStreamPerThread));
         CHECK(cudaMemcpyAsync(output,scratch,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
-        FastllmCudaFree(scratch);
+        FastllmReleaseDequantScratch(scratch, owned);
     }
     CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     REQUIRE((requests==std::vector<size_t>{bytes}));
     void *occupied=FastllmCudaMalloc(bytes); // Consume the block from eager warmup.
     REQUIRE(FastllmCudaReserveGraphWorkspace(requests));
+    size_t tempBytes = 0;
+    bool ownTemp = false;
+    void *eagerTemp = FastllmBorrowCudaTempBuffer(bytes, &tempBytes, &ownTemp);
+    REQUIRE(eagerTemp && tempBytes >= bytes);
+    FastllmReleaseCudaTempBuffer(eagerTemp, ownTemp);
     REQUIRE(FastllmCudaGraphPrepareCaptureDevice());
     REQUIRE(FastllmCudaGraphMemoryPoolBegin());REQUIRE(FastllmCudaGraphBeginCapture());
     REQUIRE(!FastllmCudaReserveGraphWorkspace(requests));
-    void *scratch=FastllmCudaMalloc(bytes);
+    void *scratch = FastllmBorrowDequantScratch(bytes, &available, &owned);
+    REQUIRE(scratch && owned && available >= bytes);
     CHECK(cudaMemcpyAsync(scratch,input,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
     CHECK(cudaMemcpyAsync(output,scratch,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
-    FastllmCudaFree(scratch);
+    FastllmReleaseDequantScratch(scratch, owned);
+    void *graphTemp = FastllmBorrowCudaTempBuffer(bytes, &tempBytes, &ownTemp);
+    REQUIRE(graphTemp && ownTemp && graphTemp != eagerTemp && tempBytes >= bytes);
+    CHECK(cudaMemcpyAsync(graphTemp, input, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    CHECK(cudaMemcpyAsync(output, graphTemp, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    FastllmReleaseCudaTempBuffer(graphTemp, ownTemp);
     void *graph=nullptr,*exec=nullptr;std::vector<void *> pins;
     REQUIRE(FastllmCudaGraphEndCapture(&graph));REQUIRE(graph);
     REQUIRE(FastllmCudaGraphMemoryPoolEnd(pins));REQUIRE(!pins.empty());
     REQUIRE(FastllmCudaGraphInstantiate(graph,&exec));
+    // Grow the eager scratch after capture and before all eight replays.
+    eagerTemp = FastllmBorrowCudaTempBuffer(4 * bytes, &tempBytes, &ownTemp);
+    REQUIRE(eagerTemp && eagerTemp != scratch && tempBytes >= 4 * bytes);
+    FastllmReleaseCudaTempBuffer(eagerTemp, ownTemp);
     std::vector<unsigned char> host(bytes);
     for(int n=0;n<8;++n) {
         CHECK(cudaMemsetAsync(input,0x2a+n,bytes,cudaStreamPerThread));

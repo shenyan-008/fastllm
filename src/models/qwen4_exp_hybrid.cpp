@@ -7,6 +7,7 @@
 #include "devices/disk/diskdevice.h"
 #include "utils.h"
 #ifdef USE_CUDA
+#include "devices/cuda/qwen4-fusion-backend.h"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
@@ -198,7 +199,7 @@ namespace fastllm {
                 batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
                 (prepared->outputTarget->cudaData == nullptr ||
                  prepared->outputTarget->dataType == DataType::FLOAT32) &&
-                Qwen4PrepareCudaWorkspaceOnCurrentDevice(*prepared->outputTarget, DataType::FLOAT32,
+                qwen4::PrepareOutput(*prepared->outputTarget, DataType::FLOAT32,
                                                          flattened.dims, FastllmCudaGetDevice())) {
                 borrowed.FakeFrom(*prepared->outputTarget, 0);
                 borrowed.Resize(flattened.dims);
@@ -518,9 +519,9 @@ namespace fastllm {
         if (!SupportsKvMem())
             throw std::invalid_argument("Qwen4 KVMem requires the Hybrid execution path");
         if (GetKVCacheInCPU() || deviceMap.empty() || dataType != FLOAT16 ||
-            kvCacheDataType != FLOAT16 || (head_dim != 128 && head_dim != 256) ||
+            (kvCacheDataType != FLOAT16 && kvCacheDataType != FP8_E4M3) || (head_dim != 128 && head_dim != 256) ||
             indexerCompressRatio != 4 || indexerBudget <= 0)
-            throw std::invalid_argument("Qwen4 KVMem requires CUDA FP16 QSA (head_dim 128/256, compression ratio 4)");
+            throw std::invalid_argument("Qwen4 KVMem requires CUDA FP16 QSA with FP16 or E4M3 KV (head_dim 128/256, compression ratio 4)");
         for (const auto &entry : deviceMap) {
             if (entry.first != "cuda" && entry.first.rfind("cuda:", 0) != 0)
                 throw std::invalid_argument("Qwen4 KVMem requires CUDA attention devices");
@@ -536,7 +537,8 @@ namespace fastllm {
         if (!layers) throw std::invalid_argument("Qwen4 KVMem requires full-attention layers");
         ++layers;
         const uint64_t tokens = (uint64_t(config.maxTokens) + Qwen4MtpDraftsPerStep() + 4) / 4 * 4;
-        if (tokens * layers * uint64_t(num_key_value_heads) * head_dim * 4 > config.hostBytes)
+        const auto rowBytes = GetDataBytes(kvCacheDataType, num_key_value_heads, head_dim);
+        if (rowBytes > config.hostBytes / 2 / layers / tokens)
             throw std::invalid_argument("Qwen4 KVMem host budget cannot back target and MTP KV");
     }
 
@@ -560,7 +562,7 @@ namespace fastllm {
         else {
             KvMemConfig storageConfig = kvMemConfig;
             storageConfig.maxTokens += Qwen4MtpDraftsPerStep();
-            storage = std::make_shared<Qwen4KvMem>(storageConfig, key.dataType,
+            storage = std::make_shared<Qwen4KvMem>(storageConfig, kvCacheDataType,
                 heads, head_dim, key.dataDeviceIds.front());
         }
         storage->Attach(pastKey, pastValue, storage);
@@ -617,7 +619,7 @@ namespace fastllm {
         if (batch == 1 && inputIds.dims == std::vector<int>({1, 1}) &&
             !DiskMoeLayerIndices(weights).empty() &&
             !prefill && !threadTpState && threadTpRank < 0 && Qwen4MtpDraftsPerStep() == 0 &&
-            std::getenv("FASTLLM_QWEN4_DUMP_DIR") == nullptr && Qwen4CudaOnlyDeviceMap(deviceMap)) {
+            Qwen4TensorDumpDirectory() == nullptr && Qwen4CudaOnlyDeviceMap(deviceMap)) {
             std::map<int, int> ratios;
             const auto devices = ParseDeviceIds(SelectDeviceFromMap(deviceMap, 1, block_cnt), "cuda", ratios);
             asyncDisk = devices.size() == 1;
@@ -647,6 +649,7 @@ namespace fastllm {
             const int action = frame.BeginLayer(layer);
             if (action == ForwardState::Complete) break;
             if (action == ForwardState::Skip) continue;
+            if (frame.RunAttention(layer) == ForwardState::Complete) break;
             frame.RunExperts(layer);
             frame.PrefetchExperts(layer + 1);
             frame.EndLayer(layer);

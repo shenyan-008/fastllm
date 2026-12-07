@@ -178,11 +178,11 @@ struct FastllmSm120Fp8PingpongConfig {
         KernelSchedule, false, ExactResidual>;
 };
 
-template <typename OutType, bool ExactResidual = false>
+template <typename OutType, bool ExactResidual, int TileRows>
 struct FastllmSm120Fp8SwapABConfig {
     using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedBlockwiseCooperativeSm120;
     using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-    using TileShape = Shape<_128, _32, _128>;
+    using TileShape = Shape<_128, Int<TileRows>, _128>;
     using ClusterShape = Shape<_1, _1, _1>;
     using Gemm = FastllmCutlassFp8BlockwiseGemm<
         OutType, 128, 1, 128, TileShape, ClusterShape, EpilogueSchedule,
@@ -970,8 +970,15 @@ static bool FastllmDispatchCutlassFp8Blockwise(
     // for Qwen3.5's wide projections (for example a 92-token prefill), which
     // is enough to change greedy decoding. Use the deterministic SwapAB path.
     if (batch <= 256) {
+        // Wide projections can fill the device with fewer CTAs and reuse each
+        // weight tile across more rows. Keep narrow and short GEMMs on 32 rows.
+        if (batch >= 192 && outFeatures >= 4096 && inFeatures >= 4096) {
+            using Gemm = typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 64>::Gemm;
+            return FastllmRunCutlassFp8Blockwise<Gemm>(
+                input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
+        }
         using Gemm =
-            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual>::Gemm;
+            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 32>::Gemm;
         return FastllmRunCutlassFp8Blockwise<Gemm>(
             input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
     }
@@ -987,7 +994,7 @@ static bool FastllmDispatchCutlassFp8Blockwise(
 
 static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
     const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
-    fastllm::Data &output, int n, int m, int k, bool exactResidual) {
+    fastllm::Data &output, int n, int m, int k, bool exactResidual, fastllm::Data *second = nullptr) {
 #if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
     (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
     using namespace fastllm_cuda_cutlass_fp8;
@@ -999,8 +1006,9 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         output.dataType != input.dataType ||
         (input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::BFLOAT16) ||
-        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 ||
-                           !bias.dims.empty())) ||
+        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 || !bias.dims.empty() ||
+                           output.dataDevice != fastllm::DataDevice::CUDA || output.cudaData == nullptr ||
+                           output.Count(0) != (uint64_t)n * k)) ||
         (bias.dims.size() > 0 && bias.dataType != fastllm::DataType::FLOAT32)) {
         return false;
     }
@@ -1072,9 +1080,17 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
             ok = cudaGetLastError() == cudaSuccess;
         }
     } else {
+        const int width = second ? output.dims.back() : k;
         ok = FastllmDispatchCutlassFp8Blockwise(
             scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
-            (cutlass::bfloat16_t*)outputData, n, k, m, stream);
+            (cutlass::bfloat16_t*)outputData, n, width, m, stream);
+        if (ok && second) {
+            // The joined weight and its scale plane have the same row-block boundary.
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                scratch->input, cache->weightTN + size_t(width) * m, scratch->inputScales,
+                cache->weightScales + size_t(width / 128) * (m / 128),
+                static_cast<cutlass::bfloat16_t *>(second->cudaData), n, k - width, m, stream);
+        }
         if (ok && bias.dims.size() > 0) {
             int threads = 256;
             int blocks = (int)std::min<size_t>(4096, ((size_t)n * k + threads - 1) / threads);
@@ -1105,6 +1121,17 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128(
     fastllm::Data &output, int n, int m, int k) {
     return FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         input, weight, bias, output, n, m, k, false);
+}
+
+bool FastllmCudaCutlassBf16Fp8Split(const fastllm::Data &input, fastllm::Data &weight,
+                                    fastllm::Data &left, fastllm::Data &right) {
+    if (input.dims.size() != 2 || weight.dims.size() != 2 || left.dims.size() != 2 || right.dims.size() != 2 ||
+        input.dataType != fastllm::BFLOAT16 || left.dataType != input.dataType || right.dataType != input.dataType ||
+        !left.cudaData || !right.cudaData || input.dims[0] != left.dims[0] || input.dims[0] != right.dims[0] ||
+        input.dims[1] != weight.dims[1] || left.dims[1] + right.dims[1] != weight.dims[0] ||
+        left.dims[1] <= 0 || right.dims[1] <= 0 || left.dims[1] % 128 || right.dims[1] % 128) return false;
+    return FastllmCudaCutlassLinearFP8E4M3Block128Impl(
+        input, weight, fastllm::Data(), left, input.dims[0], input.dims[1], weight.dims[0], false, &right);
 }
 
 bool FastllmCudaCutlassLinearFP8E4M3Block128Add(
@@ -1483,8 +1510,9 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
         output.dataType != input.dataType ||
         (input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::BFLOAT16) ||
-        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 ||
-                           !bias.dims.empty())) ||
+        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 || !bias.dims.empty() ||
+                           output.dataDevice != fastllm::DataDevice::CUDA || output.cudaData == nullptr ||
+                           output.Count(0) != (uint64_t)n * k)) ||
         (bias.dims.size() > 0 && bias.dataType != fastllm::DataType::FLOAT32)) {
         return false;
     }

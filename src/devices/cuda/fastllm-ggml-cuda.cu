@@ -2,6 +2,7 @@
 #include "fastllm-cuda-gguf-projections.h"
 #include "fastllm-cuda-gguf-planar.h"
 #include "fastllm-cuda-gguf-linear-add.h"
+#include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "fastllm-gguf-store.cuh"
 //
 // Created by huangyuyang on 8/6/25.
@@ -458,13 +459,20 @@ bool FastllmCudaGGUFSingleExpertProjection(int type, const uint8_t *weights, con
 void FastllmCudaProjectQ8_0(const float *input, const void *weight, float *output, void *scratch,
                             int rows, int columns, int outputs) {
     auto q = static_cast<block_q8_1 *>(scratch);
-    ggml_backend_cuda_context ctx;
-    quantize_row_q8_1_cuda(input, q, columns, rows, 1, columns, GGML_TYPE_Q8_1, cudaStreamPerThread);
-    for (int row = 0; row < rows; row += MMVQ_MAX_BATCH_SIZE) {
+    const size_t blocksPerRow = columns / QK8_1;
+    // The quantizer maps rows to grid.y, which is limited to 65535.
+    for (int first = 0; first < rows; ) {
+        const int count = std::min(rows - first, 65535);
+        quantize_row_q8_1_cuda(input + size_t(first) * columns, q + first * blocksPerRow,
+                               columns, count, 1, columns, GGML_TYPE_Q8_1, cudaStreamPerThread);
+        first += count;
+    }
+    for (int row = 0; row < rows; ) {
         const int n = std::min(rows - row, int(MMVQ_MAX_BATCH_SIZE));
-        ggml_cuda_op_mul_mat_vec_q_impl(ctx, GGML_TYPE_Q8_0, columns, outputs, 1, 0, 0, 0, 0,
-            static_cast<const char *>(weight), reinterpret_cast<const char *>(q + size_t(row) * (columns / QK8_1)),
-            output + size_t(row) * outputs, nullptr, 0, outputs, n, columns, cudaStreamPerThread);
+        mul_mat_vec_q_cuda<GGML_TYPE_Q8_0>(weight, q + row * blocksPerRow,
+            output + size_t(row) * outputs, nullptr, columns, outputs, columns, n, outputs,
+            1, 0, 0, 0, 0, cudaStreamPerThread);
+        row += n;
     }
 }
 
@@ -747,6 +755,8 @@ static bool GgufTryPlanarProjection(const void *input, const void *weight, void 
 static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &weight,
         const fastllm::Data &bias, fastllm::Data &output, int keyHeads, int valueHeads, int headDim) {
     using namespace fastllm;
+    if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED)
+        return FastllmCudaTryCompactNvfp4LinearAdd(input, weight, bias, output, keyHeads, valueHeads, headDim);
     if (!bias.dims.empty() || !GgufSharedProjectionCanRun(input, weight, output)) return false;
     const int m = input.dims.back(), k = weight.dims[0], n = input.Count(0) / m;
     const bool permuted = keyHeads != 0;
@@ -1184,11 +1194,26 @@ static bool GgufSharedInputsValid(const fastllm::Data &input,
     return true;
 }
 
+static bool FastllmGgufQ6KDirectSharedEligible(int rows, int columns, fastllm::Data *const *weights, int count) {
+    constexpr int minRows = 4;
+    constexpr int maxRows = 16;
+    if (rows < minRows || rows > maxRows || (rows >= 8 && (rows % 8) != 0) ||
+        columns < 256 || (columns % 256) != 0 || FastllmCudaRuntimeArch() < 120) {
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || weights[i]->ggmlType != GGML_TYPE_Q6_K || (weights[i]->dims[0] % 16) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
-    if (rows > MMVQ_MAX_BATCH_SIZE)
+    if (rows > MMVQ_MAX_BATCH_SIZE || FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count))
         return FastllmCudaGGUFMMQShared(input, weights, outputs, count);
 #if !defined(USE_ROCM)
     bool planar = input.dataType == fastllm::FLOAT16;
@@ -1230,6 +1255,10 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         const FastllmCudaGGUFProjectionHooks &hooks) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
     const int columns = input.dims.back(), rows = input.Count(0) / columns;
+    if (rows <= MMVQ_MAX_BATCH_SIZE && FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
+        // Let caller fork independent QKV+Conv and Z branches so both hit q6_verify_direct in parallel!
+        return false;
+    }
     if (rows > MMVQ_MAX_BATCH_SIZE) {
         // MMQ bounds scratch by chunking rows and may reorder jobs by layout.
         // Keep that scheduler and notify consumers once all outputs are ready.

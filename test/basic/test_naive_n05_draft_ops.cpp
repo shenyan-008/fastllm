@@ -347,6 +347,8 @@ int main() {
         DirectDraftProbabilities(3, 65537, 65537);
         for (int steps : {1, 3, 5, 7}) FusedBatchSampling(33, 257, steps);
         FusedBatchSampling(65, 16385, 3);
+        FusedBatchSampling(64, 65537, 3);
+        FusedBatchSampling(40, 262145, 1);
         FusedBatchSampling(256, 152576, 3);
         int checks = 0;
         // The unchanged two-row GEMV is an exact oracle for the new one-row
@@ -451,6 +453,22 @@ int main() {
                 Bits(sampling) == expected, "invalid sampling view changed output");
             Require(!FastllmCudaNaiveDraftConcatRows({&x, &y}, 300, {300}, output) &&
                 Bits(output) == expected, "invalid draft context row changed output");
+            ++checks;
+        }
+        {
+            // The second grid starts inside a four-row group. Its address must
+            // retain the group phase and the non-zero starting offset.
+            constexpr int count = 65539, rows = 2 + (count / 4 + 1) * 7;
+            Data x = BF({1, rows, 1}, 37), output;
+            const auto values = Bits(x);
+            std::vector<int> selected(count);
+            std::vector<uint16_t> expected(count);
+            for (int i = 0; i < count; ++i) {
+                selected[i] = 2 + (i / 4) * 7 + i % 4;
+                expected[i] = values[selected[i]];
+            }
+            Require(FastllmCudaNaiveDraftConcatRows({&x}, rows, selected, output) &&
+                Bits(output) == expected, "strided draft rows changed at the CUDA grid boundary");
             ++checks;
         }
         {

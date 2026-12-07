@@ -7,8 +7,10 @@
 
 #include "qwen3_next.h"
 #include "utils/execution_mode.h"
+#include "utils/image_embedding_cache.h"
 #include "devices/disk/diskdevice.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -21,6 +23,12 @@
 #include <vector>
 
 namespace fastllm {
+    namespace qwen4 { struct PrefillL2Policy; }
+    class CudaWorkspace;
+    class Qwen4PageTableBatch;
+    class Qwen4PagedAppendBatch;
+    class QwenDFlashRuntime;
+    struct QwenDFlashSession;
     class CudaChunkedPrefillPipeline;
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
@@ -34,6 +42,8 @@ namespace fastllm {
         ~Qwen4ExpModel() override;
 
         void InitParams() override;
+        void Prepare() override;
+        bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
@@ -94,12 +104,17 @@ namespace fastllm {
                 std::vector<float> *logits, int &outputToken) override;
 
         void WarmUp() override;
+        void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(
                 int layerIndex, bool isKey) const override;
 
         bool TryRestoreHistoryCache(std::vector<int> &inputTokens,
                                     int &cacheLen) override;
+        bool TryRestoreMultimodalHistoryCache(ResponseContext *context) override;
+        bool ManagesPagedKVAdmission() const override;
+        bool CanAdmitResponseContext(const ResponseContext *context) const override;
+        bool TryAdmitResponseContext(ResponseContext *context) override;
         void OnResponseContextCreated(ResponseContext *context) override;
         std::vector<int> ForwardRequests(
                 const Data &inputIds, const std::vector<Data*> &attentionMasks,
@@ -120,6 +135,7 @@ namespace fastllm {
 
     private:
         friend struct Qwen4PrefixCacheTestAccess;
+        friend struct Qwen4MtpSamplingTestAccess;
         friend struct Qwen4GGUFTestAccess;
         struct PrefixSnapshot;
         struct DecodeCudaGraphState;
@@ -128,7 +144,7 @@ namespace fastllm {
         bool UseFullHybridGraph() const;
         DecodeGraphPolicy GpuDecodeGraphPolicy() const;
         DecodeGraphPolicy HybridDecodeGraphPolicy(const Data &hiddenStates, bool mtpTargetGraph);
-        struct PleStagingState;
+        struct PinnedInputStaging;
         struct MtpDraftCudaGraphState;
         struct QsaHostMirrorTransfer;
         struct ServingCache;
@@ -147,6 +163,10 @@ namespace fastllm {
         void ReleaseDecodeServingSlot(std::unique_ptr<DecodeServingSlot> &slot);
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
+        void ClearServingBatchGraphs();
+        bool HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft = false) const;
+        bool HasPendingOutputTokens(const Data *cacheKey) const;
+        void PreCaptureServingGraphs();
         std::vector<std::pair<Data, Data>> &BindDecodeServingCache(
             std::vector<std::pair<Data, Data>> &cache);
         void PublishDecodeServingCache(std::vector<std::pair<Data, Data>> &cache,
@@ -185,13 +205,17 @@ namespace fastllm {
                 const Data *precomputedEmbedding = nullptr);
 
         struct ForwardState;
+        struct ForwardWorkspace;
         struct BatchedRequest;
         struct BatchGraph;
 #ifdef USE_CUDA
+        bool TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests);
         bool PrepareBatchGraph(std::shared_ptr<BatchGraph> &graph,
             const std::vector<ForwardState*> &frames,
             const std::vector<BatchedRequest*> &drafts, const std::vector<Data*> &hidden,
-            int firstLayer = 0, int endLayer = -1);
+            int firstLayer = 0, int endLayer = -1, const Data *packedHidden = nullptr,
+            bool embedTokens = false, bool indirectVerify = false);
+        void SampleIndependentTpBatch(BatchGraph &graph, const std::vector<ForwardState*> &frames);
         void FinishBatchGraph(BatchGraph &graph, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts);
 #endif
@@ -200,14 +224,18 @@ namespace fastllm {
             // Non-owning scheduler cache vector; its lifetime spans Forward.
             std::vector<std::pair<Data, Data>> *cacheOwner = nullptr;
             bool reusableGraphRequest = false;
+            bool causalServingCache = false;
             // Non-owning: the bounded serving pool outlives this request state.
             DecodeServingSlot *servingSlot = nullptr;
             bool decodeGraphsFrozen = false;
             // Keep the model's preallocated pools alive while this request uses them.
             std::shared_ptr<ServingCache> servingCache;
-            std::shared_ptr<PleStagingState> pleStaging;
+            std::shared_ptr<PinnedInputStaging> pleStaging;
             int previousToken1 = -1;
             int previousToken2 = -1;
+            const void *activeDeviceProposalTokens = nullptr;
+            int activeDeviceProposalAnchor = 0;
+            bool deferredPinnedPleAdvance = false;
             std::vector<float> convHistory;
             // PLE's dilated short-convolution state stays on its execution
             // device between forwards.  Two tensors are used as a ping-pong
@@ -239,6 +267,8 @@ namespace fastllm {
             // Token IDs cannot identify image/video embeddings or M-RoPE state.
             // Keep this flag through decode, including direct C++ forwards.
             bool hasMultimodalInput = false;
+            std::vector<ResponseContext::PrefixImage> prefixImages;
+            int mediaEnd = 0;
             std::vector<int> processedTokens;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
@@ -252,6 +282,21 @@ namespace fastllm {
             // hidden state.
             std::shared_ptr<MtpRuntimeState> mtpState;
             bool mtpDisabled = false;
+#ifdef USE_CUDA
+            // Double-buffered per-request GDN rank-one updates so the next
+            // indirect verify graph commits the previous accepted prefix in
+            // registers while writing the current round updates to the other slot.
+            std::vector<Data> deferredLinearUpdates[2];
+            int deferredLinearSlot = 0;
+            int deferredLinearPendingSlot = 0;
+            int deferredLinearCommitted = 0;
+            int deferredLinearDevice = -1;
+#endif
+            std::vector<int> prefillHintTokens;
+            int prefillHintChunkSize = 0;
+            size_t prefillHintCursor = 0;
+            DiskEmbeddingRowReader::Ticket nextChunkPlePrefetch;
+            std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
         };
 
         struct PrefillStageContext {
@@ -280,14 +325,39 @@ namespace fastllm {
                                     std::shared_ptr<PagedCacheManager>>;
             std::vector<Pools> layers;
             Pools mtp;
+            // One lazily created rejection sampler per admitted lane when native MTP
+            // can replay request-independent graphs. Host slots are stable after warmup.
+            std::vector<std::shared_ptr<void>> nativeMtpVerifiers;
+            size_t continuedPrefillBytes = 0;
+            // K/V page tables and the unfinished QSA group, indexed by the
+            // request's fixed recurrent slot. No new device storage on append.
+            std::vector<std::shared_ptr<Data>> pageMetadata;
+            // Partial compressed group at a saved prefix. Its lifetime follows
+            // the physical K page pinned by that prefix (including fork COW).
+            std::vector<std::shared_ptr<Data>> prefixTails;
             // KVMem admits one request. Retain its pinned backing and bounded
             // device allocation after warmup; each new request resets the map.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
-            // One warmup allocation per layer, moved into the first request
-            // that needs it. Mutable QSA history is never shared by requests.
+            // One idle pinned buffer pair per layer, exclusively owned by
+            // its next request. The pool never retains logical history.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
+            std::map<int, std::vector<std::shared_ptr<QsaHostMirrorTransfer>>> qsaHostMirrorExtras;
+            std::mutex qsaHostMirrorMutex;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
+#endif
+            // One request credit per physical GDN slot, shared across TP ranks.
+            std::vector<const ResponseContext *> requestOwners;
+            int verifyLookahead = 0;
         };
         std::shared_ptr<ServingCache> servingCache;
+        bool UsesNativeMtpServingGraphs() const {
+            return servingCache && !servingCache->nativeMtpVerifiers.empty();
+        }
+        ServingCache *RequestAdmissionCache() const;
+        bool HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const;
+        void CommitServingPages(Qwen4PagedAppendBatch &pages);
+        std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
         void PrepareHybridKvMemCache(int layer, const Data &key, int heads,
@@ -297,7 +367,10 @@ namespace fastllm {
                                       ServingCache &reserved) const;
         void FinishHybridKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
-                                 RequestState &state, int appendTokens = 1);
+                                 RequestState &state, int appendTokens = 1, Qwen4PagedAppendBatch *batch = nullptr);
+#ifdef USE_CUDA
+        void RecycleQsaHostMirrors(const Data *key);
+#endif
         std::shared_ptr<QsaHostMirrorTransfer> &GetQsaHostMirror(
                 RequestState &state, int layer);
 
@@ -355,9 +428,13 @@ namespace fastllm {
             Data pleNormalized;
             Data greedyTokenIds;
             Data greedyTokenValues;
+            bool usedDeferredLinearCommit = false;
+            int usedDeferredLinearSlot = 0;
         };
 
+        std::unique_ptr<QwenDFlashRuntime> dflash;
         struct MtpRuntimeState {
+            std::shared_ptr<QwenDFlashSession> dflashSession;
             // Pool ownership must outlive destruction of the KV page references.
             RequestState attentionState;
             Data key;
@@ -382,6 +459,15 @@ namespace fastllm {
             TargetRuntimeCheckpoint targetCheckpoint;
             bool targetCheckpointPrepared = false;
             TargetVerificationCapture targetCapture;
+            struct DiskPlePrefetchBatch {
+                DiskEmbeddingRowReader::Ticket ticket;
+                size_t requests = 0;
+            };
+            std::shared_ptr<DiskPlePrefetchBatch> plePrefetchBatch;
+            std::vector<int> plePrefetchTokens;
+            int plePrefetchP1 = -1;
+            int plePrefetchP2 = -1;
+            size_t plePrefetchSlot = 0;
         };
 
         struct PrefixLayerSnapshot {
@@ -393,12 +479,18 @@ namespace fastllm {
             std::vector<int> firstDeviceIds;
             std::vector<int> secondDeviceIds;
             bool qsaDeviceCache = false;
+            bool pagedIndex = false;
             Data qsaTailKeys;
             Data qsaTailPositions;
             Data qsaBlockKeys;
         };
 
         struct PrefixSnapshot {
+            enum class Priority { Intermediate, PreviousPrompt, LatestPrompt };
+            Priority priority = Priority::Intermediate;
+            Priority PriorityAfterExtension() const {
+                return priority == Priority::LatestPrompt ? Priority::PreviousPrompt : Priority::Intermediate;
+            }
             int cachedLen = 0;
             int requestId = 0;
             long long timestamp = 0;
@@ -411,11 +503,15 @@ namespace fastllm {
             // A TP hit pins the same token boundary on every rank. These
             // references survive rank-local eviction until restore completes.
             std::vector<std::shared_ptr<PrefixSnapshot>> ranks;
+
+            bool MatchesPrefix(const std::vector<int> &input,
+                               const std::vector<ResponseContext::PrefixImage> &images) const;
         };
 
         struct PendingPrefixRestore {
             int cachedLen = 0;
             std::vector<int> tokens;
+            std::vector<ResponseContext::PrefixImage> images;
             std::shared_ptr<PrefixSnapshot> snapshot;
         };
 
@@ -425,6 +521,12 @@ namespace fastllm {
         int hcCount = 4;
         int hcLowRank = 320;
         int linearConvKernel = 4;
+        struct CachedQ8PleTable {
+            std::once_flag initialized;
+            int64_t rowsPerShard = 0;
+            size_t rowBytes = 0;
+            std::vector<const uint8_t *> shardPtrs;
+        } q8PleTable;
         int pleLayer = 1;
         int pleEmbedDim = 2560;
         int pleConvKernel = 4;
@@ -444,6 +546,11 @@ namespace fastllm {
         std::vector<int> mropeSections = {11, 11, 10};
 
         bool visionPrepared = false;
+        std::shared_ptr<CudaWorkspace> visionWorkspace;
+        int visionWorkspaceMaxPatches = 0;
+        bool visionCudaWarmed = false;
+        void WarmVisionCudaWeights(int device);
+        size_t VisionWorkspaceBytes(int patches) const;
         int visionDepth = 0;
         int visionHiddenSize = 0;
         int visionNumHeads = 0;
@@ -455,13 +562,14 @@ namespace fastllm {
         int visionOutHiddenSize = 0;
         int visionNumPositionEmbeddings = 0;
         int visionNumGridPerSide = 0;
+        std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;
         int imageTokenId = -1;
         int videoTokenId = -1;
         std::vector<int> visionDeepstackIndexes;
         std::vector<float> visionImageMean = {0.5f, 0.5f, 0.5f};
         std::vector<float> visionImageStd = {0.5f, 0.5f, 0.5f};
 
-        bool preparedWeights = false;
+        std::atomic<bool> preparedWeights{false};
         bool ggufWeightsRestored = false;
         void RestoreGgufWeights();
         void RestoreGdnOutputWeight(Data &weight, int tpSize);
@@ -469,6 +577,7 @@ namespace fastllm {
         void RunGdnOutputProjection(Data &input, Data &weight, Data &output);
         std::atomic<int> mtpWeightsStatus{-1};
         std::mutex prepareMutex;
+        std::atomic<size_t> peakVerifyBatch{0};
         mutable std::mutex stateMutex;
         mutable std::map<const Data *, RequestState> requestStates;
         mutable std::map<const Data *, std::unique_ptr<DecodeCudaGraphState>>
@@ -480,6 +589,12 @@ namespace fastllm {
         int prefixRequestCounter = 0;
 
         std::vector<uint64_t> pleMultipliers;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void *pinnedPleCtx = nullptr;
+        int pinnedPleDevice = -1;
+        bool pinnedPleTried = false;
+        bool EnsurePinnedPleContext(int device);
+#endif
         std::vector<int64_t> pleHeadVocabSizes;
         std::vector<int64_t> pleHeadOffsets;
         std::vector<bool> linearLayers;
@@ -520,7 +635,8 @@ namespace fastllm {
             const Data *gridThwData,
             bool isVideo,
             Data &features,
-            std::vector<std::vector<int>> &gridThwList);
+            std::vector<std::vector<int>> &gridThwList,
+            const Data *imageKeys = nullptr, int cachedRows = 0, bool warming = false);
         void BuildMultimodalPositionData(
             const Data &inputIds,
             const std::vector<std::vector<int>> &imageGridThwList,
@@ -548,7 +664,8 @@ namespace fastllm {
                                 const std::string &prefix,
                                 Data &mixedInput,
                                 Data *injectionWeights,
-                                const Data *projectionStorage = nullptr);
+                                const Data *projectionStorage = nullptr, Data *prefillResidual = nullptr,
+                                DataType prefillOutputType = FLOAT32);
         void HyperCombine(const Data &hyperInput, const Data &blockOutput,
                           const Data &injectionWeights, Data &output);
         void HyperCombineRMSNorm(const Data &hyperInput,
@@ -559,6 +676,7 @@ namespace fastllm {
                                  Data &normalized,
                                  Data *normalizedStorage = nullptr);
 
+        void AppendPLEDiskRows(int token, int &previous1, int &previous2, std::vector<int32_t> &rows) const;
         int64_t PLEHashRow(const int *shifted, int head) const;
         void RunPLE(const Data &hyperInput, const Data &inputIds,
                     RequestState &state, Data &output,
@@ -568,15 +686,28 @@ namespace fastllm {
         void PreparePLEEmbedding(const Data &hyperInput, const Data &inputIds,
             RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
             const DiskEmbeddingRowReader::Ticket *prefetched);
+        std::vector<float> PLEEmbeddingRows(const Data &inputIds, RequestState &state,
+            const std::vector<int> *tokens, const DiskEmbeddingRowReader::Ticket *prefetched);
+        void ProjectPLEInputs(const std::string &prefix, Data &embedding, const Data &residual,
+                             Data &key, Data &query, Data &value);
         void RunPLEProjection(Data &embedding, const Data &hyperInput,
             RequestState &state, Data &output, Data *normalizedCapture = nullptr,
-            bool stableHistory = false);
+            bool stableHistory = false,
+            Data *overrideHistoryIn = nullptr, Data *overrideHistoryOut = nullptr);
+        void RunPLEFromProjected(Data &keyNormed, Data &queryNormed, Data &value,
+            const Data &hyperInput, RequestState &state, Data &output,
+            Data *normalizedCapture = nullptr, bool stableHistory = false,
+            Data *overrideHistoryIn = nullptr, Data *overrideHistoryOut = nullptr);
         bool TryCommitPLEPrefix(RequestState &state, const Data &normalized,
                                 const std::vector<int> &tokens, int count);
+#ifdef USE_CUDA
+        bool StagePackedPLE(const std::vector<std::array<int,3>> &keys, PinnedInputStaging &staging,
+                            Data &destination, const std::vector<int> &dims, int device, bool overlapUpload = false);
+#endif
         void RunThreadTpPLE(const Data &hyperInput, const Data &inputIds,
                     RequestState &state, Data &output,
                     const std::vector<int> *hostInputTokens,
-                    const DiskEmbeddingRowReader::Ticket *prefetched = nullptr);
+                    const DiskEmbeddingRowReader::Ticket *prefetched, bool packedPrefill);
         void MaterializePLEHostHistory(RequestState &state);
         void BuildQSAMask(int layer, const std::string &attentionPrefix,
                           const Data &input,
@@ -623,7 +754,8 @@ namespace fastllm {
         // preparation never commits a token; graph replay owns all GPU work.
         bool PrepareFullAttentionGraphStorage(int layer, Data &pastKey, Data &pastValue,
             RequestState &requestState, int sequence, int device,
-            TargetVerificationCapture *verificationCapture, std::vector<uint64_t> &signature);
+            TargetVerificationCapture *verificationCapture, std::vector<uint64_t> &signature,
+            Qwen4PageTableBatch *pageTables = nullptr);
         bool RunFullAttentionGraph(int layer, const std::string &attention, const Data &input,
             Data &pastKey, Data &pastValue, RequestState &requestState,
             DecodeCudaGraphState *graphState, int device, int sparseWidth, bool dense,
@@ -638,7 +770,9 @@ namespace fastllm {
         };
         bool RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
-            FullAttentionProjections projections, Data &unprojected, bool projectionsReady = true);
+            FullAttentionProjections projections, Data &unprojected, bool projectionsReady = true,
+            Data *pagedBatchMeta = nullptr,
+            const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
 #endif
         void RunFullAttentionWithPrefix(
                               int stateLayer,
@@ -653,16 +787,30 @@ namespace fastllm {
                               int decodeReserveTokens = 0,
                               const FullAttentionProjections *projections = nullptr,
                               Data *outputProjectionInput = nullptr);
-        void RunLinearAttention(int layer, const Data &input,
-                                Data &pastConv, Data &pastRecurrent,
-                                Data &output,
-                                Data *convInputCapture = nullptr,
-                                Data *alphaCapture = nullptr,
-                                Data *betaCapture = nullptr,
-                                Data *recurrentStateOutput = nullptr,
+        void RunLinearAttention(int layer, const Data &input, Data &pastConv, Data &pastRecurrent,
+                                Data &output, TargetVerificationCapture *capture = nullptr,
+                                bool saveRecurrentState = false,
                                 const LinearAttentionProjections *projections = nullptr,
-                                Data *outputProjectionInput = nullptr,
-                                Data *recurrentUpdates = nullptr);
+                                Data *outputProjectionInput = nullptr);
+        // A row segment borrows the request's state. Device graphs own their
+        // capture storage; eager and verification passes use the same layer math.
+        struct AttentionBatchRow {
+            int start, length;
+            std::vector<std::pair<Data, Data>> &cache;
+            RequestState &state;
+            const Data &mask, &positions;
+            bool compatibleMask;
+            int previous, reserve;
+            TargetVerificationCapture *capture;
+            DecodeCudaGraphState *graph = nullptr;
+            int graphDevice = -1, width = 0;
+        };
+        void RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
+                         bool independentDecode, Data &output,
+                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr);
+        void RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
+                         Data *pagedMeta, Data &output,
+                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
         struct MoEExecutionPlan {
             ExecutionMode backend = ExecutionMode::Cpu;
             int deviceLayer = 0;
@@ -756,6 +904,11 @@ namespace fastllm {
             bool synchronize = true,
             bool captureLinearRecurrent = true,
             bool commitRecurrent = false);
+        void FlushDeferredLinearCommit(RequestState &state,
+                                       std::vector<std::pair<Data, Data>> &pastKeyValues);
+        void FinishTargetVerification(const Data &ids, const Data &positions,
+            const std::vector<int> &tokens, int committed,
+            std::vector<std::pair<Data, Data>> &cache, RequestState &state, bool synchronizeRollback);
         void CommitTargetVerificationPrefix(
             const Data &candidateIds,
             const Data &candidatePositionIds,
@@ -766,23 +919,31 @@ namespace fastllm {
             const TargetRuntimeCheckpoint &checkpoint,
             TargetVerificationCapture &capture,
             bool synchronize = true);
-        std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames);
+#ifdef USE_CUDA
+        void VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
+                                   const std::function<void()> &submitted = {});
+#endif
+        std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames,
+            const std::function<void()> &publishKv);
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
                                         const std::vector<Data*> &hidden,
                                         std::vector<Data> &nextHidden, std::vector<float> &probabilities);
-        void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests);
+        void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
+            const std::function<void()> &publishKv = {});
         bool TryForwardDecodeBatch(const Data &inputIds, const Data &attentionMask,
             const Data &positionIds, std::vector<std::pair<Data, Data>> &cache,
             RequestState &state, const GenerationConfig &config,
             const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits,
             int &token);
         void RunMtpEmbedding(const Data &tokenIds, Data &embeddings);
+        void GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &config, const Data &hidden,
+            const std::vector<int> &tokens, const std::vector<int> &positions);
         void GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests);
-        struct ForwardWorkspace;
         ExecutionMode executionMode = ExecutionMode::Cpu;
         void InitExecutionMode();
-        void PrepareForward(ForwardWorkspace &);
+        void PrepareForward(ForwardWorkspace &, Qwen4PagedAppendBatch *pages = nullptr);
         int BeginForwardLayer(ForwardWorkspace &, int &layer);
+        bool RunForwardAttention(ForwardWorkspace &, int layer);
         void EndForwardLayer(ForwardWorkspace &, int layer);
         std::vector<int> FinishForward(ForwardWorkspace &);
         struct HybridExecutionScope;
@@ -882,19 +1043,23 @@ namespace fastllm {
 
         std::shared_ptr<PrefixSnapshot> FindPrefixSnapshotLocked(
             const std::vector<int> &tokens, int maxCachedLen,
-            int exactLen = -1) const;
+            int exactLen = -1, const std::vector<ResponseContext::PrefixImage> &images = {}) const;
         static std::shared_ptr<PrefixSnapshot> FindCommonPrefixSnapshot(
             const std::vector<Qwen4ExpModel *> &models,
-            const std::vector<int> &tokens, int maxCachedLen);
+            const std::vector<int> &tokens, int maxCachedLen,
+            const std::vector<ResponseContext::PrefixImage> &images = {});
+        bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
+                                   const std::vector<ResponseContext::PrefixImage> &images);
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            const RequestState &state, int &cachedLen) const;
+            const RequestState &state, int &cachedLen, int promptLength = 0) const;
+        void MarkPromptBoundaryLocked(PrefixSnapshot &snapshot);
         void MaybeRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            RequestState &state);
+            RequestState &state, int promptLength = 0);
         bool RestorePrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);

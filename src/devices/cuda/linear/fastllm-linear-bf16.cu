@@ -7,6 +7,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
+#include "devices/cuda/fastllm-cuda-decode-dense.h"
 #include "fastllm-bf16-lt.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-launch.cuh"
@@ -528,29 +529,60 @@ __global__ void DraftMarkovCached(const __nv_bfloat16 *table, const __nv_bfloat1
     const int tile = blockIdx.x, first = tile * MarkovTile;
     auto *entry = cached + size_t(slot) * vocab;
     __shared__ int hit;
+    __shared__ __align__(16) __nv_bfloat16 sOut[MarkovTile];
     if (threadIdx.x == 0) {
         int &tag = tags[slot * tiles + tile];
         hit = tag == token + 1;
         tag = token + 1;
     }
     __syncthreads();
+    const bool vecOut = first + MarkovTile <= vocab && !((uintptr_t(out + first) | uintptr_t(entry + first)) & 15);
     if (hit) {
-        const int i = first + threadIdx.x;
-        if (i < vocab) out[i] = entry[i];
+        if (vecOut) {
+            if (threadIdx.x < 32) {
+                reinterpret_cast<uint4 *>(out + first)[threadIdx.x] =
+                    reinterpret_cast<const uint4 *>(entry + first)[threadIdx.x];
+            }
+        } else {
+            const int i = first + threadIdx.x;
+            if (i < vocab) out[i] = entry[i];
+        }
         return;
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     union_bf16_8 a;
     a.in = *reinterpret_cast<const uint4 *>(table + size_t(token) * 256 + lane * 8);
+    // L2-cached weight loads (reused across sequential Markov draft steps) + coalesced SMEM->global uint4 stores.
     #pragma unroll
-    for (int j = 0; j < MarkovTile; j += 8) {
-        const int i = first + j + warp;
-        if (i < vocab) {
-            union_bf16_8 b;
-            b.in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
-            const float v = SmallKDot(a, b, lane);
-            if (lane == 0) out[i] = entry[i] = __float2bfloat16_rn(v);
+    for (int j = 0; j < MarkovTile; j += 32) {
+        union_bf16_8 b[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = first + j + r * 8 + warp;
+            if (i < vocab) {
+                b[r].in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
+            }
         }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int localIdx = j + r * 8 + warp;
+            const int i = first + localIdx;
+            if (i < vocab) {
+                const float v = SmallKDot(a, b[r], lane);
+                if (lane == 0) sOut[localIdx] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+    __syncthreads();
+    if (vecOut) {
+        if (threadIdx.x < 32) {
+            const uint4 v = reinterpret_cast<const uint4 *>(sOut)[threadIdx.x];
+            reinterpret_cast<uint4 *>(out + first)[threadIdx.x] = v;
+            reinterpret_cast<uint4 *>(entry + first)[threadIdx.x] = v;
+        }
+    } else {
+        const int i = first + threadIdx.x;
+        if (i < vocab) out[i] = entry[i] = sOut[threadIdx.x];
     }
 }
 } // namespace
@@ -579,7 +611,8 @@ std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &tab
     int device;
     if (table.dataType != fastllm::BFLOAT16 || w.dataType != fastllm::BFLOAT16 ||
         !table.cudaData || !w.cudaData || table.dims != w.dims || w.dims.size() != 2 || w.dims[1] != 256 ||
-        w.dims[0] <= 0 || w.dims[0] > 262144 || FastllmCudaRuntimeArch() != 120 ||
+        w.dims[0] <= 0 || w.dims[0] > 262144 ||
+        (FastllmCudaRuntimeArch() != 120 && FastllmCudaRuntimeArch() != 90) ||
         cudaGetDevice(&device) != cudaSuccess || FastllmCudaGraphIsCapturingFast()) return {};
     auto c = std::make_shared<MarkovCache>();
     c->device = device;
@@ -626,7 +659,10 @@ bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Da
     const auto *weights = static_cast<const __nv_bfloat16 *>(weight.cudaData);
     auto *result = static_cast<__nv_bfloat16 *>(output.cudaData);
     const auto *tokens = static_cast<const float *>(ids.cudaData);
-    if (rows >= 65536 && FastllmCudaRuntimeArch() / 10 == 10) {
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows >= 65536 && arch == 90) {
+        FastllmGemvBf16SmallK<8, true><<<(rows - 1) / 32 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
+    } else if (rows >= 65536 && arch / 10 == 10) {
         FastllmGemvBf16SmallK<4, true><<<(rows - 1) / 16 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
     } else {
         FastllmGemvBf16SmallK<1, true><<<(rows - 1) / 8 + 1, 256>>>(embedding, weights, result, nullptr, rows, tokens);
@@ -1263,7 +1299,8 @@ bool IndexerWeightLayout(const fastllm::Data &wq, const fastllm::Data &wk,
             part.strides.size() != 2 || part.strides[0] != kIndexerInput || part.strides[1] != 1 ||
             part.dataDeviceIds != wq.dataDeviceIds) return false;
     }
-    return FastllmCudaRuntimeArch() == 90;
+    const int arch = FastllmCudaRuntimeArch();
+    return arch == 90 || arch == 103;
 }
 
 bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
@@ -1274,12 +1311,119 @@ bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
         weights.cudaData == base + (size_t)kIndexerQK * kIndexerInput * 2;
 }
 
-__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *packed,
-        __nv_bfloat16 *query, __nv_bfloat16 *key, __nv_bfloat16 *scores, int rows) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * kIndexerQKW) return;
-    const int row = i / kIndexerQKW, column = i % kIndexerQKW;
-    StoreIndexerProjection(query, key, scores, row, column, packed[i]);
+__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores, int rows) {
+    // 1 CTA (256 threads) per row; all three segments are 16-byte aligned (2048, 128, 16 BF16s).
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const uint4 *src = reinterpret_cast<const uint4 *>(packed + size_t(row) * kIndexerQKW);
+    reinterpret_cast<uint4 *>(query + size_t(row) * kIndexerQ)[t] = src[t];
+    if (t < kIndexerDim / 8) {
+        reinterpret_cast<uint4 *>(key + size_t(row) * kIndexerDim)[t] = src[kIndexerQ / 8 + t];
+    } else if (t < kIndexerDim / 8 + kIndexerHeads / 8) {
+        const int sIdx = t - kIndexerDim / 8;
+        uint4 v = src[kIndexerQK / 8 + sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+}
+
+__device__ __forceinline__ float IndexerRoundBF16(float x) {
+    return __bfloat162float(__float2bfloat16(x));
+}
+
+// 3-in-1 fused DSA Indexer post-projection: Unpack Q/K/W + bit-exact LayerNorm(K) + bit-exact RoPE(Q).
+// 1 CTA (256 threads = 8 warps) per row. Eliminates 2 extra kernels and 2 global round-trips per DSA layer.
+__global__ void IndexerUnpackKeyNormRopeQ(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores,
+        const float *__restrict__ kNormWeight, const float *__restrict__ kNormBias,
+        const float *__restrict__ positions, float theta, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const __nv_bfloat16 *rowPacked = packed + size_t(row) * kIndexerQKW;
+
+    __shared__ float cosine[32], sine[32];
+    __shared__ float kSum[64], kSq[64];
+    __shared__ float kMean, kDev;
+
+    // Warp 0: RoPE cos/sin (rotaryDim = 64 -> 32 pairs), exact match to RopeToken.
+    if (t < 32) {
+        const float angle = positions[row] * powf(theta, -2.0f * t / 64.0f);
+        cosine[t] = IndexerRoundBF16(cosf(angle));
+        sine[t] = IndexerRoundBF16(sinf(angle));
+    }
+
+    // Threads 0..63: 64-lane LayerNorm(K) reduction, exact match to NormalizeIndexerKey.
+    float kx0 = 0.0f, kx1 = 0.0f;
+    if (t < 64) {
+        const __nv_bfloat16 *kSrc = rowPacked + kIndexerQ;
+        kx0 = __bfloat162float(kSrc[t]);
+        kx1 = __bfloat162float(kSrc[t + 64]);
+        kSum[t] = kx0 + kx1;
+        kSq[t] = kx0 * kx0 + kx1 * kx1;
+    }
+
+    // Threads 128..129: unpack & scale 16 head weights (2 x uint4 = 16 BF16s).
+    if (t == 128 || t == 129) {
+        const int sIdx = t - 128;
+        uint4 v = reinterpret_cast<const uint4 *>(rowPacked + kIndexerQK)[sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+
+    __syncthreads();
+
+    // Exact 64->32->16->8->4->2->1 tree reduction on warp 0.
+    if (t < 32) {
+        float s = kSum[t] + kSum[t + 32];
+        float q = kSq[t] + kSq[t + 32];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, stride);
+            q += __shfl_down_sync(0xffffffffu, q, stride);
+        }
+        if (t == 0) {
+            const float m = s / 128.0f;
+            float dev = q + m * m * 128.0f - 2.0f * m * 128.0f * m;
+            kMean = m;
+            kDev = static_cast<float>(sqrt(dev / 128.0 + 1e-10));
+        }
+    }
+
+    // All 8 warps unpack + RoPE all 16 query heads (2 heads/warp, 128 dims/head) while kMean/kDev broadcast.
+    const float c = cosine[lane], sn = sine[lane];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int head = warp + h * 8;
+        const __nv_bfloat16 *qSrc = rowPacked + head * 128;
+        __nv_bfloat16 *qDst = query + (size_t(row) * kIndexerHeads + head) * 128;
+        const float a = __bfloat162float(qSrc[lane]);
+        const float b = __bfloat162float(qSrc[lane + 32]);
+        qDst[lane] = __float2bfloat16(IndexerRoundBF16(a * c) - IndexerRoundBF16(b * sn));
+        qDst[lane + 32] = __float2bfloat16(IndexerRoundBF16(b * c) + IndexerRoundBF16(a * sn));
+        // Non-rotary tail: 64 BF16s (cols 64..127) = 32 x uint32 (2 BF16s per lane).
+        reinterpret_cast<uint32_t *>(qDst + 64)[lane] = reinterpret_cast<const uint32_t *>(qSrc + 64)[lane];
+    }
+
+    __syncthreads();
+
+    if (t < 64) {
+        __nv_bfloat16 *kDst = key + size_t(row) * kIndexerDim;
+        const float m = kMean, d = kDev;
+        kDst[t] = __float2bfloat16_rn((kx0 - m) / d * kNormWeight[t] + kNormBias[t]);
+        kDst[t + 64] = __float2bfloat16_rn((kx1 - m) / d * kNormWeight[t + 64] + kNormBias[t + 64]);
+    }
 }
 }
 
@@ -1313,9 +1457,8 @@ bool FastllmCudaPackIndexerWeights(fastllm::Data &wq, fastllm::Data &wk, fastllm
     return true;
 }
 
-bool FastllmCudaIndexerProjection(const fastllm::Data &input,
-        const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
-        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
+static bool IndexerProjectionLayout(const fastllm::Data &input, const fastllm::Data &wq,
+        const fastllm::Data &wk, const fastllm::Data &weights) {
     if (input.dataType != fastllm::BFLOAT16 || input.dataDevice != fastllm::DataDevice::CUDA ||
         !input.cudaData || input.dims.empty() || input.dims.back() != kIndexerInput ||
         input.strides.size() != input.dims.size() ||
@@ -1328,16 +1471,143 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         if (input.strides[i] != elements || input.dims[i] <= 0) return false;
         elements *= input.dims[i];
     }
-    const size_t rows = elements / kIndexerInput;
-    // Limit fusion to measured decode batches; larger GEMMs keep the fallback.
-    if (rows == 0 || rows > 256) return false;
+    return true;
+}
+
+static void ProjectIndexerRows(const fastllm::Data &input, const fastllm::Data &wq, size_t rows, void *out,
+                               int width = kIndexerQKW) {
+    const auto *x = (const __nv_bfloat16 *)input.cudaData;
+    const auto *w = (const __nv_bfloat16 *)wq.cudaData;
+    auto handle = getFastllmCublasHandle();
+    if (!fastllm_bf16_lt::Matmul(input.cudaData, wq.cudaData, out, rows, kIndexerInput, width)) {
+        const float alpha = 1.0f, beta = 0.0f;
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, width, rows, kIndexerInput,
+            &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
+            out, CUDA_R_16BF, width, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
+    }
+}
+
+// Match the split-K reduction of the separate Q, K and score projections.
+// The library chooses their algorithms per device. Decline the packed path if
+// they use different partitions, or if that partition does not fit the packed GEMM.
+static bool PlanVerifyIndexer(int rows, fastllm_bf16_lt::State &state, fastllm_bf16_lt::Plan &packed) {
+    namespace lt = fastllm_bf16_lt;
+    lt::SearchResources search;
+    if (!lt::CheckBlas(cublasLtMatmulPreferenceCreate(&search.preference)) ||
+        !lt::CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt::workspaceBytes, sizeof(lt::workspaceBytes))))
+        return false;
+    auto recommend = [&](lt::Plan &plan, int width, cublasLtMatmulHeuristicResult_t &candidate) {
+        const lt::Key key{rows, width, kIndexerInput, 256, 256, 256, CUDA_R_16BF, 0};
+        int count = 0;
+        return lt::MakeLayouts(plan, key) && lt::CheckBlas(cublasLtMatmulAlgoGetHeuristic(state.handle,
+            plan.op, plan.a, plan.b, plan.c, plan.c, search.preference, 1, &candidate, &count)) &&
+            count == 1 && candidate.state == CUBLAS_STATUS_SUCCESS;
+    };
+    uint32_t split = 0, reduction = 0;
+    for (int width : {kIndexerQ, kIndexerDim, kIndexerHeads}) {
+        lt::Plan reference;
+        cublasLtMatmulHeuristicResult_t candidate{};
+        uint32_t parts = 0, scheme = 0;
+        size_t written = 0;
+        if (!recommend(reference, width, candidate) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                &parts, sizeof(parts), &written)) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                &scheme, sizeof(scheme), &written))) return false;
+        if (width != kIndexerQ && (parts != split || scheme != reduction)) return false;
+        split = parts;
+        reduction = scheme;
+    }
+    cublasLtMatmulHeuristicResult_t candidate{}, checked{};
+    if (!recommend(packed, kIndexerQKW, candidate)) return false;
+    packed.algo = candidate.algo;
+    return lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+               &split, sizeof(split))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+               &reduction, sizeof(reduction))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoCheck(state.handle, packed.op, packed.a, packed.b,
+               packed.c, packed.c, &packed.algo, &checked)) &&
+           checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= lt::workspaceBytes;
+}
+
+static bool ProjectWideVerifyIndexer(int rows, const fastllm::Data &input, const fastllm::Data &wq, void *out) {
+    namespace lt = fastllm_bf16_lt;
+    if ((reinterpret_cast<uintptr_t>(input.cudaData) | reinterpret_cast<uintptr_t>(wq.cudaData) |
+         reinterpret_cast<uintptr_t>(out)) & 255) return false;
+    const int device = FastllmCudaGetDevice();
+    cudaStreamCaptureStatus capture;
+    lt::CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    const bool capturing = capture != cudaStreamCaptureStatusNone;
+    auto *state = lt::GetState(device, capturing);
+    if (!state) return false;
+    static thread_local std::map<std::pair<int,int>, std::unique_ptr<lt::Plan>> plans;
+    const auto key = std::make_pair(device, rows);
+    auto it = plans.find(key);
+    if (it == plans.end()) {
+        if (capturing) return false;
+        auto plan = std::make_unique<lt::Plan>();
+        plan->valid = PlanVerifyIndexer(rows, *state, *plan);
+        it = plans.emplace(key, std::move(plan)).first;
+    }
+    const auto &plan = it->second;
+    if (!plan->valid) return false;
+    void *workspace = capturing ? lt::CaptureWorkspace(*state) : state->eager->data;
+    return workspace && lt::Run(*state, *plan, plan->algo, wq.cudaData, input.cudaData, out, workspace);
+}
+
+bool FastllmCudaSm90ProjectVerifyIndexer(const fastllm::Data &input, const fastllm::Data &wq,
+        const fastllm::Data &wk, const fastllm::Data &weights, fastllm::Data &out, bool &planar) {
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const auto rows = input.Count(0) / kIndexerInput;
+    if (rows < 1 || rows > 128) return false;
+    out.dataType = fastllm::BFLOAT16;
+    out.UpdateUnitSize();
+    out.Resize({static_cast<int>(rows), kIndexerQKW});
+    out.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+    out.Allocate(false);
+    planar = false;
+    if (rows <= 2) {
+        // Keep the scalar/two-row reduction used by the unfused indexer.
+        auto kernel = rows == 1 ? FastllmGemvBf16Bf16WarpRows<kIndexerInput, 1>
+                                : FastllmGemvBf16Bf16WarpRows<kIndexerInput, 2>;
+        kernel<<<(kIndexerQKW + 3) / 4, 128>>>(static_cast<const __nv_bfloat16 *>(input.cudaData),
+            static_cast<const __nv_bfloat16 *>(wq.cudaData), static_cast<__nv_bfloat16 *>(out.cudaData),
+            nullptr, kIndexerQKW, nullptr, nullptr);
+    } else if (rows <= 64) {
+        ProjectIndexerRows(input, wq, rows, out.cudaData);
+    } else if (!ProjectWideVerifyIndexer(rows, input, wq, out.cudaData)) {
+        // Incompatible reference split-K plans retain the three GEMMs. The consumer
+        // reads their contiguous planes from the same allocation without a repack.
+        planar = true;
+        auto *dst = static_cast<__nv_bfloat16 *>(out.cudaData);
+        for (const auto *weight : {&wq, &wk, &weights}) {
+            const int width = weight->dims[0];
+            ProjectIndexerRows(input, *weight, rows, dst, width);
+            dst += rows * width;
+        }
+    }
+    return true;
+}
+
+bool FastllmCudaIndexerProjection(const fastllm::Data &input,
+        const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
+        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch,
+        const fastllm::Data *kNormWeight, const fastllm::Data *kNormBias,
+        const fastllm::Data *positions, int rotaryDim, float theta, bool *fusedNormRope) {
+    if (fusedNormRope) *fusedNormRope = false;
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const size_t rows = input.Count(0) / kIndexerInput;
+    // Limit fusion to measured decode/verify batches; larger GEMMs keep the fallback.
+    if (rows == 0 || rows > 1024) return false;
     auto prepare = [&](fastllm::Data &output, int width) {
         auto dims = input.dims;
         dims.back() = width;
         output.dataType = fastllm::BFLOAT16;
         output.Resize(dims);
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
-        output.Allocate();
+        output.Allocate(false);
     };
     prepare(query, kIndexerQ); prepare(key, kIndexerDim); prepare(scores, kIndexerHeads);
     const auto *x = (const __nv_bfloat16 *)input.cudaData;
@@ -1351,16 +1621,28 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         FastllmGemvBf16Bf16WarpRows<kIndexerInput, 2, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
     } else {
         prepare(scratch, kIndexerQKW);
-        auto handle = getFastllmCublasHandle();
-        if (!fastllm_bf16_lt::Matmul(input.cudaData, wq.cudaData, scratch.cudaData, rows, kIndexerInput, kIndexerQKW)) {
-            const float alpha = 1.0f, beta = 0.0f;
-            const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, kIndexerQKW, rows, kIndexerInput,
-                &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
-                scratch.cudaData, CUDA_R_16BF, kIndexerQKW, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
-            if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
+        if (rows <= 64 || rows > 128 || FastllmCudaRuntimeArch() != 103 ||
+            !ProjectWideVerifyIndexer(rows, input, wq, scratch.cudaData))
+            ProjectIndexerRows(input, wq, rows, scratch.cudaData);
+        const bool canFuse = fusedNormRope && kNormWeight && kNormBias && positions &&
+            rotaryDim == 64 && theta > 0.0f &&
+            kNormWeight->dataType == fastllm::FLOAT32 && kNormBias->dataType == fastllm::FLOAT32 &&
+            positions->dataType == fastllm::FLOAT32 &&
+            kNormWeight->dataDevice == fastllm::DataDevice::CUDA && kNormBias->dataDevice == fastllm::DataDevice::CUDA &&
+            positions->dataDevice == fastllm::DataDevice::CUDA &&
+            kNormWeight->cudaData && kNormBias->cudaData && positions->cudaData &&
+            kNormWeight->Count(0) == kIndexerDim && kNormBias->Count(0) == kIndexerDim &&
+            positions->Count(0) >= rows;
+        if (canFuse) {
+            IndexerUnpackKeyNormRopeQ<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s,
+                (const float *)kNormWeight->cudaData, (const float *)kNormBias->cudaData,
+                (const float *)positions->cudaData, theta, static_cast<int>(rows));
+            *fusedNormRope = true;
+        } else {
+            IndexerProjectionUnpack<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s, static_cast<int>(rows));
         }
-        IndexerProjectionUnpack<<<(rows * kIndexerQKW + 255) / 256, 256>>>(
-            (const __nv_bfloat16 *)scratch.cudaData, q, k, s, rows);
     }
     return true;
 }
@@ -1878,6 +2160,160 @@ bool FastllmCudaBFloat16LinearFixedRows(const fastllm::Data &input,
     return true;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+template <int RT, int STAGES>
+__global__ __launch_bounds__(128)
+void FastllmGemmBf16SmallTCKernel(
+        const __nv_bfloat16 * __restrict__ A,
+        const __nv_bfloat16 * __restrict__ W,
+        __nv_bfloat16 * __restrict__ C,
+        int N, int M, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert((RT == 1 || RT == 2 || RT == 4) && STAGES >= 3);
+    constexpr int WARPS = 4;
+    constexpr int K_SUB = 2;
+    constexpr int K_STEP = WARPS * 16 * K_SUB; // 128
+    constexpr int RN = RT * 8;
+    constexpr int RN_SHIFT = (RT == 4) ? 5 : ((RT == 2) ? 4 : 3);
+    constexpr int TILE_ELEMS = 16 * RN;
+    constexpr int INFLIGHT = STAGES - 2;
+    const int tileId = blockIdx.x;
+    const int ctaOut = tileId * 16;
+    if (ctaOut >= K) return;
+
+    union SharedBuf {
+        struct {
+            __align__(16) __nv_bfloat16 sW[STAGES][16][K_STEP];
+            __align__(16) __nv_bfloat16 sA[STAGES][RN][K_STEP];
+        } stage;
+        float sRed[WARPS][16][RN];
+    };
+    __shared__ SharedBuf smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nSteps = M / K_STEP;
+    constexpr int W_VECS = (16 * K_STEP) / 8; // 256
+    constexpr int A_VECS = (RN * K_STEP) / 8;
+    constexpr int VECS_PER_ROW = K_STEP / 8;  // 16
+    auto swz = [](int r, int c) { return c ^ ((r & 7) << 3); };
+
+    auto issue = [&](int stg, int step) {
+        const int kBase = step * K_STEP;
+#pragma unroll
+        for (int idx = tid; idx < W_VECS; idx += 128) {
+            const int r = idx / VECS_PER_ROW;
+            const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
+            if (ctaOut + r < K) {
+                const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[stg][r][cs]));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(W + size_t(ctaOut + r) * M + kBase + c));
+            } else {
+                *reinterpret_cast<int4 *>(&smem.stage.sW[stg][r][cs]) = {0, 0, 0, 0};
+            }
+        }
+#pragma unroll
+        for (int idx = tid; idx < A_VECS; idx += 128) {
+            const int r = idx / VECS_PER_ROW;
+            const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
+            if (r < N) {
+                const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[stg][r][cs]));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(A + size_t(r) * M + kBase + c));
+            } else {
+                *reinterpret_cast<int4 *>(&smem.stage.sA[stg][r][cs]) = {0, 0, 0, 0};
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    const int preload = min(INFLIGHT, nSteps);
+    for (int s = 0; s < preload; ++s) issue(s, s);
+
+    float d0[RT], d1[RT], d2[RT], d3[RT];
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) d0[nt] = d1[nt] = d2[nt] = d3[nt] = 0.f;
+    const int wRow = lane & 15, wCol = ((lane >> 4) & 1) * 8;
+    const int aRow = lane & 7, aCol = ((lane >> 3) & 1) * 8;
+
+    for (int step = 0; step < nSteps; ++step) {
+        const int cur = step % STAGES;
+        if (step + preload < nSteps) {
+            issue((step + preload) % STAGES, step + preload);
+            if constexpr (INFLIGHT == 1) asm volatile("cp.async.wait_group 1;\n");
+            else asm volatile("cp.async.wait_group 2;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sub = 0; sub < K_SUB; ++sub) {
+            const int kOff = (warp * K_SUB + sub) * 16;
+            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
+            uint32_t a0, a1, a2, a3;
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(wAddr));
+#pragma unroll
+            for (int nt = 0; nt < RT; ++nt) {
+                const int ar = nt * 8 + aRow;
+                const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[cur][ar][swz(ar, kOff + aCol)]));
+                uint32_t b0, b1;
+                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                    : "=r"(b0), "=r"(b1) : "r"(aAddr));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0[nt]), "+f"(d1[nt]), "+f"(d2[nt]), "+f"(d3[nt])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) {
+        smem.sRed[warp][g][nt * 8 + t * 2] = d0[nt];
+        smem.sRed[warp][g][nt * 8 + t * 2 + 1] = d1[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2] = d2[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2 + 1] = d3[nt];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int idx = tid; idx < TILE_ELEMS; idx += 128) {
+        const int oc = idx >> RN_SHIFT, r = idx & (RN - 1);
+        if (r < N && ctaOut + oc < K) {
+            float sum = smem.sRed[0][oc][r] + smem.sRed[1][oc][r] +
+                        smem.sRed[2][oc][r] + smem.sRed[3][oc][r];
+            C[size_t(r) * K + ctaOut + oc] = __float2bfloat16_rn(sum);
+        }
+    }
+#endif
+}
+
+static bool TryFastllmCudaBf16SmallTC(
+        const __nv_bfloat16 *A, const __nv_bfloat16 *W, __nv_bfloat16 *C,
+        int n, int m, int k) {
+    if (n < 2 || n > 32 || k < 128 || k > 1024 || (k & 15) != 0 ||
+        m < 512 || (m & 127) != 0 || FastllmCudaRuntimeArch() != 120 ||
+        ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(W)) & 15) != 0) {
+        return false;
+    }
+    const dim3 grid(k / 16);
+    if (n <= 8) {
+        FastllmGemmBf16SmallTCKernel<1, 4><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    } else if (n <= 16) {
+        FastllmGemmBf16SmallTCKernel<2, 4><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    } else {
+        FastllmGemmBf16SmallTCKernel<4, 3><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
 bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     // Temporary weight views have no persistent bias cache. Bias-free
     // projections must not allocate zero buffers, especially during capture.
@@ -1913,10 +2349,17 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         // native GEMV; Lt's split-K launch/reduction overhead dominates here.
         // Wide SM103 heads also benefit from Lt at three through seven rows.
         const int arch = FastllmCudaRuntimeArch();
+        bool handled = false;
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (arch == 90 && bias.dims.empty()) {
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, cudaStreamPerThread);
+        }
+#endif
         const bool useLt = n > 0 && m >= 1024 && k >= 1024 &&
             !(n == 1 && m == 4096 && k <= 2048) && bias.dims.empty() &&
             (arch == 90 || (arch == 103 && n >= 3 && m >= 4096 && k >= 16384));
-        if (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (!handled && (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k))) {
             LaunchFastllmGemmBf16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
         }
     } else if (n == 8 && m > 0 && m <= 256 && m % 8 == 0) {
@@ -1931,8 +2374,22 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         auto fastllmCublasHandle = getFastllmCublasHandle();
         // Small batches use a cached Lt algorithm; unsupported shapes retain
         // GemmEx. Both paths accumulate in FP32 and round to BF16 before bias.
-        if (!FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
-                n, m, k, k, fastllmCublasHandle) &&
+        bool handled = FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
+                n, m, k, k, fastllmCublasHandle);
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (!handled) {
+            cudaStream_t stream = cudaStreamPerThread;
+            cublasGetStream(fastllmCublasHandle, &stream);
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, stream);
+        }
+#endif
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (!handled && bias.dims.empty()) {
+            handled = TryFastllmCudaBf16SmallTC(cudaInput, weightPtr, cudaOutput, n, m, k);
+        }
+#endif
+        if (!handled &&
             !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
             float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t status = cublasGemmEx(fastllmCublasHandle,

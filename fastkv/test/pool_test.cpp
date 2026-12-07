@@ -11,6 +11,14 @@ template<class F> static void Fails(F f) {
 }
 int main() {
     try {
+        // Plan for a replacement while the existing leases are still held.
+        const size_t payload = (2 << 20) + 1;
+        const size_t slot = BufferPool::AllocationBytes(payload);
+        BufferPool windows(3 * slot);
+        auto leases = windows.AcquireBatch({{-1, payload}, {-1, payload}, {-1, payload}});
+        Check(slot == (4 << 20) && leases.back().Size() == payload, "snapshot slot accounting mismatch");
+        Fails([&] { windows.Acquire(payload, -1); });
+
         BufferPool pool(8192);
         Budget budget(8192);
         auto a = pool.Acquire(1024, -1, budget.Reserve(1024));
@@ -136,6 +144,38 @@ int main() {
         Check(((const uint8_t *)reusedPacked[0].Data())[0] == 0x35,
               "pool shutdown invalidated a packed lease");
         reusedPacked.clear();
+
+        // A saturated decode owner must wait for its own direct receive bytes.
+        // Other owners can still admit work, without evicting registered memory.
+        {
+            size_t allocations = 0;
+            constexpr size_t unit = 4096;
+            BufferPool receive(8 * 8 * unit, {}, [&](size_t bytes, int device) {
+                ++allocations;
+                auto storage = std::shared_ptr<uint8_t>(new uint8_t[bytes], std::default_delete<uint8_t[]>());
+                return Buffer::Borrow(storage.get(), bytes, MemoryKind::Cuda, device, storage);
+            });
+            receive.Preallocate({0, 1, 2, 3, 4, 5, 6, 7});
+            for (int turn = 0; turn < 32; ++turn) {
+                const int owner = turn % 8;
+                auto active = receive.Acquire(3 * unit, owner);
+                auto shortTurn = receive.Acquire(5 * unit, owner);
+                const auto id = active.Id();
+                auto inflight = active.Slice(0, unit);
+                active = {};
+                bool busy = false;
+                try { receive.Acquire(unit, owner); }
+                catch (const CapacityBusy &) { busy = true; }
+                Check(busy, "saturated receive owner allowed overlapping storage");
+                auto other = receive.Acquire(unit, (owner + 1) % 8);
+                Check(other.Id() != id && shortTurn.Id() == id, "receive landed on the wrong owner");
+                shortTurn = {};
+                auto retry = receive.Acquire(4 * unit, owner);
+                Check(retry.Id() == id && retry.Offset() >= inflight.Offset() + inflight.Size(),
+                      "retry overwrote a live receive");
+            }
+            Check(allocations == 8, "receive turnover reallocated a warm owner arena");
+        }
 
         // Mixed prompt lengths on two owners reuse physical arenas. Hold a
         // slice across releases, then exercise an export above a fair share.

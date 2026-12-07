@@ -2,7 +2,6 @@
 #include "qwen4_exp.h"
 namespace fastllm {
     struct Qwen4QsaMirrorCompletion;
-    void Qwen4AttentionInput(const Data &input, Data &output, DataType type);
     struct Qwen4ExpModel::QsaHostMirrorTransfer {
 #ifdef USE_CUDA
         ~QsaHostMirrorTransfer();
@@ -17,6 +16,7 @@ namespace fastllm {
                 std::shared_ptr<Qwen4QsaMirrorCompletion> completion;
             };
             std::map<int, Device> devices;
+            std::set<Qwen4QsaMirrorCompletion *> synced;
             ~Batch();
             void Flush();
         };
@@ -28,9 +28,11 @@ namespace fastllm {
 
         void Materialize(std::vector<float> &rawKeys, std::vector<float> &positions);
 
+        bool CanReuse(int maxRows) const { return rowCapacity > 0 && rowCapacity <= maxRows; }
+
         void MarkDeviceSynchronized();
 
-        void Rollback(int rows);
+        void Rollback(int rows, Batch *batch = nullptr);
 
         void Queue(const Data &rawKeys, const Data &positions, int previousRows, int rowCount,
                    int rowWidth, Batch *batch = nullptr);

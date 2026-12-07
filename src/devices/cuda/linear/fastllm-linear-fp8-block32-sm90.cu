@@ -1,6 +1,9 @@
 // Native Hopper W8A8 for row-wise FP8 weights with one FP32 scale per 32 values.
 // Weight bytes/scales are never expanded, requantized or copied into a cache.
 #include "fastllm-cuda.cuh"
+#include "fastllm.h"
+#include "devices/cuda/fastllm-mxfp8-projection.h"
+#include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "fastllm-bf16-lt.cuh"
 #include <cuda.h>
 #include <cuda_fp8.h>
@@ -17,13 +20,20 @@ constexpr int kMaxRows = 4096;
 // Four lanes quantize one K32 group; padded rows are zeroed for swapped GEMM.
 __global__ void QuantizeBlock32(const __nv_bfloat16 *input, __nv_fp8_e4m3 *output,
                               float *scales, int rows, int inner, int paddedRows) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     const int group = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     const int lane = threadIdx.x % 4;
     const int row = group / (inner / 32), col = group % (inner / 32) * 32 + lane * 8;
     if (row >= paddedRows) return;
-    alignas(16) __nv_bfloat16 values[8]{};
-    if (row < rows)
-        *reinterpret_cast<uint4 *>(values) = *reinterpret_cast<const uint4 *>(input + size_t(row) * inner + col);
+    if (row >= rows) {
+        if (lane == 0) scales[size_t(col / 32) * paddedRows + row] = 0.0f;
+        *reinterpret_cast<uint2 *>(output + size_t(row) * inner + col) = make_uint2(0u, 0u);
+        return;
+    }
+    alignas(16) __nv_bfloat16 values[8];
+    *reinterpret_cast<uint4 *>(values) = *reinterpret_cast<const uint4 *>(input + size_t(row) * inner + col);
     float amax = 1.0e-4f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(__bfloat162float(values[i])));
@@ -52,12 +62,14 @@ bool MakeTma(cute::TmaDescriptor &desc, CUtensorMapDataType type, void *ptr,
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-template<int BM, int BN, int Stages, bool Swapped, bool Split>
+template<int BM, int BN, int Stages, bool Swapped, bool Split, bool Packed = false, bool Pdl = false,
+         bool BlockSplit = false>
 struct Projection {
-    static constexpr int Shared = (BM * BN * 2 + 1023) / 1024 * 1024 +
+    static constexpr int TeamBytes = (Swapped ? 0 : (BM * BN * 2 + 1023) / 1024 * 1024) +
         Stages * (BM * 128 + BN * 128 + BM * 16 + BN * 16) + Stages * 16;
+    static constexpr int Shared = BlockSplit ? 2 * ((TeamBytes + 1023) / 1024 * 1024) + BM * BN * sizeof(float) : TeamBytes;
     static auto Kernel() {
-        return deep_gemm::sm90_fp8_gemm_block32_impl<BM, BN, Stages, Swapped, Split, kWorkers>;
+        return deep_gemm::sm90_fp8_gemm_block32_impl<BM, BN, Stages, Swapped, Split, kWorkers, Packed, BlockSplit>;
     }
     static bool Configure() {
         return cudaFuncSetAttribute(Kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, Shared) == cudaSuccess;
@@ -72,21 +84,34 @@ struct Projection {
             return false;
         if constexpr (Swapped) {
             if (!MakeTma(tsa, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sa, inner / 32, channels, inner / 8, 4, BM) ||
-                !MakeTma(tsb, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sb, paddedRows, inner / 32, paddedRows * 4, BN, 4)) return false;
+                !MakeTma(tsb, Packed ? CU_TENSOR_MAP_DATA_TYPE_UINT32 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sb, paddedRows,
+                         inner / (Packed ? 128 : 32), paddedRows * 4, BN, Packed ? 1 : 4)) return false;
             // The small-M epilogue stores directly; use a valid descriptor for its prefetch.
             td = ta;
         } else {
-            if (!MakeTma(tsa, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sa, paddedRows, inner / 32, paddedRows * 4, BM, 4) ||
+            if (!MakeTma(tsa, Packed ? CU_TENSOR_MAP_DATA_TYPE_UINT32 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+                         sa, paddedRows, inner / (Packed ? 128 : 32), paddedRows * 4, BM, Packed ? 1 : 4) ||
                 !MakeTma(tsb, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sb, inner / 32, channels, inner / 8, 4, BN) ||
                 !MakeTma(td, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, out, channels, rows, channels * 2, 64, BM, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
         }
-        void *result = Split ? static_cast<void *>(partial) : static_cast<void *>(out);
+        constexpr bool separateSplit = Split && !Packed && !BlockSplit;
+        void *result = separateSplit ? static_cast<void *>(partial) : static_cast<void *>(out);
         auto kernel = Kernel();
-        kernel<<<dim3(kWorkers, Split ? 2 : 1), 128 + (BM <= 64 ? 128 : 256), Shared, cudaStreamPerThread>>>(
-            result, rows, m, n, inner, ta, tb, td, tsa, tsb);
-        auto error = cudaGetLastError();
+        constexpr int threads = (128 + (BM <= 64 ? 128 : BM == 192 ? 384 : 256)) * (BlockSplit ? 2 : 1);
+        const dim3 grid(kWorkers, separateSplit ? 2 : 1);
+        cudaError_t error;
+        if constexpr (Pdl || !Packed) {
+            cudaLaunchAttribute attribute{};
+            attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attribute.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t config{grid, dim3(threads), Shared, cudaStreamPerThread, &attribute, 1};
+            error = cudaLaunchKernelEx(&config, kernel, result, rows, m, n, inner, ta, tb, td, tsa, tsb);
+        } else {
+            kernel<<<grid, threads, Shared, cudaStreamPerThread>>>(result, rows, m, n, inner, ta, tb, td, tsa, tsb);
+            error = cudaGetLastError();
+        }
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-        if constexpr (Split) {
+        if constexpr (separateSplit) {
             const size_t length = size_t(rows) * channels;
             ReduceSplit<<<(length + 255) / 256, 256, 0, cudaStreamPerThread>>>(partial, out, length);
         }
@@ -98,31 +123,55 @@ struct Projection {
 // SM count. These kernels are valid on all SM90 devices, including H100/H800.
 using Small8 = Projection<256, 8, 6, true, false>;
 using Small16 = Projection<256, 16, 5, true, false>;
+using Wide8 = Projection<192, 8, 6, true, false>;
+using Wide16 = Projection<192, 16, 5, true, false>;
+using Wide32 = Projection<192, 32, 5, true, false>;
+using Wide64 = Projection<192, 64, 5, true, false>;
+using Wide80 = Projection<192, 80, 5, true, false>;
+using Wide96 = Projection<192, 96, 5, true, false>;
 using Split8 = Projection<128, 8, 6, true, true>;
 using Split16 = Projection<128, 16, 6, true, true>;
+using BlockSplit8 = Projection<64, 8, 6, true, true, false, false, true>;
+using BlockSplit16 = Projection<64, 16, 6, true, true, false, false, true>;
+using BlockSplit32 = Projection<64, 32, 5, true, true, false, false, true>;
+using BlockSplit64 = Projection<64, 64, 5, true, true, false, false, true>;
+using BlockSplit80 = Projection<64, 80, 4, true, true, false, false, true>;
+using BlockSplit96 = Projection<64, 96, 4, true, true, false, false, true>;
 using Swapped32 = Projection<128, 32, 6, true, false>;
 using Swapped64 = Projection<128, 64, 4, true, false>;
-using Split32 = Projection<128, 32, 4, true, true>;
-using Split64 = Projection<128, 64, 4, true, true>;
 using Medium32 = Projection<32, 64, 4, false, false>;
 using Medium64 = Projection<64, 64, 4, false, false>;
 using Large = Projection<128, 64, 6, false, false>;
 
 auto SelectProjection(int rows, int inner, int channels, bool splitFits) {
-    const bool canSplit = splitFits && inner >= 2048 && inner % 256 == 0;
+    const bool kEven = inner >= 2048 && inner % 256 == 0;
+    const bool canSplit = splitFits && kEven;
     if (rows <= 16) {
+        if (kEven && channels == 4096)
+            return rows <= 8 ? BlockSplit8::Run : BlockSplit16::Run;
         if (canSplit && channels <= 8192)
             return rows <= 8 ? Split8::Run : Split16::Run;
+        if (channels >= 8192)
+            return rows <= 8 ? Wide8::Run : Wide16::Run;
         return rows <= 8 ? Small8::Run : Small16::Run;
     }
     if (inner >= 2048 && channels >= 4096) {
         // Put the short token dimension on WGMMA N. Narrow, long-K
-        // outputs also benefit from two CTAs working on the same tile.
+        // outputs use in-CTA BlockSplit to avoid global split-K reduction.
+        if (kEven && channels == 4096 && inner >= (rows <= 32 ? 4096 : 8192) && rows <= 128) {
+            if (rows <= 32) return BlockSplit32::Run;
+            if (rows <= 64) return BlockSplit64::Run;
+            if (rows <= 80) return BlockSplit80::Run;
+            if (rows <= 96) return BlockSplit96::Run;
+            return BlockSplit64::Run;
+        }
         if (rows <= 64) {
-            if (canSplit && channels == 4096 && inner >= (rows <= 32 ? 4096 : 8192))
-                return rows <= 32 ? Split32::Run : Split64::Run;
+            if (channels >= 8192)
+                return rows <= 32 ? Wide32::Run : Wide64::Run;
             return Swapped32::Run;
         }
+        if (rows <= 96 && channels >= 8192)
+            return rows <= 80 ? Wide80::Run : Wide96::Run;
         // A second 128-row M tile would be at most half full.
         if (rows > 128 && rows <= 192 && channels >= 8192)
             return Swapped64::Run;
@@ -130,22 +179,133 @@ auto SelectProjection(int rows, int inner, int channels, bool splitFits) {
     return rows <= 32 ? Medium32::Run : rows <= 64 ? Medium64::Run : Large::Run;
 }
 
+using Packed8 = Projection<192, 8, 6, true, false, true>;
+using PackedSplit8 = Projection<64, 8, 6, true, true, true, false, true>;
+using Packed16 = Projection<256, 16, 5, true, false, true>;
+using PackedSplit16 = Projection<64, 16, 6, true, true, true>;
+
 bool PrepareKernels() {
     static thread_local std::map<int, bool> ready;
     const int device = FastllmCudaGetDevice();
     auto found = ready.find(device);
     if (found != ready.end()) return found->second;
     if (FastllmCudaGraphIsCapturingFast()) return false;
-    const bool ok = Small8::Configure() && Small16::Configure() && Split8::Configure() &&
-        Split16::Configure() && Swapped32::Configure() && Swapped64::Configure() &&
-        Split32::Configure() && Split64::Configure() && Medium32::Configure() &&
-        Medium64::Configure() && Large::Configure();
+    const bool ok = Small8::Configure() && Small16::Configure() &&
+        Wide8::Configure() && Wide16::Configure() && Wide32::Configure() &&
+        Wide64::Configure() && Wide80::Configure() && Wide96::Configure() &&
+        Split8::Configure() && Split16::Configure() &&
+        BlockSplit8::Configure() && BlockSplit16::Configure() && BlockSplit32::Configure() &&
+        BlockSplit64::Configure() && BlockSplit80::Configure() && BlockSplit96::Configure() &&
+        Swapped32::Configure() && Swapped64::Configure() &&
+        Medium32::Configure() && Medium64::Configure() && Large::Configure();
     if (!ok) cudaGetLastError();
     ready.emplace(device, ok);
     return ok;
 }
 
+int PackedVerifyRows(const fastllm::Data &w, bool verify) {
+    if (!verify || w.dataType != fastllm::FP8_E4M3 || w.dims.size() != 2 || w.blockM != 32 ||
+        w.blockK != 1 || w.IsRepacked || !w.cudaData || w.dataDevice != fastllm::CUDA ||
+        w.strides.size() != 2 || w.strides[0] != w.dims[1] || w.strides[1] != 1) return 0;
+    const int out = w.dims[0], in = w.dims[1];
+    if (in == 4096 && (out == 13568 || out == 14848)) return 128;
+    return in == 8192 && out == 4096 ? 16 : 0;
+}
+void PreparePackedVerify(fastllm::Data &w) {
+    if (!PackedVerifyRows(w, true)) return;
+    FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(w, *fastllm::GetEmptyData(), w.dims[0]);
+}
+bool PackedVerifyKernelsReady() {
+    static thread_local std::map<int, bool> configured;
+    const int device = FastllmCudaGetDevice();
+    auto it = configured.find(device);
+    if (it == configured.end()) {
+        if (FastllmCudaGraphIsCapturingFast()) return false;
+        const bool ok = Packed8::Configure() && PackedSplit8::Configure() &&
+                        Packed16::Configure() && PackedSplit16::Configure();
+        if (!ok) cudaGetLastError();
+        it = configured.emplace(device, ok).first;
+    }
+    return it->second;
+}
+
+template<class Kernel> bool SwaKernelReady() {
+    static thread_local std::map<int, bool> ready;
+    const int device = FastllmCudaGetDevice();
+    auto it = ready.find(device);
+    if (it == ready.end()) {
+        if (FastllmCudaGraphIsCapturingFast()) return false;
+        it = ready.emplace(device, Kernel::Configure()).first;
+        if (!it->second) cudaGetLastError();
+    }
+    return it->second;
+}
+
+// Three 64-channel warp groups cover one 192-channel SWA QKV tile.
+using SwaQuery32 = Projection<192, 32, 5, true, false, true>;
+
+// Wide tiles keep activations on the M axis and write BF16 with TMA.
+using VerifyProjection128 = Projection<128, 64, 4, false, false, true>;
+template<class Kernel>
+bool RunVerifyProjection(FastllmMxfp8Activation x, const fastllm::Data &w, void *out) {
+    if (!SwaKernelReady<Kernel>()) return false;
+    return Kernel::Run(x.values, w.cudaData, reinterpret_cast<float *>(x.scales),
+        static_cast<float *>(w.extraCudaData[0]), static_cast<__nv_bfloat16 *>(out), nullptr,
+        x.rows, x.width, w.dims[0], x.pitch);
+}
+
+template<bool Pdl> bool ProjectPackedVerify(FastllmMxfp8Activation x, const fastllm::Data &w, void *out) {
+    if (x.rows > PackedVerifyRows(w, true) || x.swizzledRowOffset >= 0 || x.rows < 2 ||
+        !x.Matches(x.rows, w.dims[1]) || w.extraCudaData.empty() || !w.extraCudaData[0]) return false;
+    if (x.rows > 64)
+        return RunVerifyProjection<VerifyProjection128>(x, w, out);
+    if (x.rows > 32) {
+        // Three warp groups cover 192 output channels per tile with up to 64 verification rows.
+        using VerifyQuery64 = Projection<192, 64, 4, true, false, true>;
+        return RunVerifyProjection<VerifyQuery64>(x, w, out);
+    }
+    if (x.rows > 16) {
+        return RunVerifyProjection<SwaQuery32>(x, w, out);
+    }
+    if (!PackedVerifyKernelsReady()) return false;
+    const bool split = w.dims[0] == 4096;
+    const auto run = x.rows > 8
+        ? (split ? Projection<64, 16, 6, true, true, true, Pdl>::Run
+                 : Projection<256, 16, 5, true, false, true, Pdl>::Run)
+        : split ? Projection<64, 8, 6, true, true, true, Pdl, true>::Run
+                : Projection<192, 8, 6, true, false, true, Pdl>::Run;
+    return run(x.values, w.cudaData, reinterpret_cast<float *>(x.scales), static_cast<float *>(w.extraCudaData[0]),
+               static_cast<__nv_bfloat16 *>(out), nullptr, x.rows, x.width, w.dims[0], x.pitch);
+}
+
+// Two warp groups compute opposite K halves and reduce their FP32 fragments in shared memory.
+using SwaOutput32 = Projection<64, 32, 4, true, true, true, false, true>;
+int SwaOutputRows(const fastllm::Data &w, bool verify) {
+    return PackedVerifyRows(w, verify) && w.dims[1] == 8192 ? 128 : 0;
+}
+bool ProjectVerifyOutput(FastllmMxfp8Activation x, const fastllm::Data &w, void *out) {
+    if (!SwaOutputRows(w, true) || (x.rows <= 16 || x.rows > 128) || !x.Matches(x.rows, 8192) || x.swizzledRowOffset >= 0 ||
+        w.extraCudaData.empty() || !w.extraCudaData[0]) return false;
+    if (x.rows > 64)
+        return RunVerifyProjection<VerifyProjection128>(x, w, out);
+    using VerifyOutput64 = Projection<64, 64, 4, true, true, true, false, true>;
+    return x.rows > 32 ? RunVerifyProjection<VerifyOutput64>(x, w, out) : RunVerifyProjection<SwaOutput32>(x, w, out);
+}
 } // namespace
+
+const FastllmMxfp8ProjectionBackend *FastllmCudaSm90SwaOutputProjection() {
+    static const FastllmMxfp8ProjectionBackend backend{PreparePackedVerify, SwaOutputRows, ProjectVerifyOutput};
+    return &backend;
+}
+
+const FastllmMxfp8ProjectionBackend *FastllmCudaSm90PackedVerifyProjection() {
+    static const auto ops = [] {
+        FastllmMxfp8ProjectionBackend backend{PreparePackedVerify, PackedVerifyRows, ProjectPackedVerify<false>};
+        backend.projectPdl = ProjectPackedVerify<true>;
+        return backend;
+    }();
+    return &ops;
+}
 
 // Raw entry shared by the Data dispatcher and numerical/Graph tests. Scales
 // use the same original row-major FP32 layout as the generic fallback.

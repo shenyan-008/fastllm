@@ -1,7 +1,9 @@
 #include <cuda_runtime.h>
 #include "models/qwen3_5.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "executor.h"
+#include "utils/decode_graph.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -130,12 +132,40 @@ struct Fixture : Qwen3_5Model {
         weight["lm_head.weight"].ToDevice(DataDevice::CUDA,{device},true);
         weight[language_prefix+"embed_tokens.weight"].ToDevice(DataDevice::CUDA,{device},true);
         PrepareDFlashWeightsForDevice(device);PrepareDFlashRotary(device);
-        Check(dflashNvfp4ViewWeights.size()==2,"private view count");
-        Check(!dflashNvfp4DraftLmHead.dims.empty(),"private head");
+        if (FastllmCudaRuntimeArch() == 70) {
+            Check(weight["dflash.all_kv.weight"].dataType == DataType::FLOAT16, "FP16 projection view");
+            Check(dflashNvfp4ViewWeights.empty() && dflashNvfp4DraftLmHead.dims.empty(), "unexpected quantized copy");
+        } else {
+            Check(dflashNvfp4ViewWeights.size()==2,"private view count");
+            Check(!dflashNvfp4DraftLmHead.dims.empty(),"private head");
+        }
         Check(weight["lm_head.weight"].dataType==DataType::BFLOAT16,"target head changed");
         Check(weight["dflash.all_kv.weight"].isFake,"original view ownership changed");
     }
-    void SetShape(int checkpoint, int runtime) { dflashCheckpointBlockSize=checkpoint; dflashRuntimeBlockSize=runtime; }
+    bool FullProposalGraph() const {
+        return FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads,
+                                                       dflashCheckpointBlockSize, dflashSlidingWindow);
+    }
+    void WarmDenseHead(int device) {
+        // The dense head tunes cuBLAS with short-lived graphs on first use.
+        // Prime both padded shapes before counting proposal captures and replays.
+        for (int rows : {8, 16}) {
+            Data input, output;
+            Fill(input, DataType::BFLOAT16, {1, rows, embed_dim}, device, 0);
+            RunDFlashLmHead(device, input, weight["lm_head.weight"], *GetEmptyData(), output, false);
+        }
+        Sync();
+    }
+    size_t GraphsPerCall() const {
+        if (FullProposalGraph()) return 1;
+        return FastllmCudaRuntimeArch() == 70 ? 0 : 2 * dflashLayers;
+    }
+    void SetShape(int checkpoint, int runtime) {
+        dflashCheckpointBlockSize = checkpoint;
+        // Only the full proposal captures the active-row mask and selector shape.
+        if (FullProposalGraph() && dflashRuntimeBlockSize != runtime) graphCalls = 0;
+        dflashRuntimeBlockSize = runtime;
+    }
     void CheckRotaryStable(int device) {
         void *pointer=dflashRopeInvFreq.cudaData;
         PrepareDFlashRotary(device);
@@ -146,7 +176,11 @@ struct Fixture : Qwen3_5Model {
     void ResetServing() {ResetCudaServingForKvCacheResize();graphCalls=0;}
     DFlashContext context;
     std::vector<int> Run(int device,int seed,bool graph) {
-        SetCudaGraph(graph);
+        // Volta's graph uses SIMT attention while its generic eager fallback
+        // uses cuBLAS. Execute the same SIMT body eagerly for an exact replay oracle.
+        const bool voltaGraphBody = FastllmCudaRuntimeArch() == 70 && FullProposalGraph();
+        SetCudaGraph(graph || voltaGraphBody);
+        GraphCaptureScope capture(graph || !voltaGraphBody);
         const int positions[]={32,65528,65535,131065,204792,262128};
         context.committedTokens=positions[seed%6];
         if (context.draft->keyValues.empty()) context.draft->keyValues.resize(1);
@@ -158,8 +192,8 @@ struct Fixture : Qwen3_5Model {
         const size_t instantiated = graphTrace.instantiated, launched = graphTrace.launched;
         auto tokens=RunDFlashDraft(device,{device},seed*7%100,config,context);
         Sync();
-        const size_t expectedCaptures = graph && graphCalls == 1 ? 2 * dflashLayers : 0;
-        const size_t expectedLaunches = graph && graphCalls >= 1 ? 2 * dflashLayers : 0;
+        const size_t expectedCaptures = graph && graphCalls == 1 ? GraphsPerCall() : 0;
+        const size_t expectedLaunches = graph && graphCalls >= 1 ? GraphsPerCall() : 0;
         Check(!graphTrace.invalid,"invalid CUDA graph lifecycle");
         Check(graphTrace.instantiated-instantiated==expectedCaptures,
               "draft graph capture count mismatch (unexpected eager fallback or recapture)");
@@ -182,8 +216,9 @@ int main() {
             puts("SKIP: no CUDA device");return 77;
         }
         FastllmCudaSetDevice(0);
-        if (!FastllmCudaMarlinNVFP4Supported(64,512) || !FastllmCudaMarlinNVFP4Supported(512,512)) {
-            puts("SKIP: draft graph fixture requires NVFP4 Marlin kernels");return 77;
+        if (FastllmCudaRuntimeArch() != 70 &&
+                (!FastllmCudaMarlinNVFP4Supported(64,512) || !FastllmCudaMarlinNVFP4Supported(512,512))) {
+            puts("SKIP: draft graph fixture requires SM70 or NVFP4 Marlin kernels");return 77;
         }
         setenv("FASTLLM_DRAFT_QUANT","nvfp4",1);
         setenv("FASTLLM_CUDA_NVFP4_NATIVE_LAYOUT","0",1);
@@ -195,6 +230,13 @@ int main() {
             FastllmCudaSetNcclForceSync(true);
             graphed.PrepareForDevice(device);eager.PrepareForDevice(device);
             FastllmCudaSetNcclForceSync(false);
+            if (FastllmCudaRuntimeArch() == 70) {
+                graphed.WarmDenseHead(device);
+                // Identical codebook values, selected on the host by the reference.
+                for (const char *name : {"dflash.candidate_selector.predecessor_codebook",
+                                         "dflash.candidate_selector.successor_codebook"})
+                    ToDataTypeForceCPU(eager.weight[name], DataType::FLOAT32);
+            }
             int cases=0;
             // Repeating the final shape verifies reset forces fresh capture
             // even when checkpoint/runtime sizes have not changed.
@@ -212,7 +254,7 @@ int main() {
                 const size_t destroyed=graphTrace.destroyed;
                 graphed.ResetServing();eager.ResetServing();
                 Check(!graphTrace.invalid && graphTrace.live.empty(),"reset retained CUDA graph executables");
-                Check(graphTrace.destroyed-destroyed==2,"reset did not destroy prefix and tail graphs");
+                Check(graphTrace.destroyed-destroyed==graphed.GraphsPerCall(),"reset did not destroy draft graphs");
             }
             graphed.ResetServing();eager.ResetServing();
         }
