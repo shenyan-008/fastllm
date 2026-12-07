@@ -6826,6 +6826,87 @@ bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+__global__ __launch_bounds__(64) void FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel(
+    const float * __restrict__ A, const int32_t * __restrict__ indices,
+    uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
+    float * __restrict__ C, int batch, int topk, int k) {
+    const int task = blockIdx.y;
+    const int tok = task / topk;
+    if (tok >= batch) return;
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
+    const int pBase = blockIdx.x * 4;
+    const int p = pBase + hw;
+    const int expert = indices[task];
+    if (expert < 0) {
+        if (p < k && hl == 0) C[static_cast<size_t>(task) * k + p] = 0.0f;
+        return;
+    }
+
+    __shared__ float sA[2048];
+    __shared__ float sSG[16];
+    __shared__ float sSU[16];
+    const float4 *inRow4 = reinterpret_cast<const float4 *>(A + static_cast<size_t>(tok) * 2048);
+    float4 *sA4 = reinterpret_cast<float4 *>(sA);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = tid + i * 64;
+        sA4[idx] = __ldg(inRow4 + idx);
+    }
+    if (tid < 16) {
+        const float *sGate = scalesPtrs[expert] + static_cast<size_t>(pBase >> 7) * 16;
+        const float *sUp   = scalesPtrs[expert] + static_cast<size_t>((pBase + k) >> 7) * 16;
+        sSG[tid] = __ldg(sGate + tid);
+        sSU[tid] = __ldg(sUp + tid);
+    }
+    __syncthreads();
+    if (p >= k) return;
+
+    const uint8_t *wGate = weights[expert] + static_cast<size_t>(p) * 2048;
+    const uint8_t *wUp   = weights[expert] + static_cast<size_t>(p + k) * 2048;
+    float gAcc = 0.0f, uAcc = 0.0f;
+
+    auto accumBlock = [&](uint2 gb, uint2 ub, int off, float sg, float su) {
+        const float4 a0 = *reinterpret_cast<const float4 *>(sA + off);
+        const float4 a1 = *reinterpret_cast<const float4 *>(sA + off + 4);
+        const float2 g0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x & 0xFFFFu)));
+        const float2 g1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x >> 16)));
+        const float2 g2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.y & 0xFFFFu)));
+        const float2 g3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.y >> 16)));
+        const float2 u0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.x & 0xFFFFu)));
+        const float2 u1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.x >> 16)));
+        const float2 u2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y & 0xFFFFu)));
+        const float2 u3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y >> 16)));
+        gAcc += ((a0.x * g0.x + a0.y * g0.y + a0.z * g1.x + a0.w * g1.y) +
+                 (a1.x * g2.x + a1.y * g2.y + a1.z * g3.x + a1.w * g3.y)) * sg;
+        uAcc += ((a0.x * u0.x + a0.y * u0.y + a0.z * u1.x + a0.w * u1.y) +
+                 (a1.x * u2.x + a1.y * u2.y + a1.z * u3.x + a1.w * u3.y)) * su;
+    };
+
+#pragma unroll 2
+    for (int blk = 0; blk < 16; blk += 2) {
+        const int off0 = blk * 128 + hl * 8;
+        const int off1 = (blk + 1) * 128 + hl * 8;
+        const uint2 gb0 = __ldg(reinterpret_cast<const uint2 *>(wGate + off0));
+        const uint2 ub0 = __ldg(reinterpret_cast<const uint2 *>(wUp + off0));
+        const uint2 gb1 = __ldg(reinterpret_cast<const uint2 *>(wGate + off1));
+        const uint2 ub1 = __ldg(reinterpret_cast<const uint2 *>(wUp + off1));
+        accumBlock(gb0, ub0, off0, sSG[blk], sSU[blk]);
+        accumBlock(gb1, ub1, off1, sSG[blk + 1], sSU[blk + 1]);
+    }
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) {
+        gAcc += __shfl_xor_sync(0xffffffffu, gAcc, d);
+        uAcc += __shfl_xor_sync(0xffffffffu, uAcc, d);
+    }
+    if (hl == 0) {
+        const float gate = gAcc * 256.0f;
+        const float up   = uAcc * 256.0f;
+        C[static_cast<size_t>(task) * k + p] = (gate / (1.0f + expf(-gate))) * up;
+    }
+}
+
 __global__ void FastllmSm75SmallBatchTopKSwigluWarpKernelFp32(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
@@ -6918,22 +6999,25 @@ __global__ void FastllmSm75SmallBatchTopKDownReduceWarpKernelFp32(
     }
 }
 
-// Half-warp (16 lanes x uint2 = 8 bytes/lane) + SMEM expert metadata + 4+4 ILP for n=1, topk=8, m=128.
-__global__ void FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel(
+// Half-warp (16 lanes x uint2 = 8 bytes/lane) + SMEM expert metadata + 8-way ILP for any small batch, topk=8, m=128.
+__global__ void FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
     const float * __restrict__ sharedFp32, half * __restrict__ C,
-    const float * __restrict__ scores) {
+    const float * __restrict__ scores, int hidden) {
     __shared__ const uint8_t *sW[8];
     __shared__ float sSc[8];
     const int tid = threadIdx.x;
+    const int tok = blockIdx.y;
+    const int taskBase = tok * 8;
     const int colBase = blockIdx.x * 8;
     const int sRowOff = colBase >> 7;
     if (tid < 8) {
-        const int e = indices[tid];
+        const int task = taskBase + tid;
+        const int e = indices[task];
         if (e >= 0) {
             sW[tid] = weights[e] + static_cast<size_t>(colBase) * 128;
-            sSc[tid] = __ldg(&scalesPtrs[e][sRowOff]) * (scores ? __ldg(&scores[tid]) : 1.0f) * 256.0f;
+            sSc[tid] = __ldg(&scalesPtrs[e][sRowOff]) * (scores ? __ldg(&scores[task]) : 1.0f) * 256.0f;
         } else {
             sW[tid] = nullptr;
             sSc[tid] = 0.0f;
@@ -6950,9 +7034,10 @@ __global__ void FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel(
     };
     const uint2 wb0 = ldW(0), wb1 = ldW(1), wb2 = ldW(2), wb3 = ldW(3);
     const uint2 wb4 = ldW(4), wb5 = ldW(5), wb6 = ldW(6), wb7 = ldW(7);
+    const float *aBase = A + static_cast<size_t>(taskBase) * 128 + off;
     auto dot8 = [&](uint2 wb, int s) -> float {
         if (!sW[s]) return 0.0f;
-        const float *ap = A + s * 128 + off;
+        const float *ap = aBase + s * 128;
         const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
         const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
         const float2 w0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.x & 0xFFFFu)));
@@ -6969,7 +7054,8 @@ __global__ void FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel(
         total += __shfl_xor_sync(0xffffffffu, total, d);
     }
     if (hl == 0) {
-        C[col] = __float2half_rn(total + __ldg(&sharedFp32[col]));
+        const size_t outIdx = static_cast<size_t>(tok) * hidden + col;
+        C[outIdx] = __float2half_rn(total + __ldg(&sharedFp32[outIdx]));
     }
 }
 
@@ -7057,24 +7143,33 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
     output.Resize(input.dims);
     middle.Allocate(false);
     output.Allocate(false);
-    FastllmSm75SmallBatchTopKSwigluWarpKernelFp32
-        <<<dim3(inter / 4, rows * top), 128, 0, cudaStreamPerThread>>>(
-            static_cast<const float *>(input.cudaData),
-            static_cast<const int32_t *>(indices.cudaData),
-            slots.gate, slots.gateScales,
-            static_cast<float *>(middle.cudaData), rows, top, hidden, inter);
+    if (hidden == 2048 && (uintptr_t(input.cudaData) & 15) == 0) {
+        FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel
+            <<<dim3(inter / 4, rows * top), 64, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(input.cudaData),
+                static_cast<const int32_t *>(indices.cudaData),
+                slots.gate, slots.gateScales,
+                static_cast<float *>(middle.cudaData), rows, top, inter);
+    } else {
+        FastllmSm75SmallBatchTopKSwigluWarpKernelFp32
+            <<<dim3(inter / 4, rows * top), 128, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(input.cudaData),
+                static_cast<const int32_t *>(indices.cudaData),
+                slots.gate, slots.gateScales,
+                static_cast<float *>(middle.cudaData), rows, top, hidden, inter);
+    }
     if (parallelLayer >= 0) {
         FastllmCudaGraphMarkParallelJoin(parallelLayer);
     }
-    if (rows == 1 && top == 8 && inter == 128 && (hidden % 8) == 0) {
-        FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel
-            <<<hidden / 8, 128, 0, cudaStreamPerThread>>>(
+    if (top == 8 && inter == 128 && (hidden % 8) == 0) {
+        FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel
+            <<<dim3(hidden / 8, rows), 128, 0, cudaStreamPerThread>>>(
                 static_cast<const float *>(middle.cudaData),
                 static_cast<const int32_t *>(indices.cudaData),
                 slots.down, slots.downScales,
                 static_cast<const float *>(sharedFp32.cudaData),
                 static_cast<half *>(output.cudaData),
-                static_cast<const float *>(scores.cudaData));
+                static_cast<const float *>(scores.cudaData), hidden);
     } else {
         FastllmSm75SmallBatchTopKDownReduceAddSharedFp16WarpKernel
             <<<dim3(hidden / 4, rows), 128, 0, cudaStreamPerThread>>>(
@@ -7125,9 +7220,15 @@ bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data
                    rows, top, hidden, inter);
             fflush(stdout);
         }
-        FastllmSm75SmallBatchTopKSwigluWarpKernelFp32
-            <<<dim3(inter / 4, rows * top), 128, 0, cudaStreamPerThread>>>(
-                x, ids, slots.gate, slots.gateScales, mid, rows, top, hidden, inter);
+        if (hidden == 2048 && (uintptr_t(x) & 15) == 0) {
+            FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel
+                <<<dim3(inter / 4, rows * top), 64, 0, cudaStreamPerThread>>>(
+                    x, ids, slots.gate, slots.gateScales, mid, rows, top, inter);
+        } else {
+            FastllmSm75SmallBatchTopKSwigluWarpKernelFp32
+                <<<dim3(inter / 4, rows * top), 128, 0, cudaStreamPerThread>>>(
+                    x, ids, slots.gate, slots.gateScales, mid, rows, top, hidden, inter);
+        }
         FastllmSm75SmallBatchTopKDownReduceWarpKernelFp32
             <<<dim3(hidden / 4, rows), 128, 0, cudaStreamPerThread>>>(
                 mid, ids, slots.down, slots.downScales, out, mix, rows, top, inter, hidden);

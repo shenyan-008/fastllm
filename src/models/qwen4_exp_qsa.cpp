@@ -244,29 +244,38 @@ namespace fastllm {
         const int queryColumns =
             this->indexerHeads * this->indexerHeadDim;
         Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-        bool prepared = false;
-        if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
-            Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
-            prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
-                this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
-                this->rms_norm_eps, this->rope_base, query, currentRawKeys);
-        }
-        if (!prepared)
-#endif
-        {
-            Split(projected, -1, 0, queryColumns, query);
+        if (skipSelection) {
             Split(projected, -1, queryColumns,
                   queryColumns +
                       this->indexerKvHeads * this->indexerHeadDim,
                   currentRawKeys);
-            query.Reshape({batch, sequence, this->indexerHeads,
-                           this->indexerHeadDim});
             currentRawKeys.Reshape(
                 {batch, sequence, this->indexerHeadDim});
-            RMSNorm(query, indexNorm,
-                    this->rms_norm_eps, query);
-            ApplyTextRotary(query, positionIds);
+        } else {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            bool prepared = false;
+            if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
+                Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
+                prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
+                    this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                    this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+            }
+            if (!prepared)
+#endif
+            {
+                Split(projected, -1, 0, queryColumns, query);
+                Split(projected, -1, queryColumns,
+                      queryColumns +
+                          this->indexerKvHeads * this->indexerHeadDim,
+                      currentRawKeys);
+                query.Reshape({batch, sequence, this->indexerHeads,
+                               this->indexerHeadDim});
+                currentRawKeys.Reshape(
+                    {batch, sequence, this->indexerHeadDim});
+                RMSNorm(query, indexNorm,
+                        this->rms_norm_eps, query);
+                ApplyTextRotary(query, positionIds);
+            }
         }
 
         qsaIndices = Data();
@@ -393,7 +402,7 @@ namespace fastllm {
         const int axes = paged && state.hasMultimodalInput ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
-            query.dataDevice == DataDevice::CUDA &&
+            (skipSelection || query.dataDevice == DataDevice::CUDA) &&
             currentRawKeys.dataDevice == DataDevice::CUDA &&
             positionIds.dataDevice == DataDevice::CUDA &&
             (paged || (!(previousLength > 0 &&
@@ -1444,6 +1453,9 @@ namespace fastllm {
             qGate.CopyFrom(*projections->queryGate);
             key.CopyFrom(*projections->key);
             value.CopyFrom(*projections->value);
+        } else if (skipOutput) {
+            Linear(typedInput, this->weight[attention + "k_proj.weight"], Data(), key);
+            Linear(typedInput, this->weight[attention + "v_proj.weight"], Data(), value);
         } else {
             FullAttentionProjections prepared{&qGate, &key, &value};
             ProjectFullAttention(attention, typedInput, prepared);
@@ -1490,17 +1502,18 @@ namespace fastllm {
             pastKey.ToDevice(DataDevice::CUDA, key.dataDeviceIds, previousLength > 0);
             pastValue.ToDevice(DataDevice::CUDA, value.dataDeviceIds, previousLength > 0);
         }
-        if (!GetKVCacheInCPU() && qGate.dataDevice == DataDevice::CUDA) {
-            Qwen4CudaDeviceGuard deviceGuard(qGate.dataDeviceIds);
+        if (!GetKVCacheInCPU() && (skipOutput ? key.dataDevice == DataDevice::CUDA : qGate.dataDevice == DataDevice::CUDA)) {
+            const auto &devIds = skipOutput ? key.dataDeviceIds : qGate.dataDeviceIds;
+            Qwen4CudaDeviceGuard deviceGuard(devIds);
             Data &qNorm = this->weight[attention + "q_norm.weight"];
             Data &kNorm = this->weight[attention + "k_norm.weight"];
-            qNorm.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
-            kNorm.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
+            if (!qGate.dims.empty()) qNorm.ToDevice(DataDevice::CUDA, devIds);
+            kNorm.ToDevice(DataDevice::CUDA, devIds);
             const Data *positions = &positionIds;
             Data cudaPositions;
             if (positionIds.dataDevice != DataDevice::CUDA) {
                 cudaPositions.CopyFrom(positionIds);
-                cudaPositions.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
+                cudaPositions.ToDevice(DataDevice::CUDA, devIds);
                 positions = &cudaPositions;
             }
             fusedPrepared = FastllmCudaQwen4AttentionPrepare(
@@ -1512,25 +1525,35 @@ namespace fastllm {
 #endif
         bool appendedWithStridedCudaCache = fusedPrepared;
         if (!fusedPrepared) {
-            qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
-            Split(qGate, -1, 0, this->head_dim, query);
-            Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
-            gate.Reshape({batch, sequence, -1});
+            if (!qGate.dims.empty()) {
+                qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
+                Split(qGate, -1, 0, this->head_dim, query);
+                Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
+                gate.Reshape({batch, sequence, -1});
+            }
 
             key.Reshape({batch, sequence, -1, this->head_dim});
             value.Reshape({batch, sequence, -1, this->head_dim});
 
-            RMSNorm(query, this->weight[attention + "q_norm.weight"],
-                    this->rms_norm_eps, query);
+            if (!qGate.dims.empty()) {
+                RMSNorm(query, this->weight[attention + "q_norm.weight"],
+                        this->rms_norm_eps, query);
+            }
             RMSNorm(key, this->weight[attention + "k_norm.weight"],
                     this->rms_norm_eps, key);
-            ApplyTextRotary(query, positionIds);
+            if (!qGate.dims.empty()) {
+                ApplyTextRotary(query, positionIds);
+            }
             ApplyTextRotary(key, positionIds);
 
-            PermuteSelf(query, {0, 2, 1, 3});
+            if (!qGate.dims.empty()) {
+                PermuteSelf(query, {0, 2, 1, 3});
+            }
             PermuteSelf(key, {0, 2, 1, 3});
             PermuteSelf(value, {0, 2, 1, 3});
-            query.Reshape({-1, sequence, this->head_dim});
+            if (!qGate.dims.empty()) {
+                query.Reshape({-1, sequence, this->head_dim});
+            }
             key.Reshape({-1, sequence, this->head_dim});
             value.Reshape({-1, sequence, this->head_dim});
 

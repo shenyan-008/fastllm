@@ -38,22 +38,21 @@ void FastllmQwen4HyperMixGeneralDecodeKernel(
     }
 #endif
 
-    for (int i = lane * 8; i < rank; i += 256) {
-        if (((uintptr_t(lowRank) | uintptr_t(weight)) & 15) != 0) {
+    const bool aligned = (((uintptr_t(lowRank) | uintptr_t(weight)) & 15) == 0) && ((rank & 7) == 0);
+    if (!aligned) {
+        for (int i = lane * 8; i < rank; i += 256) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
+                if (i + j >= rank) break;
                 const float x = lowRank[i + j];
                 sum0 = fmaf(x, __half2float(w0[i+j]), sum0);
                 sum1 = fmaf(x, __half2float(w1[i+j]), sum1);
                 sum2 = fmaf(x, __half2float(w2[i+j]), sum2);
                 sum3 = fmaf(x, __half2float(w3[i+j]), sum3);
             }
-            continue;
         }
-        const float4 a0 = *reinterpret_cast<const float4 *>(lowRank + i);
-        const float4 a1 = *reinterpret_cast<const float4 *>(lowRank + i + 4);
-        auto dot8 = [&](const half * __restrict__ wp, float acc) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(wp + i));
+    } else {
+        auto accRaw = [](const float4 &a0, const float4 &a1, const uint4 &raw, float acc) {
             const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
             const float2 b0 = __half22float2(h2[0]);
             const float2 b1 = __half22float2(h2[1]);
@@ -69,10 +68,18 @@ void FastllmQwen4HyperMixGeneralDecodeKernel(
             acc = fmaf(a1.w, b3.y, acc);
             return acc;
         };
-        sum0 = dot8(w0, sum0);
-        sum1 = dot8(w1, sum1);
-        sum2 = dot8(w2, sum2);
-        sum3 = dot8(w3, sum3);
+        for (int i = lane * 8; i < rank; i += 256) {
+            const float4 a0 = __ldg(reinterpret_cast<const float4 *>(lowRank + i));
+            const float4 a1 = __ldg(reinterpret_cast<const float4 *>(lowRank + i + 4));
+            const uint4 raw0 = __ldg(reinterpret_cast<const uint4 *>(w0 + i));
+            const uint4 raw1 = __ldg(reinterpret_cast<const uint4 *>(w1 + i));
+            const uint4 raw2 = __ldg(reinterpret_cast<const uint4 *>(w2 + i));
+            const uint4 raw3 = __ldg(reinterpret_cast<const uint4 *>(w3 + i));
+            sum0 = accRaw(a0, a1, raw0, sum0);
+            sum1 = accRaw(a0, a1, raw1, sum1);
+            sum2 = accRaw(a0, a1, raw2, sum2);
+            sum3 = accRaw(a0, a1, raw3, sum3);
+        }
     }
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) {
@@ -150,41 +157,69 @@ void FastllmGemvFp32Fp16HyperProjectCpAsyncKernel(
     }
 
     float sum = 0.0f;
+    if constexpr (!PDL) {
+        uint4 rawBuf[4];
+        float4 a0Buf[4], a1Buf[4];
+        bool valid[4];
 #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int i = (it * THREADS + threadIdx.x) * 8;
-        if (i < m) {
-            float4 a0, a1;
-            if constexpr (PDL) {
+        for (int it = 0; it < 4; ++it) {
+            const int i = (it * THREADS + threadIdx.x) * 8;
+            valid[it] = (i < m);
+            if (valid[it]) {
+                rawBuf[it] = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                a0Buf[it] = __ldg(reinterpret_cast<const float4 *>(A + i));
+                a1Buf[it] = __ldg(reinterpret_cast<const float4 *>(A + i + 4));
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            if (valid[it]) {
+                const half2 *h2 = reinterpret_cast<const half2 *>(&rawBuf[it]);
+                const float2 b0 = __half22float2(h2[0]);
+                const float2 b1 = __half22float2(h2[1]);
+                const float2 b2 = __half22float2(h2[2]);
+                const float2 b3 = __half22float2(h2[3]);
+                sum = fmaf(a0Buf[it].x, b0.x, sum);
+                sum = fmaf(a0Buf[it].y, b0.y, sum);
+                sum = fmaf(a0Buf[it].z, b1.x, sum);
+                sum = fmaf(a0Buf[it].w, b1.y, sum);
+                sum = fmaf(a1Buf[it].x, b2.x, sum);
+                sum = fmaf(a1Buf[it].y, b2.y, sum);
+                sum = fmaf(a1Buf[it].z, b3.x, sum);
+                sum = fmaf(a1Buf[it].w, b3.y, sum);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = (it * THREADS + threadIdx.x) * 8;
+            if (i < m) {
+                float4 a0, a1;
                 asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];\n"
                              : "=f"(a0.x), "=f"(a0.y), "=f"(a0.z), "=f"(a0.w)
                              : "l"(A + i) : "memory");
                 asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];\n"
                              : "=f"(a1.x), "=f"(a1.y), "=f"(a1.z), "=f"(a1.w)
                              : "l"(A + i + 4) : "memory");
-            } else {
-                a0 = *reinterpret_cast<const float4 *>(A + i);
-                a1 = *reinterpret_cast<const float4 *>(A + i + 4);
-            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            const uint4 raw = PDL ? smemW[it * THREADS + threadIdx.x]
-                                  : __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                const uint4 raw = smemW[it * THREADS + threadIdx.x];
 #else
-            const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
 #endif
-            const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
-            const float2 b0 = __half22float2(h2[0]);
-            const float2 b1 = __half22float2(h2[1]);
-            const float2 b2 = __half22float2(h2[2]);
-            const float2 b3 = __half22float2(h2[3]);
-            sum = fmaf(a0.x, b0.x, sum);
-            sum = fmaf(a0.y, b0.y, sum);
-            sum = fmaf(a0.z, b1.x, sum);
-            sum = fmaf(a0.w, b1.y, sum);
-            sum = fmaf(a1.x, b2.x, sum);
-            sum = fmaf(a1.y, b2.y, sum);
-            sum = fmaf(a1.z, b3.x, sum);
-            sum = fmaf(a1.w, b3.y, sum);
+                const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
+                const float2 b0 = __half22float2(h2[0]);
+                const float2 b1 = __half22float2(h2[1]);
+                const float2 b2 = __half22float2(h2[2]);
+                const float2 b3 = __half22float2(h2[3]);
+                sum = fmaf(a0.x, b0.x, sum);
+                sum = fmaf(a0.y, b0.y, sum);
+                sum = fmaf(a0.z, b1.x, sum);
+                sum = fmaf(a0.w, b1.y, sum);
+                sum = fmaf(a1.x, b2.x, sum);
+                sum = fmaf(a1.y, b2.y, sum);
+                sum = fmaf(a1.z, b3.x, sum);
+                sum = fmaf(a1.w, b3.y, sum);
+            }
         }
     }
 

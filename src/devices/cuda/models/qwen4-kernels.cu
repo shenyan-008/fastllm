@@ -7138,55 +7138,66 @@ bool FastllmCudaQwen4AttentionPrepare(
         int headDim, int rotaryDim, int sectionH, int sectionW,
         float eps, float ropeTheta, int previousLength) {
     const int device = FastllmCudaGetDevice();
+    const bool kvOnly = qGate.dims.empty();
     if (headDim <= 0 || headDim >= 512 || headDim % 4 ||
         rotaryDim <= 0 || rotaryDim > headDim || rotaryDim % 2 ||
         !std::isfinite(eps) || eps <= 0 || !std::isfinite(ropeTheta) || ropeTheta <= 0 ||
-        !Qwen4CudaActivationType(qGate.dataType) ||
-        qGate.dims.size() != 3 || key.dims.size() != 3 ||
-        key.dataType != qGate.dataType || value.dataType != qGate.dataType ||
-        value.dims != key.dims || qGate.dims[0] != key.dims[0] ||
-        qGate.dims[1] != key.dims[1] || qGate.dims[0] <= 0 || qGate.dims[1] <= 0 ||
-        qGate.dims[2] <= 0 || qGate.dims[2] % (headDim * 2) ||
+        !Qwen4CudaActivationType(key.dataType) ||
+        key.dims.size() != 3 || value.dataType != key.dataType ||
+        value.dims != key.dims || key.dims[0] <= 0 || key.dims[1] <= 0 ||
         key.dims[2] <= 0 || key.dims[2] % headDim ||
-        qNorm.dataType != fastllm::DataType::FLOAT32 || kNorm.dataType != qNorm.dataType ||
-        qNorm.dims != std::vector<int>({headDim}) || kNorm.dims != qNorm.dims ||
+        kNorm.dataType != fastllm::DataType::FLOAT32 ||
+        kNorm.dims != std::vector<int>({headDim}) ||
         positions.dataType != fastllm::DataType::FLOAT32 || positions.dims.size() != 2) {
         return false;
     }
-    const int batch = qGate.dims[0], sequence = qGate.dims[1];
-    const int qHeads = qGate.dims[2] / (headDim * 2), kvHeads = key.dims[2] / headDim;
+    if (!kvOnly &&
+        (qGate.dataType != key.dataType || qGate.dims.size() != 3 ||
+         qGate.dims[0] != key.dims[0] || qGate.dims[1] != key.dims[1] ||
+         qGate.dims[2] <= 0 || qGate.dims[2] % (headDim * 2) ||
+         qNorm.dataType != fastllm::DataType::FLOAT32 || qNorm.dims != kNorm.dims)) {
+        return false;
+    }
+    const int batch = key.dims[0], sequence = key.dims[1];
+    const int qHeads = kvOnly ? 0 : qGate.dims[2] / (headDim * 2);
+    const int kvHeads = key.dims[2] / headDim;
     const bool interleaved = positions.dims[0] == 3;
-    if (positions.dims[1] < sequence || qHeads % kvHeads ||
+    if (positions.dims[1] < sequence || (!kvOnly && (qHeads % kvHeads)) ||
         (interleaved ? (batch != 1 || sectionH < 0 || sectionW < 0 ||
                         sectionH + sectionW > rotaryDim / 2)
                      : positions.dims[0] != batch)) return false;
-    for (const auto *data : {&qGate, &key, &value, &qNorm, &kNorm, &positions}) {
+    if (!kvOnly && (!Qwen4AttentionCudaData(qGate, device) || !Qwen4AttentionCudaData(qNorm, device))) {
+        return false;
+    }
+    for (const auto *data : {&key, &value, &kNorm, &positions}) {
         if (!Qwen4AttentionCudaData(*data, device)) return false;
     }
     if (keyCache.dataType != valueCache.dataType) return false;
     for (const auto *cache : {&keyCache, &valueCache}) {
         const auto &capacity = cache->expansionDims.empty() ? cache->dims : cache->expansionDims;
         if (!Qwen4AttentionCudaData(*cache, device, false) ||
-            (cache->dataType != qGate.dataType && cache->dataType != fastllm::FP8_E4M3) || capacity.size() != 3 ||
+            (cache->dataType != key.dataType && cache->dataType != fastllm::FP8_E4M3) || capacity.size() != 3 ||
             capacity[0] != batch * kvHeads || capacity[2] != headDim ||
             cache->strides.size() != 3 || cache->strides[2] != 1 ||
             cache->strides[1] != (uint64_t)headDim ||
             cache->strides[0] < (uint64_t)capacity[1] * headDim ||
             previousLength < 0 || (int64_t)previousLength + sequence > capacity[1]) return false;
     }
-    Qwen4AttentionAllocate(query, qGate, {batch * qHeads, sequence, headDim});
-    Qwen4AttentionAllocate(gate, qGate, {batch, sequence, qHeads * headDim});
+    if (!kvOnly) {
+        Qwen4AttentionAllocate(query, qGate, {batch * qHeads, sequence, headDim});
+        Qwen4AttentionAllocate(gate, qGate, {batch, sequence, qHeads * headDim});
+    }
     auto launch = [&](auto scalar) {
         using T = decltype(scalar);
         Qwen4AttentionPrepareKernel<T><<<batch * sequence * (qHeads + kvHeads), 64, 0, cudaStreamPerThread>>>(
-            (const T*)qGate.cudaData, (const T*)key.cudaData, (const T*)value.cudaData,
-            (const float*)qNorm.cudaData, (const float*)kNorm.cudaData,
-            (const float*)positions.cudaData, (T*)query.cudaData, (T*)gate.cudaData,
+            kvOnly ? nullptr : (const T*)qGate.cudaData, (const T*)key.cudaData, (const T*)value.cudaData,
+            kvOnly ? nullptr : (const float*)qNorm.cudaData, (const float*)kNorm.cudaData,
+            (const float*)positions.cudaData, kvOnly ? nullptr : (T*)query.cudaData, kvOnly ? nullptr : (T*)gate.cudaData,
             (T*)Qwen4CachePayload(keyCache), (T*)Qwen4CachePayload(valueCache), sequence, qHeads, kvHeads,
             headDim, rotaryDim, positions.dims[1], interleaved, sectionH, sectionW,
             eps, ropeTheta, previousLength, keyCache.strides[0], valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
     };
-    if (keyCache.dataType == fastllm::FLOAT16 && qGate.dataType == fastllm::FLOAT16 && sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
+    if (!kvOnly && keyCache.dataType == fastllm::FLOAT16 && qGate.dataType == fastllm::FLOAT16 && sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
         !keyCache.kvMemCache && !valueCache.kvMemCache && !(keyCache.strides[0] % 2) && !(valueCache.strides[0] % 2) &&
         !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
            uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & 3) &&
@@ -7198,8 +7209,8 @@ bool FastllmCudaQwen4AttentionPrepare(
             (half *)Qwen4CachePayload(valueCache), sequence, qHeads, kvHeads, positions.dims[1],
             interleaved, sectionH, sectionW, eps, ropeTheta, previousLength, keyCache.strides[0],
             valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
-    } else if (qGate.dataType == fastllm::DataType::FLOAT32) launch(float{});
-    else if (qGate.dataType == fastllm::DataType::FLOAT16) launch(half{});
+    } else if (key.dataType == fastllm::DataType::FLOAT32) launch(float{});
+    else if (key.dataType == fastllm::DataType::FLOAT16) launch(half{});
     else launch(__nv_bfloat16{});
     DeviceSync();
     fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess,
