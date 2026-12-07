@@ -6079,7 +6079,7 @@ namespace fastllm {
         const int qkvChannels = 2 * keyHeads * keyDim +
                                 valueHeads * valueDim;
         return (qkv.dataType == DataType::FLOAT32 ||
-                (qkv.dataType == DataType::FLOAT16 && batch == 1 && sequence >= 128 && (sequence % 64 == 0))) &&
+                (qkv.dataType == DataType::FLOAT16 && batch == 1 && sequence >= 128)) &&
                state.dataType == DataType::FLOAT32 &&
                aLog.dataType == DataType::FLOAT32 &&
                dtBias.dataType == DataType::FLOAT32 &&

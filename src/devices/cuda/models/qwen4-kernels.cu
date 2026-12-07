@@ -376,12 +376,18 @@ namespace {
         const GdnAccumulatorLayout layout(&sh1.wy.a[0][0]);
 
         if (tid < 64) {
-            const size_t gi = (rowBase + tid) * valueHeads + head;
-            const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
-            const float sp = x > 20.0f ? x : log1pf(__expf(x));
-            shG[tid] = -expf(aLog[head]) * sp;
-            const float bv = Qwen4GdnGateToFloat(beta[gi]);
-            shBeta[tid] = betaIsProb ? bv : (1.0f / (1.0f + __expf(-bv)));
+            const size_t tIdx = rowBase + tid;
+            if (tIdx < (size_t)sequence) {
+                const size_t gi = tIdx * valueHeads + head;
+                const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
+                const float sp = x > 20.0f ? x : log1pf(__expf(x));
+                shG[tid] = -expf(aLog[head]) * sp;
+                const float bv = Qwen4GdnGateToFloat(beta[gi]);
+                shBeta[tid] = betaIsProb ? bv : (1.0f / (1.0f + __expf(-bv)));
+            } else {
+                shG[tid] = 0.0f;
+                shBeta[tid] = 0.0f;
+            }
         }
         __syncthreads();
         if (tid < 64) {
@@ -404,23 +410,27 @@ namespace {
         const float inv2 = inv * inv;
         for (int r = warp; r < 64; r += 8) {
             const size_t tRow = rowBase + r;
-            const half *qp = qkv + tRow * channels + keyHead * 128;
-            const half *kp = qp + keyHeads * 128;
-            float4 q = Qwen4GdnLoad4(qp, lane);
-            float4 k = Qwen4GdnLoad4(kp, lane);
-            float qs = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
-            float ks = k.x*k.x + k.y*k.y + k.z*k.z + k.w*k.w;
-            #pragma unroll
-            for (int sh = 16; sh > 0; sh >>= 1) {
-                qs += __shfl_xor_sync(0xffffffffu, qs, sh);
-                ks += __shfl_xor_sync(0xffffffffu, ks, sh);
+            half2 qh0 = __floats2half2_rn(0.0f, 0.0f), qh1 = __floats2half2_rn(0.0f, 0.0f);
+            half2 kh0 = __floats2half2_rn(0.0f, 0.0f), kh1 = __floats2half2_rn(0.0f, 0.0f);
+            if (tRow < (size_t)sequence) {
+                const half *qp = qkv + tRow * channels + keyHead * 128;
+                const half *kp = qp + keyHeads * 128;
+                float4 q = Qwen4GdnLoad4(qp, lane);
+                float4 k = Qwen4GdnLoad4(kp, lane);
+                float qs = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+                float ks = k.x*k.x + k.y*k.y + k.z*k.z + k.w*k.w;
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    qs += __shfl_xor_sync(0xffffffffu, qs, sh);
+                    ks += __shfl_xor_sync(0xffffffffu, ks, sh);
+                }
+                const float qn = rsqrtf(qs * (1.0f / 128.0f) + eps) * inv2;
+                const float kn = rsqrtf(ks * (1.0f / 128.0f) + eps) * inv;
+                qh0 = __floats2half2_rn(q.x * qn, q.y * qn);
+                qh1 = __floats2half2_rn(q.z * qn, q.w * qn);
+                kh0 = __floats2half2_rn(k.x * kn, k.y * kn);
+                kh1 = __floats2half2_rn(k.z * kn, k.w * kn);
             }
-            const float qn = rsqrtf(qs * (1.0f / 128.0f) + eps) * inv2;
-            const float kn = rsqrtf(ks * (1.0f / 128.0f) + eps) * inv;
-            const half2 qh0 = __floats2half2_rn(q.x * qn, q.y * qn);
-            const half2 qh1 = __floats2half2_rn(q.z * qn, q.w * qn);
-            const half2 kh0 = __floats2half2_rn(k.x * kn, k.y * kn);
-            const half2 kh1 = __floats2half2_rn(k.z * kn, k.w * kn);
             const int c4 = lane << 2;
             *reinterpret_cast<half2 *>(&sh1.qm.q[r][c4 + 0]) = qh0;
             *reinterpret_cast<half2 *>(&sh1.qm.q[r][c4 + 2]) = qh1;
@@ -589,11 +599,17 @@ namespace {
 
         const size_t vOff = size_t(2 * keyHeads + head) * 128;
         for (int r = warp; r < 64; r += 8) {
-            const float b = shBeta[r];
-            const float4 vv = Qwen4GdnLoad4(qkv + (rowBase + r) * channels + vOff, lane);
+            const size_t tRow = rowBase + r;
             const int c4 = lane << 2;
-            *reinterpret_cast<half2 *>(&shK[r][c4 + 0]) = __floats2half2_rn(vv.x * b, vv.y * b);
-            *reinterpret_cast<half2 *>(&shK[r][c4 + 2]) = __floats2half2_rn(vv.z * b, vv.w * b);
+            if (tRow < (size_t)sequence) {
+                const float b = shBeta[r];
+                const float4 vv = Qwen4GdnLoad4(qkv + tRow * channels + vOff, lane);
+                *reinterpret_cast<half2 *>(&shK[r][c4 + 0]) = __floats2half2_rn(vv.x * b, vv.y * b);
+                *reinterpret_cast<half2 *>(&shK[r][c4 + 2]) = __floats2half2_rn(vv.z * b, vv.w * b);
+            } else {
+                *reinterpret_cast<half2 *>(&shK[r][c4 + 0]) = __floats2half2_rn(0.0f, 0.0f);
+                *reinterpret_cast<half2 *>(&shK[r][c4 + 2]) = __floats2half2_rn(0.0f, 0.0f);
+            }
         }
         __syncthreads();
 
@@ -777,7 +793,9 @@ namespace {
             __syncthreads();
 
             for (int r = warp; r < 64; r += 4) {
-                output[((rowBase + r) * valueHeads + head) * 128 + vBase + lane] = shTmp.tmp[r][lane];
+                if (rowBase + r < (size_t)sequence) {
+                    output[((rowBase + r) * valueHeads + head) * 128 + vBase + lane] = shTmp.tmp[r][lane];
+                }
             }
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -8023,7 +8041,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
         float recurrentEps, fastllm::Data *stateOutput, bool betaIsProbability) {
     const bool halfQkvInput = (qkv.dataType == fastllm::DataType::FLOAT16 &&
         qkv.dims.size() == 3 && qkv.dims[0] == 1 && qkv.dims[1] >= 128 &&
-        (qkv.dims[1] % 64 == 0) && keyDim == 128 && valueDim == 128 &&
+        keyDim == 128 && valueDim == 128 &&
         FastllmCudaRuntimeArch() >= 70);
     auto canRun = [&]() -> bool {
         if (!halfQkvInput) {
@@ -8090,13 +8108,13 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 cudaGetLastError();
                 gdnCarveoutDev = curDev;
             }
-            const int numChunks = sequence / 64;
+            const int numChunks = (sequence + 63) / 64;
             const size_t valueTile = size_t(valueHeads) * 64 * 128 * sizeof(half);
             const size_t keyTile = size_t(keyHeads) * 64 * 128 * sizeof(half);
             const size_t matrixTile = size_t(valueHeads) * 64 * 64 * sizeof(half);
             const size_t gateTile = size_t(valueHeads) * 64 * sizeof(float);
             const size_t chunkBytes = 2 * (valueTile + keyTile) + matrixTile + gateTile;
-            const int stepChunks = std::min<size_t>(std::min(numChunks, 32), (size_t(64) << 20) / chunkBytes);
+            const int stepChunks = std::min<size_t>(std::min(numChunks, 64), (size_t(64) << 20) / chunkBytes);
             if (stepChunks > 0) {
                 const size_t wyNeed = stepChunks * chunkBytes;
                 size_t available = 0;
@@ -8114,8 +8132,8 @@ bool FastllmCudaGatedDeltaRuleSequence(
                     auto *stateDst = (float *)(stateOutput ? stateOutput->cudaData : state.cudaData);
                     for (int chunkStart = 0; chunkStart < numChunks; chunkStart += stepChunks) {
                         const int curChunks = std::min(stepChunks, numChunks - chunkStart);
-                        const int curSeq = curChunks * 64;
                         const size_t tokOff = size_t(chunkStart) * 64;
+                        const int curSeq = std::min<int>(curChunks * 64, sequence - int(tokOff));
                         auto launchPrep = [&](auto *typedAlpha, auto *typedBeta) {
                             using GateT = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
                             const half *qkvPtr = (const half *)qkv.cudaData + tokOff * qkvChannels;
@@ -12070,6 +12088,7 @@ static bool EnsureQwen4Tp4LargeBuffers(size_t needSliceBytes) {
             }
             if (cudaMalloc(&g_qwen4Tp4P2P.dRed[sl][r], needSliceBytes) != cudaSuccess) { ok = false; break; }
             for (int s = 0; s < 4 && ok; ++s) {
+                if (s == r) continue;
                 if (cudaMalloc(&g_qwen4Tp4P2P.dSend[sl][r][s], needSliceBytes) != cudaSuccess ||
                     cudaMalloc(&g_qwen4Tp4P2P.dRecv[sl][r][s], needSliceBytes) != cudaSuccess) {
                     ok = false;

@@ -950,7 +950,7 @@ namespace fastllm {
         if (sequence < 32 || FastllmCudaGraphIsCapturingFast()) return false;
         const char *value = std::getenv("FASTLLM_QWEN38_PREFILL_REUSE");
         if (value) return std::strcmp(value, "1") == 0;
-        return sequence >= 32768 && qwen4ThreadTpExecution && FastllmCudaRuntimeArch() == 75;
+        return sequence >= 2048 && qwen4ThreadTpExecution && FastllmCudaRuntimeArch() == 75;
     }
 
 #endif
@@ -12380,6 +12380,17 @@ namespace fastllm {
             reservations.push_back(std::move(reserved));
         }
         ClearWarmupCache(warmupCache);
+        long long prefillWsReserve = 0;
+        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && FastllmCudaRuntimeArch() == 75) {
+            const char *wsEnv = std::getenv("FASTLLM_QWEN4_PREFILL_WS_MB");
+            const int wsMb = (wsEnv && wsEnv[0] != '\0') ? std::max(0, std::atoi(wsEnv)) : 384;
+            if (wsMb > 0) {
+                prefillWsReserve = static_cast<long long>(wsMb) * 1024LL * 1024LL;
+                for (const auto &item : budgets) {
+                    FastllmCudaReleaseIdleCachedBuffers(item.first);
+                }
+            }
+        }
         const auto freeBytes = FastllmCudaGetFreeSizes();
         const auto deviceBytes = FastllmCudaGetTotalSizes();
         for (auto &item : budgets) {
@@ -12392,7 +12403,7 @@ namespace fastllm {
             // fixed states and delayed token-growing caches independently.
             const long long configuredReserve =
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
-            const long long rawAvailable = freeBytes[device] - configuredReserve;
+            const long long rawAvailable = freeBytes[device] - configuredReserve - prefillWsReserve;
             long long runtimeHeadroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
             if (const char *hrEnv = std::getenv("FASTLLM_QWEN4_RUNTIME_HEADROOM_MB")) {
                 if (hrEnv[0] != '\0') {
@@ -12421,8 +12432,8 @@ namespace fastllm {
                 }
                 capacity = low;
             }
-            budget.continuedPrefill = capacity > chunkRows
-                ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
+            budget.continuedPrefill = (capacity > chunkRows
+                ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0) + prefillWsReserve;
             const long long qsaScratch = qsaWorkspace(capacity);
             std::printf("[Fastllm] Qwen4-Exp startup GPU %d: free=%.2f MiB, reserved=%.2f MiB, runtimeHeadroom=%.2f MiB, fixedCache=%.2f MiB, KV=%lld bytes/token, additionalCache=%lld bytes/token, QSA prefill bound=%.2f MiB.\n",
                 device, freeBytes[device] / 1048576.0, configuredReserve / 1048576.0,

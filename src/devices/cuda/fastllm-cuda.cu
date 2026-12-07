@@ -6398,13 +6398,14 @@ std::shared_ptr<fastllm::CudaWorkspace> fastllm::TakeIdleCudaPrefillWorkspace(si
     // Consolidate only already-warmed storage, before serving. Individual
     // cudaMalloc blocks cannot be coalesced when a differently sized chunk
     // needs a contiguous tensor. Leave the small eager and graph pools intact.
-    if (!bytes) return {};
-    void *base = nullptr;
     continuationBytes -= continuationBytes % 256;
+    if (!bytes && !continuationBytes) return {};
+    void *base = nullptr;
     if (continuationBytes && continuationBytes <= SIZE_MAX - bytes &&
         FastllmCudaTryDirectMalloc(&base, bytes + continuationBytes) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
         bytes += continuationBytes;
-    if (!base && FastllmCudaTryDirectMalloc(&base, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return {};
+    if (!base && bytes && FastllmCudaTryDirectMalloc(&base, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return {};
+    if (!base) return {};
     try {
         std::vector<CudaWorkspace::Region> region{{base, bytes}};
         return std::make_shared<CudaWorkspace>(device, std::move(region),
