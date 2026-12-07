@@ -11418,11 +11418,14 @@ namespace fastllm {
         // Only rank zero owns retLogits. Use the shared request flag so all
         // vocabulary shards agree on whether to skip an intermediate chunk's logits.
         if (!prefill && !usedDecodeCudaGraph && !f.logitsReady && !f.batchSampledToken &&
-            allVerificationTokens == nullptr && !generationConfig.output_logits && targetMultiHidden == nullptr &&
+            allVerificationTokens == nullptr && !generationConfig.output_logits &&
             (this->isIntermediateChunkedPrefill ||
              (generationConfig.input_token_length > 0 &&
               (qsaPreviousLength + inputIds.dims[1]) < generationConfig.input_token_length &&
               int(requestState->processedTokens.size()) < generationConfig.input_token_length))) {
+            if (targetMultiHidden != nullptr) {
+                targetMultiHidden->CopyFrom(*hiddenStates);
+            }
             finalHyperNorm.FreeSpace();
             return {0};
         }

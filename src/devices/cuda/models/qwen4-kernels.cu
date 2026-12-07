@@ -6262,26 +6262,26 @@ static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
     // advance the logical length without overrunning a cached specialization.
     auto selectKernel = Qwen4QSARadixSelectKernel<0>;
     int selectThreads = 256;
+    static const struct {
+        int threads;
+        int items;
+        decltype(selectKernel) kernel;
+    } kernels[] = {
+        {256, 8, Qwen4QSARadixSelectKernel<8>},
+        {256, 16, Qwen4QSARadixSelectKernel<16>},
+        {256, 24, Qwen4QSARadixSelectKernel<24>},
+        {256, 32, Qwen4QSARadixSelectKernel<32>},
+        {256, 40, Qwen4QSARadixSelectKernel<40>},
+        {512, 32, Qwen4QSARadixSelectKernel<32, 512>},
+        {512, 40, Qwen4QSARadixSelectKernel<40, 512>},
+        {1024, 24, Qwen4QSARadixSelectKernel<24, 1024>},
+        {1024, 32, Qwen4QSARadixSelectKernel<32, 1024>},
+        {1024, 36, Qwen4QSARadixSelectKernel<36, 1024>},
+        {1024, 40, Qwen4QSARadixSelectKernel<40, 1024>},
+        {1024, 64, Qwen4QSARadixSelectKernel<64, 1024>},
+        {1024, 72, Qwen4QSARadixSelectKernel<72, 1024>}
+    };
     if (rows == 1) {
-        static const struct {
-            int threads;
-            int items;
-            decltype(selectKernel) kernel;
-        } kernels[] = {
-            {256, 8, Qwen4QSARadixSelectKernel<8>},
-            {256, 16, Qwen4QSARadixSelectKernel<16>},
-            {256, 24, Qwen4QSARadixSelectKernel<24>},
-            {256, 32, Qwen4QSARadixSelectKernel<32>},
-            {256, 40, Qwen4QSARadixSelectKernel<40>},
-            {512, 32, Qwen4QSARadixSelectKernel<32, 512>},
-            {512, 40, Qwen4QSARadixSelectKernel<40, 512>},
-            {1024, 24, Qwen4QSARadixSelectKernel<24, 1024>},
-            {1024, 32, Qwen4QSARadixSelectKernel<32, 1024>},
-            {1024, 36, Qwen4QSARadixSelectKernel<36, 1024>},
-            {1024, 40, Qwen4QSARadixSelectKernel<40, 1024>},
-            {1024, 64, Qwen4QSARadixSelectKernel<64, 1024>},
-            {1024, 72, Qwen4QSARadixSelectKernel<72, 1024>}
-        };
         selectKernel = Qwen4QSARadixSelectKernel<0, 1024>;
         selectThreads = 1024;
         for (const auto &entry : kernels) {
@@ -6292,18 +6292,12 @@ static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
             }
         }
     } else {
-        static const struct {
-            int items;
-            decltype(selectKernel) kernel;
-        } prefillKernels[] = {
-            {8, Qwen4QSARadixSelectKernel<8>},
-            {16, Qwen4QSARadixSelectKernel<16>},
-            {24, Qwen4QSARadixSelectKernel<24>},
-            {32, Qwen4QSARadixSelectKernel<32>}
-        };
-        for (const auto &entry : prefillKernels) {
-            if (scoreCapacity <= 256 * entry.items) {
+        selectKernel = Qwen4QSARadixSelectKernel<0, 256>;
+        selectThreads = 256;
+        for (const auto &entry : kernels) {
+            if (scoreCapacity <= entry.threads * entry.items) {
                 selectKernel = entry.kernel;
+                selectThreads = entry.threads;
                 break;
             }
         }
@@ -6441,8 +6435,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         selectedBlocks, (int32_t*)indices.cudaData + (size_t)firstRow * outputWidth,
         rows, selectedK, compressRatio, scoreCapacity,
         keyLength, outputWidth, queryStart, decodeMeta);
-    DeviceSync();
-    return cudaGetLastError() == cudaSuccess;
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmCudaQwen4SelectBlocks(const fastllm::Data &scores,
@@ -9291,6 +9284,71 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     const auto *tiered = Qwen4GetKvMem(key);
     if (arch == 75 && groups == 4 && !tiered && dim == 256 && rows >= 16 && width > 0) {
         const int numPages = (key.dims[1] + 3) / 4;
+        static const bool forceBq8 = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_SPARSE_BQ8");
+            return e && e[0] == '1';
+        }();
+        if (!forceBq8 && numPages > 0 && (numPages <= 7680 || width <= 2052)) {
+            static thread_local int sp75Bq4Dev = -1;
+            if (sp75Bq4Dev != device) {
+                cudaFuncSetAttribute(Qwen4SparsePage4PlanBitmapBq4, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4SparsePage4PlanBitmapBq4, cudaFuncAttributeMaxDynamicSharedMemorySize, 63488);
+                cudaFuncSetAttribute(Qwen4SparsePage4PlanHashBq4, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G4Bq4<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G4Bq4<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaGetLastError();
+                sp75Bq4Dev = device;
+            }
+            const int numGroups = (rows + 3) / 4;
+            const int maxPlanPages = std::min(numPages, 4 * ((width + 3) / 4 + 1));
+            const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
+            const size_t masksBytes = (size_t(numGroups) * maxPlanPages * sizeof(uint32_t) + 255) & ~size_t(255);
+            const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
+            const size_t planNeed = pagesBytes + masksBytes + countsBytes;
+            size_t planAvail = 0;
+            bool ownPlan = false;
+            void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
+            if (planScratch && planAvail >= planNeed) {
+                output.Resize(query.dims);
+                output.Allocate(false);
+                const float roundedScale = __half2float(__float2half_rn(scale));
+                auto *base = static_cast<uint8_t *>(planScratch);
+                auto *planPages = reinterpret_cast<int32_t *>(base);
+                auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
+                auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
+                if (numPages <= 7680) {
+                    Qwen4SparsePage4PlanBitmapBq4<<<numGroups, 128, size_t(numPages) * sizeof(uint32_t), cudaStreamPerThread>>>(
+                        static_cast<const int32_t *>(indices.cudaData),
+                        planPages, planMasks, planCounts,
+                        rows, width, key.dims[1], numPages, maxPlanPages);
+                } else {
+                    Qwen4SparsePage4PlanHashBq4<<<numGroups, 128, 0, cudaStreamPerThread>>>(
+                        static_cast<const int32_t *>(indices.cudaData),
+                        planPages, planMasks, planCounts,
+                        rows, width, key.dims[1], maxPlanPages);
+                }
+                if (address.fp8) {
+                    Qwen4SparseFlashPage4Sm75G4Bq4<true><<<dim3(numGroups, int(key.dims[0])), 128, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(query.cudaData), keyData, valueData,
+                        planPages, planMasks, planCounts,
+                        static_cast<half *>(output.cudaData),
+                        rows, heads, key.dims[1], maxPlanPages,
+                        key.strides[0], value.strides[0], roundedScale, address);
+                } else {
+                    Qwen4SparseFlashPage4Sm75G4Bq4<false><<<dim3(numGroups, int(key.dims[0])), 128, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(query.cudaData), keyData, valueData,
+                        planPages, planMasks, planCounts,
+                        static_cast<half *>(output.cudaData),
+                        rows, heads, key.dims[1], maxPlanPages,
+                        key.strides[0], value.strides[0], roundedScale, address);
+                }
+                const auto err = cudaGetLastError();
+                if (ownPlan) DeviceSync();
+                FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+                AssertInFastLLM(err == cudaSuccess, "Qwen4 SM75 G4 Bq4 page4 sparse prefill launch failed.");
+                return true;
+            }
+        }
         if (numPages > 0 && numPages <= 15360) {
             static thread_local int sp75Dev = -1;
             if (sp75Dev != device) {

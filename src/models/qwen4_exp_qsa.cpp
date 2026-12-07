@@ -600,12 +600,33 @@ namespace fastllm {
                 const bool useSparseAttention = sequence == 1 ||
                     (sequence > 1 &&
                      keyLength > sparsePrefillMinContext);
-                Qwen4QSASelect(
-                    query, *blockCache, keyLength,
-                    this->indexerHeads, this->indexerHeadDim,
-                    this->indexerBudget, ratio, qsaIndices,
-                    fixedCausalWidth || sequence > 1
-                        ? previousLength : -1);
+                const int queryStart = fixedCausalWidth || sequence > 1 ? previousLength : -1;
+                bool tp4Selected = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                if (sequence >= 256 && queryStart >= 0 && threadTpRank >= 0 && threadTpOwner &&
+                    threadTpOwner->devices.size() == 4 &&
+                    completeKeyBlocks > (this->indexerBudget / ratio)) {
+                    const int outputWidth = this->indexerBudget + ratio - 1;
+                    qsaIndices.dataType = DataType::INT32;
+                    qsaIndices.UpdateUnitSize();
+                    qsaIndices.Resize({sequence, outputWidth});
+                    qsaIndices.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
+                    qsaIndices.Allocate(false);
+                    tp4Selected = FastllmCudaQwen4QSASelectTp4(
+                        threadTpRank, threadTpOwner->devices.data(),
+                        query, *blockCache, qsaIndices, keyLength,
+                        this->indexerHeads, this->indexerHeadDim,
+                        this->indexerBudget, ratio, queryStart,
+                        [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+                }
+#endif
+                if (!tp4Selected) {
+                    Qwen4QSASelect(
+                        query, *blockCache, keyLength,
+                        this->indexerHeads, this->indexerHeadDim,
+                        this->indexerBudget, ratio, qsaIndices,
+                        queryStart);
+                }
                 if (useSparseAttention) {
                     qsaMask = Data();
                 } else {

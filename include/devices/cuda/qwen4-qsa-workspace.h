@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace fastllm::qwen4 {
-    inline constexpr int QsaScoreTileElements = (8 << 20) / sizeof(float);
+    inline constexpr int QsaScoreTileElements = (16 << 20) / sizeof(float);
 
     inline int QsaScoreTileRows(int rows, int blocks) {
         return std::min(rows, std::max(1, QsaScoreTileElements / blocks));
