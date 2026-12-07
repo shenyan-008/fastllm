@@ -1978,6 +1978,80 @@ namespace {
                 Qwen4Bf16BitsToFloat(v.z), Qwen4Bf16BitsToFloat(v.w));
         }
     }
+    // 128-bit uint4 4-group-shared BF16 prefill norm for width==2048, block==FP16:
+    // 1 CTA (256 threads) processes all 4 groups of 1 token, reading block ONCE instead of 4x!
+    __global__ __launch_bounds__(256, 4) void Qwen4FactoredPrefillNormBf16Vec8Fp16(
+            const uint4 * __restrict__ input, const uint4 * __restrict__ block,
+            const void * __restrict__ injection, int injectionType,
+            const float4 * __restrict__ weight, uint4 * __restrict__ residual,
+            float * __restrict__ scales, uint4 * __restrict__ projection, float eps) {
+        const int row = blockIdx.x;
+        const int tid = threadIdx.x;         // 0..255 (256 * 8 = 2048 elems!)
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        const uint4 blkU4 = __ldg(&block[uint64_t(row) * 256 + tid]);
+        const half2 *bh2 = reinterpret_cast<const half2 *>(&blkU4);
+        const float2 bf0 = __half22float2(bh2[0]);
+        const float2 bf1 = __half22float2(bh2[1]);
+        const float2 bf2 = __half22float2(bh2[2]);
+        const float2 bf3 = __half22float2(bh2[3]);
+
+        __shared__ float warps[8];
+        __shared__ float shScale;
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int item = row * 4 + g;
+            const uint64_t idx = uint64_t(item) * 256 + tid;
+            const float gate = Qwen4CudaLoadActivation(injection, injectionType, item);
+            const uint4 inU4 = __ldg(&input[idx]);
+            const uint16_t *inB = reinterpret_cast<const uint16_t *>(&inU4);
+            float y[8];
+            y[0] = Qwen4Bf16BitsToFloat(inB[0]) + bf0.x * gate;
+            y[1] = Qwen4Bf16BitsToFloat(inB[1]) + bf0.y * gate;
+            y[2] = Qwen4Bf16BitsToFloat(inB[2]) + bf1.x * gate;
+            y[3] = Qwen4Bf16BitsToFloat(inB[3]) + bf1.y * gate;
+            y[4] = Qwen4Bf16BitsToFloat(inB[4]) + bf2.x * gate;
+            y[5] = Qwen4Bf16BitsToFloat(inB[5]) + bf2.y * gate;
+            y[6] = Qwen4Bf16BitsToFloat(inB[6]) + bf3.x * gate;
+            y[7] = Qwen4Bf16BitsToFloat(inB[7]) + bf3.y * gate;
+
+            union { uint16_t b[8]; uint4 u4; } resP;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) resP.b[k] = Qwen4FloatToBf16Bits(y[k]);
+            residual[idx] = resP.u4;
+
+            float sum = y[0]*y[0] + y[1]*y[1] + y[2]*y[2] + y[3]*y[3] +
+                        y[4]*y[4] + y[5]*y[5] + y[6]*y[6] + y[7]*y[7];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) warps[warp] = sum;
+            __syncthreads();
+            if (warp == 0) {
+                float wsum = (lane < 8) ? warps[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) wsum += __shfl_down_sync(0xffffffffu, wsum, off);
+                if (lane == 0) {
+                    const float sc = rsqrtf(wsum * (1.0f / 2048.0f) + eps);
+                    shScale = sc;
+                    scales[item] = sc;
+                }
+            }
+            __syncthreads();
+            const float sc = shScale;
+            const float4 w0 = __ldg(&weight[uint64_t(g) * 512 + tid * 2 + 0]);
+            const float4 w1 = __ldg(&weight[uint64_t(g) * 512 + tid * 2 + 1]);
+            union { half2 h2[4]; uint4 u4; } prjP;
+            prjP.h2[0] = __halves2half2(__float2half_rz(y[0] * sc * w0.x), __float2half_rz(y[1] * sc * w0.y));
+            prjP.h2[1] = __halves2half2(__float2half_rz(y[2] * sc * w0.z), __float2half_rz(y[3] * sc * w0.w));
+            prjP.h2[2] = __halves2half2(__float2half_rz(y[4] * sc * w1.x), __float2half_rz(y[5] * sc * w1.y));
+            prjP.h2[3] = __halves2half2(__float2half_rz(y[6] * sc * w1.z), __float2half_rz(y[7] * sc * w1.w));
+            projection[idx] = prjP.u4;
+            if (g < 3) __syncthreads();
+        }
+    }
+
     template<int Threads, int Tiles, class Block>
     __global__ void Qwen4FactoredPrefillNormBf16(const ushort4 *input, const Block *block,
             const void *injection, int injectionType, const float4 *weight, ushort4 *residual,
@@ -4427,6 +4501,151 @@ namespace {
 #endif
     }
 
+    // SM75 WMMA FP16 QSA score prefill (BQ=64 queries = 256 head-rows x BK=64 keys, 8 warps = 256 threads):
+    // 4x fewer compressedKeys HBM loads vs BQ=16 -> slashes 32K-256K indexer bandwidth by 4x!
+    __global__ __launch_bounds__(256, 2) void Qwen4QSAScorePrefillSm75Bq64Kernel(
+            const half * __restrict__ query, const float * __restrict__ compressedKeys,
+            Qwen4IndexPages pages, float * __restrict__ scores,
+            int rows, int blocks, int queryStart, int compressRatio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        using namespace nvcuda;
+        constexpr int BQ = 64;
+        constexpr int BK = 64;
+        constexpr int HEADS = 4;
+        constexpr int DIM = 128;
+        constexpr int KD = 32;
+        constexpr int STR = KD + 8;
+
+        const int firstRow = blockIdx.y * BQ;
+        const int firstKey = blockIdx.x * BK;
+        if (queryStart >= 0 && firstKey >= (queryStart + min(rows, firstRow + BQ)) / compressRatio)
+            return;
+
+        __shared__ __align__(32) half shQ[BQ * HEADS][STR]; // 20,480 B
+        __shared__ __align__(32) half shK[BK][STR];         //  5,120 B
+        __shared__ int shPageRow[BK];                       //    256 B
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;                          // 0..7
+        const int lane = tid & 31;
+
+        if (tid < BK) {
+            const int gkey = firstKey + tid;
+            shPageRow[tid] = gkey < blocks ? pages.Row(gkey) : -1;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][4];
+        #pragma unroll
+        for (int t = 0; t < 2; ++t)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                wmma::fill_fragment(acc[t][j], 0.0f);
+
+        const int qRow0 = tid >> 2;                         // 0..63
+        const int qCol = (tid & 3) << 3;                    // 0, 8, 16, 24
+        const int kRow0 = tid >> 3;                         // 0..31
+        const int kCol = (tid & 7) << 2;                    // 0, 4, ..., 28
+
+        for (int d = 0; d < DIM; d += KD) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int qr = qRow0 + s * 64;
+                const int grow = firstRow + (qr >> 2);
+                if (grow < rows) {
+                    *reinterpret_cast<uint4 *>(&shQ[qr][qCol]) =
+                        *reinterpret_cast<const uint4 *>(query + (uint64_t(firstRow) * HEADS + qr) * DIM + d + qCol);
+                } else {
+                    *reinterpret_cast<uint4 *>(&shQ[qr][qCol]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int kr = kRow0 + s * 32;
+                const int prow = shPageRow[kr];
+                if (prow >= 0) {
+                    const float4 fv = __ldg(reinterpret_cast<const float4 *>(compressedKeys + uint64_t(prow) * DIM + d + kCol));
+                    half2 h0 = __floats2half2_rn(fv.x, fv.y);
+                    half2 h1 = __floats2half2_rn(fv.z, fv.w);
+                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(
+                        *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
+                } else {
+                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(0, 0);
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kk = 0; kk < KD; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa0, qa1;
+                wmma::load_matrix_sync(qa0, &shQ[(warp * 2 + 0) * 16][kk], STR);
+                wmma::load_matrix_sync(qa1, &shQ[(warp * 2 + 1) * 16][kk], STR);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+                    wmma::load_matrix_sync(kb, &shK[j * 16][kk], STR);
+                    wmma::mma_sync(acc[0][j], qa0, kb, acc[0][j]);
+                    wmma::mma_sync(acc[1][j], qa1, kb, acc[1][j]);
+                }
+            }
+            __syncthreads();
+        }
+
+        constexpr float invSqrtDim = 0.08838834764831845f;
+        const int colOff = (lane & 3) * 2;
+        const bool writer = ((lane & 12) == 0);
+
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int qBase = firstRow + (warp * 2 + t) * 4 + (lane >> 4);
+            const int qHi = qBase + 2;
+            const int valid0 = (qBase < rows)
+                ? (queryStart < 0 ? blocks : min(blocks, (queryStart + qBase + 1) / compressRatio)) : 0;
+            const int valid2 = (qHi < rows)
+                ? (queryStart < 0 ? blocks : min(blocks, (queryStart + qHi + 1) / compressRatio)) : 0;
+            float *out0 = (qBase < rows) ? (scores + uint64_t(qBase) * blocks) : nullptr;
+            float *out2 = (qHi < rows) ? (scores + uint64_t(qHi) * blocks) : nullptr;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float r0c0 = fmaxf(acc[t][j].x[0], 0.f);
+                float r0c1 = fmaxf(acc[t][j].x[1], 0.f);
+                float r8c0 = fmaxf(acc[t][j].x[2], 0.f);
+                float r8c1 = fmaxf(acc[t][j].x[3], 0.f);
+                float r0c8 = fmaxf(acc[t][j].x[4], 0.f);
+                float r0c9 = fmaxf(acc[t][j].x[5], 0.f);
+                float r8c8 = fmaxf(acc[t][j].x[6], 0.f);
+                float r8c9 = fmaxf(acc[t][j].x[7], 0.f);
+                #pragma unroll
+                for (int off = 4; off <= 8; off <<= 1) {
+                    r0c0 += __shfl_xor_sync(0xffffffffu, r0c0, off);
+                    r0c1 += __shfl_xor_sync(0xffffffffu, r0c1, off);
+                    r8c0 += __shfl_xor_sync(0xffffffffu, r8c0, off);
+                    r8c1 += __shfl_xor_sync(0xffffffffu, r8c1, off);
+                    r0c8 += __shfl_xor_sync(0xffffffffu, r0c8, off);
+                    r0c9 += __shfl_xor_sync(0xffffffffu, r0c9, off);
+                    r8c8 += __shfl_xor_sync(0xffffffffu, r8c8, off);
+                    r8c9 += __shfl_xor_sync(0xffffffffu, r8c9, off);
+                }
+                if (writer) {
+                    const int baseKey = firstKey + j * 16 + colOff;
+                    if (out0) {
+                        if (baseKey + 0 < valid0) out0[baseKey + 0] = r0c0 * invSqrtDim;
+                        if (baseKey + 1 < valid0) out0[baseKey + 1] = r0c1 * invSqrtDim;
+                        if (baseKey + 8 < valid0) out0[baseKey + 8] = r0c8 * invSqrtDim;
+                        if (baseKey + 9 < valid0) out0[baseKey + 9] = r0c9 * invSqrtDim;
+                    }
+                    if (out2) {
+                        if (baseKey + 0 < valid2) out2[baseKey + 0] = r8c0 * invSqrtDim;
+                        if (baseKey + 1 < valid2) out2[baseKey + 1] = r8c1 * invSqrtDim;
+                        if (baseKey + 8 < valid2) out2[baseKey + 8] = r8c8 * invSqrtDim;
+                        if (baseKey + 9 < valid2) out2[baseKey + 9] = r8c9 * invSqrtDim;
+                    }
+                }
+            }
+        }
+#endif
+    }
+
     // SM75 WMMA FP16 QSA score prefill: 16 queries (64 head-rows) x 64 keys, 4 warps.
     // Exploits SM75 m16n16k16 accumulator layout where lanes differing by xor 4 & xor 8
     // hold the 4 heads of the same query and key column, enabling register-only ReLU+sum.
@@ -6179,6 +6398,16 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     if (!PrepareOutput(residual, resType, input.dims, device) ||
         !PrepareOutput(scales, FLOAT32, {rows, groups}, device) ||
         !PrepareOutput(projection, FLOAT16, input.dims, device)) return false;
+    if (isBf16 && width == 2048 && block.dataType == FLOAT16 &&
+        (uintptr_t(residual.cudaData) & 15) == 0 && (uintptr_t(projection.cudaData) & 15) == 0) {
+        Qwen4FactoredPrefillNormBf16Vec8Fp16<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint4 *>(input.cudaData), static_cast<const uint4 *>(block.cudaData),
+            injection.cudaData, int(injection.dataType),
+            static_cast<const float4 *>(weight.cudaData), static_cast<uint4 *>(residual.cudaData),
+            static_cast<float *>(scales.cudaData), static_cast<uint4 *>(projection.cudaData), eps);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC prefill vec8 normalization failed.");
+        return true;
+    }
     auto launch = [&](auto *values) {
         if (isBf16) {
             Qwen4FactoredPrefillNormBf16<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
@@ -6382,6 +6611,14 @@ static bool FastllmCudaQwen4QSASelectLaunch(
                 const bool packed = !wmma75 && arch == 75 && (uintptr_t(typedQuery) & 7u) == 0u;
                 const bool wmma70 = arch == 70 && (uintptr_t(typedQuery) & 15u) == 0u;
                 if ((wmma75 || packed || wmma70) && (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
+                    if (wmma75 && rows >= 64) {
+                        const dim3 grid((activeBlocks - 1) / 64 + 1, (rows + 63) / 64);
+                        Qwen4QSAScorePrefillSm75Bq64Kernel<<<grid, 256, 0, cudaStreamPerThread>>>(
+                            typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                            rows, scoreCapacity, queryStart, compressRatio);
+                        const cudaError_t err64 = cudaGetLastError();
+                        if (err64 == cudaSuccess) return true;
+                    }
                     const int tileKeys = packed ? 128 : 64;
                     const dim3 grid((activeBlocks - 1) / tileKeys + 1, (rows + 15) / 16);
                     auto kernel = wmma75 ? Qwen4QSAScorePrefillSm75Kernel
@@ -12035,6 +12272,13 @@ bool FastllmCudaQwen4QSASelectTp4(
                     const int arch = FastllmCudaRuntimeArch();
                     if (arch == 75 && (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
                         if ((uintptr_t(typedQuery) & 15u) == 0u) {
+                            if (curRows >= 64) {
+                                const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 63) / 64);
+                                Qwen4QSAScorePrefillSm75Bq64Kernel<<<grid, 256, 0, stream>>>(
+                                    typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                                    curRows, completeBlocks, curQueryStart, compressRatio);
+                                if (cudaGetLastError() == cudaSuccess) return true;
+                            }
                             const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 15) / 16);
                             Qwen4QSAScorePrefillSm75Kernel<<<grid, 128, 0, stream>>>(
                                 typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
