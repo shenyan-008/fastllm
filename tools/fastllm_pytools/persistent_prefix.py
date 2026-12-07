@@ -126,6 +126,16 @@ EXECUTION_FIELDS = {
               "KV manager and prefill batching schedule; not target mathematics"),
     **_fields("attn_dp_size ep draft_gpu_resident indexer_dtype indexer_tp_storage", "runtime-only",
               "DeepSeek-V4.1/MiMo MoE/Naive DSA placement options; unused by the dense Qwen3.5 target"),
+    **_fields("fp8_prefill kernel_policy kernel_profile kernel_tune kv_admission_reserve "
+              "prefill_adaptive_requests prefill_chunk_max_wait_ms prefill_chunked prefill_dp_balance "
+              "prefill_fairness_ms prefix_cache_l2_bytes prefix_cache_l2_kv_bytes prefix_cache_l2_swa_bytes "
+              "visible_gpus", "runtime-only",
+              "v1.9.3 kernel policy, prefill scheduling and L2 cache sizing; not dense target mathematics"),
+    **_fields("base_model dspark_dp_size dspark_tp_size duo_assets duo_intent_cache engram_path "
+              "indexer_compute_dtype nomas_pe_model nomas_pe_prompts nomas_pe_url nomas_text_encoder "
+              "output_dir video_gpu_memory_limit video_host_memory_limit video_parallel_mode "
+              "world_weight_residency", "runtime-only",
+              "v1.9.3 DSpark/Engram/media/world/video options; unused by the dense Qwen3.5 target"),
 }
 TEXT_FIELDS = {
     **_fields("hidden_size num_hidden_layers num_layers n_layer num_attention_heads n_head "
