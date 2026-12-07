@@ -90,6 +90,17 @@ namespace fastllm {
         ~ThreadTpState();
 
         void Barrier();
+        std::atomic<int> pairArrived[2] = {{0}, {0}};
+        std::atomic<unsigned> pairGen[2] = {{0}, {0}};
+        void PairBarrier(int group) {
+            const unsigned g = pairGen[group].load(std::memory_order_acquire);
+            if (pairArrived[group].fetch_add(1, std::memory_order_acq_rel) == 1) {
+                pairArrived[group].store(0, std::memory_order_relaxed);
+                pairGen[group].store(g + 1, std::memory_order_release);
+            } else {
+                while (pairGen[group].load(std::memory_order_acquire) == g) {}
+            }
+        }
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
     };
 } // namespace fastllm

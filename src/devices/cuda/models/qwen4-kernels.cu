@@ -12508,6 +12508,141 @@ bool FastllmCudaQwen4QSASelectTp4(
     return ok;
 }
 
+bool FastllmCudaQwen4QSASelectTp2(
+        int rank, int peerRank, int localRank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &compressedKeys,
+        fastllm::Data &indices, int keyLength,
+        int heads, int headDim, int tokenBudget,
+        int compressRatio, int queryStart,
+        void (*pairBarrierFn)(void *), void *barrierCtx) {
+    const int completeBlocks = compressRatio > 0 ? keyLength / compressRatio : 0;
+    const int selectedK = compressRatio > 0 ? tokenBudget / compressRatio : 0;
+    const int rows = (heads > 0 && headDim > 0) ? int(query.Count(0) / (uint64_t(heads) * headDim)) : 0;
+    const int outputWidth = compressRatio > 0
+        ? (queryStart >= 0 ? tokenBudget + compressRatio - 1 : tokenBudget + keyLength % compressRatio) : 0;
+    if (rank < 0 || rank >= 4 || peerRank < 0 || peerRank >= 4 || (localRank != 0 && localRank != 1) ||
+        !devices4 || !pairBarrierFn || rows < 64 || completeBlocks <= selectedK ||
+        queryStart < 0 || query.dataDevice != fastllm::DataDevice::CUDA ||
+        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
+        indices.dataDevice != fastllm::DataDevice::CUDA ||
+        !query.cudaData || !compressedKeys.cudaData || !indices.cudaData ||
+        !Qwen4CudaActivationType(query.dataType) ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
+        indices.dataType != fastllm::DataType::INT32 ||
+        compressedKeys.dims.size() != 2 || compressedKeys.dims[0] < completeBlocks ||
+        compressedKeys.dims[1] != headDim || heads <= 0 || heads > 32 ||
+        tokenBudget <= 0 || compressRatio <= 0 || (tokenBudget % compressRatio) != 0 ||
+        queryStart + rows > keyLength || indices.dims != std::vector<int>({rows, outputWidth})) {
+        return false;
+    }
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    if (!EnsureQwen4Tp4QsaBuffers(size_t(rows) * selectedK)) return false;
+
+    const int myDev = devices4[rank];
+    const int peerDev = devices4[peerRank];
+    cudaSetDevice(myDev);
+    cudaStream_t stream = cudaStreamPerThread;
+    const int sliceStart = (rows * localRank) / 2;
+    const int sliceEnd = (rows * (localRank + 1)) / 2;
+    const int myRows = sliceEnd - sliceStart;
+
+    if (g_qwen4Tp4P2P.qsaUsedOnce[rank]) {
+        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evQsaDone[peerRank], 0);
+    }
+
+    const int tileRows = fastllm::qwen4::QsaScoreTileRows(myRows, completeBlocks);
+    float *scores = (float *)FastllmCudaMalloc(size_t(tileRows) * completeBlocks * sizeof(float));
+    if (!scores) return false;
+
+    bool ok = true;
+    int32_t *mySelBase = g_qwen4Tp4P2P.dQsaSel[rank];
+    for (int localFirst = 0; localFirst < myRows && ok; localFirst += tileRows) {
+        const int curRows = std::min(tileRows, myRows - localFirst);
+        const int globalFirst = sliceStart + localFirst;
+        const int curQueryStart = queryStart + globalFirst;
+        const float inverseSqrt = 1.0f / std::sqrt((float)headDim);
+        const int activeBlocks = std::min(completeBlocks, (curQueryStart + curRows) / compressRatio);
+        auto launchScore = [&](const auto *typedQuery) -> bool {
+            typedQuery += size_t(globalFirst) * heads * headDim;
+            using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedQuery)>>;
+            if (curRows >= 16 && activeBlocks >= 64 && heads == 4 && headDim == 128) {
+                if constexpr (std::is_same_v<T, half>) {
+                    const int arch = FastllmCudaRuntimeArch();
+                    if (arch == 75 && (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
+                        if ((uintptr_t(typedQuery) & 15u) == 0u) {
+                            if (curRows >= 64) {
+                                const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 63) / 64);
+                                Qwen4QSAScorePrefillSm75Bq64Kernel<<<grid, 256, 0, stream>>>(
+                                    typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                                    curRows, completeBlocks, curQueryStart, compressRatio);
+                                if (cudaGetLastError() == cudaSuccess) return true;
+                            }
+                            const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 15) / 16);
+                            Qwen4QSAScorePrefillSm75Kernel<<<grid, 128, 0, stream>>>(
+                                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                                curRows, completeBlocks, curQueryStart, compressRatio);
+                            if (cudaGetLastError() == cudaSuccess) return true;
+                        }
+                        if ((uintptr_t(typedQuery) & 7u) == 0u) {
+                            const dim3 grid((activeBlocks - 1) / 128 + 1, (curRows + 15) / 16);
+                            Qwen4QSAScorePrefillKernel<T, true><<<grid, 128, 0, stream>>>(
+                                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                                curRows, completeBlocks, curQueryStart, compressRatio);
+                            if (cudaGetLastError() == cudaSuccess) return true;
+                        }
+                    }
+                }
+                const dim3 grid((activeBlocks - 1) / 128 + 1, (curRows + 7) / 8);
+                Qwen4QSAScorePrefillKernel<<<grid, 128, 0, stream>>>(
+                    typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                    curRows, completeBlocks, curQueryStart, compressRatio);
+                if (cudaGetLastError() == cudaSuccess) return true;
+            }
+            constexpr int threads = 256;
+            const int scoreItems = heads == 4 ? threads / 4 : (heads < 4 ? threads : threads / 32);
+            const int scoreBlocks = std::min<uint64_t>(1024, (uint64_t(curRows) * completeBlocks + scoreItems - 1) / scoreItems);
+            auto kernel = heads == 4 ? Qwen4QSAScoreFourHeadKernel<T>
+                                     : (heads < 4 ? Qwen4QSAScoreSerialKernel<T> : Qwen4QSAScoreKernel<T>);
+            kernel<<<scoreBlocks, threads, 0, stream>>>(
+                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                curRows, completeBlocks, heads, headDim, inverseSqrt, curQueryStart, compressRatio, nullptr);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        const bool scored = query.dataType == fastllm::DataType::FLOAT32
+            ? launchScore((const float *)query.cudaData)
+            : query.dataType == fastllm::DataType::FLOAT16
+                ? launchScore((const half *)query.cudaData)
+                : launchScore((const __nv_bfloat16 *)query.cudaData);
+        if (!scored || !Qwen4SelectBlocksRaw(scores, mySelBase + size_t(globalFirst) * selectedK,
+                curRows, completeBlocks, selectedK, curQueryStart, compressRatio, nullptr)) {
+            ok = false;
+        }
+    }
+    FastllmCudaFree(scores);
+
+    const size_t myBytes = size_t(myRows) * selectedK * sizeof(int32_t);
+    const size_t myOffset = size_t(sliceStart) * selectedK;
+    if (ok) {
+        cudaMemcpyPeerAsync(g_qwen4Tp4P2P.dQsaSel[peerRank] + myOffset, peerDev,
+                            mySelBase + myOffset, myDev, myBytes, stream);
+    }
+    cudaEventRecord(g_qwen4Tp4P2P.evQsaPush[rank], stream);
+    pairBarrierFn(barrierCtx);
+    cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evQsaPush[peerRank], 0);
+    if (ok) {
+        const int expandBlocks = std::min<uint64_t>(1024, (uint64_t(rows) * outputWidth + 255) / 256);
+        Qwen4QSAExpandIndicesKernel<<<expandBlocks, 256, 0, stream>>>(
+            mySelBase, reinterpret_cast<int32_t *>(indices.cudaData),
+            rows, selectedK, compressRatio, completeBlocks,
+            keyLength, outputWidth, queryStart, nullptr);
+        ok = (cudaPeekAtLastError() == cudaSuccess);
+    }
+    cudaEventRecord(g_qwen4Tp4P2P.evQsaDone[rank], stream);
+    pairBarrierFn(barrierCtx);
+    g_qwen4Tp4P2P.qsaUsedOnce[rank] = true;
+    return ok;
+}
+
 void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes) {
     if (!cpuPtr || bytes == 0) return nullptr;
     std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
@@ -12783,17 +12918,21 @@ struct Qwen4Tp4HcAgState {
     cudaEvent_t evChanPush[4] = {nullptr, nullptr, nullptr, nullptr};
     cudaEvent_t evChanDone[4] = {nullptr, nullptr, nullptr, nullptr};
     bool chanUsedOnce[4] = {false, false, false, false};
-    // Persistent ZeRO-3 HC Weight AllGather staging (4*2.016 MiB stacked + 8.06 MiB unpacked)
-    void *dWDownStack[4] = {nullptr, nullptr, nullptr, nullptr};
-    void *dWUpStack[4] = {nullptr, nullptr, nullptr, nullptr};
-    void *dWInjStack[4] = {nullptr, nullptr, nullptr, nullptr};
-    void *dWDownFull[4] = {nullptr, nullptr, nullptr, nullptr};
-    void *dWUpFull[4] = {nullptr, nullptr, nullptr, nullptr};
-    void *dWInjFull[4] = {nullptr, nullptr, nullptr, nullptr};
+    // Persistent ZeRO-3 HC Weight AllGather staging (2-slot posted P2P PUSH on dedicated DMA stream)
+    cudaStream_t hcWeightStream[4] = {nullptr, nullptr, nullptr, nullptr};
+    void *dWDownStack[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    void *dWUpStack[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    void *dWInjStack[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    void *dWDownFull[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    void *dWUpFull[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    void *dWInjFull[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
     size_t wDownLocalBytes = 0, wUpLocalBytes = 0, wInjLocalBytes = 0;
-    cudaEvent_t evWPush[4] = {nullptr, nullptr, nullptr, nullptr};
-    cudaEvent_t evWDone[4] = {nullptr, nullptr, nullptr, nullptr};
-    bool wUsedOnce[4] = {false, false, false, false};
+    cudaEvent_t evWPush[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t evWUnpackDone[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t evWConsumed[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
+    bool wUnpackOnce[4][2] = {{false, false}, {false, false}, {false, false}, {false, false}};
+    bool wConsumedOnce[4][2] = {{false, false}, {false, false}, {false, false}, {false, false}};
+    std::string wSlotKey[4][2];
 };
 static Qwen4Tp4HcAgState g_qwen4Tp4HcAg;
 
@@ -12806,14 +12945,68 @@ static bool EnsureQwen4Tp4HcAgInit(const int *devices4) {
     for (int r = 0; r < 4; ++r) {
         g_qwen4Tp4HcAg.devs[r] = devices4[r];
         cudaSetDevice(devices4[r]);
+        cudaStreamCreateWithFlags(&g_qwen4Tp4HcAg.hcWeightStream[r], cudaStreamNonBlocking);
         cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evChanPush[r], cudaEventDisableTiming);
         cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evChanDone[r], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evWPush[r], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evWDone[r], cudaEventDisableTiming);
+        for (int s = 0; s < 2; ++s) {
+            cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evWPush[r][s], cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evWUnpackDone[r][s], cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&g_qwen4Tp4HcAg.evWConsumed[r][s], cudaEventDisableTiming);
+        }
     }
     cudaSetDevice(prevDev);
     g_qwen4Tp4HcAg.initialized = true;
     return true;
+}
+
+static bool EnsureQwen4Tp4HcWeightBufsAll(const int *devices4, size_t downBytes, size_t upBytes, size_t injBytes,
+                                          void (*barrierFn)(void *), void *barrierCtx) {
+    if (g_qwen4Tp4HcAg.wDownLocalBytes >= downBytes &&
+        g_qwen4Tp4HcAg.wUpLocalBytes >= upBytes &&
+        g_qwen4Tp4HcAg.wInjLocalBytes >= injBytes) {
+        return true;
+    }
+    barrierFn(barrierCtx);
+    bool ok = true;
+    {
+        std::lock_guard<std::mutex> lock(g_qwen4Tp4HcAg.mu);
+        if (g_qwen4Tp4HcAg.wDownLocalBytes < downBytes ||
+            g_qwen4Tp4HcAg.wUpLocalBytes < upBytes ||
+            g_qwen4Tp4HcAg.wInjLocalBytes < injBytes) {
+            int prevDev = 0; cudaGetDevice(&prevDev);
+            for (int r = 0; r < 4 && ok; ++r) {
+                cudaSetDevice(devices4[r]);
+                cudaDeviceSynchronize();
+                for (int s = 0; s < 2 && ok; ++s) {
+                    if (g_qwen4Tp4HcAg.dWDownStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownStack[r][s]);
+                    if (g_qwen4Tp4HcAg.dWUpStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpStack[r][s]);
+                    if (g_qwen4Tp4HcAg.dWInjStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjStack[r][s]);
+                    if (g_qwen4Tp4HcAg.dWDownFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownFull[r][s]);
+                    if (g_qwen4Tp4HcAg.dWUpFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpFull[r][s]);
+                    if (g_qwen4Tp4HcAg.dWInjFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjFull[r][s]);
+                    if (cudaMalloc(&g_qwen4Tp4HcAg.dWDownStack[r][s], downBytes * 4) != cudaSuccess ||
+                        cudaMalloc(&g_qwen4Tp4HcAg.dWUpStack[r][s], upBytes * 4) != cudaSuccess ||
+                        cudaMalloc(&g_qwen4Tp4HcAg.dWInjStack[r][s], injBytes * 4) != cudaSuccess ||
+                        cudaMalloc(&g_qwen4Tp4HcAg.dWDownFull[r][s], downBytes * 4) != cudaSuccess ||
+                        cudaMalloc(&g_qwen4Tp4HcAg.dWUpFull[r][s], upBytes * 4) != cudaSuccess ||
+                        cudaMalloc(&g_qwen4Tp4HcAg.dWInjFull[r][s], injBytes * 4) != cudaSuccess) {
+                        ok = false;
+                    }
+                    g_qwen4Tp4HcAg.wUnpackOnce[r][s] = false;
+                    g_qwen4Tp4HcAg.wConsumedOnce[r][s] = false;
+                    g_qwen4Tp4HcAg.wSlotKey[r][s].clear();
+                }
+            }
+            if (ok) {
+                g_qwen4Tp4HcAg.wDownLocalBytes = downBytes;
+                g_qwen4Tp4HcAg.wUpLocalBytes = upBytes;
+                g_qwen4Tp4HcAg.wInjLocalBytes = injBytes;
+            }
+            cudaSetDevice(prevDev);
+        }
+    }
+    barrierFn(barrierCtx);
+    return ok;
 }
 
 } // namespace
@@ -13009,105 +13202,86 @@ bool FastllmCudaQwen4Tp4AllGatherChannels(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4Tp4AllGatherHcWeights(
-        int rank, const int *devices4,
-        const fastllm::Data &wDownLocal, const fastllm::Data &wUpLocal, const fastllm::Data &wInjLocal,
-        fastllm::Data &fullDownOut, fastllm::Data &fullUpOut, fastllm::Data &fullInjOut,
+bool FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+        int rank, const int *devices4, int slot, const char *key,
+        const void *wDownLocal, const void *wUpLocal, const void *wInjLocal,
+        int rankDim, int localCh, int groups,
         void (*barrierFn)(void *), void *barrierCtx) {
-    using namespace fastllm;
-    if (rank < 0 || rank >= 4 || !devices4 || !barrierFn ||
-        wDownLocal.dataDevice != CUDA || !wDownLocal.cudaData || wDownLocal.dataType != FLOAT16 ||
-        wUpLocal.dataDevice != CUDA || !wUpLocal.cudaData || wUpLocal.dataType != FLOAT16 ||
-        wInjLocal.dataDevice != CUDA || !wInjLocal.cudaData || wInjLocal.dataType != FLOAT16 ||
-        wDownLocal.dims.size() != 2 || wUpLocal.dims.size() != 2 || wInjLocal.dims.size() != 2) {
-        return false;
-    }
-    const int rankDim = wDownLocal.dims[0];
-    const int localCh = wDownLocal.dims[1];
-    const int groups = wInjLocal.dims[0];
-    if (wUpLocal.dims[0] != localCh || wUpLocal.dims[1] != rankDim || wInjLocal.dims[1] != localCh ||
-        (localCh % (groups * 8)) != 0 || (rankDim & 7) != 0) {
+    if (rank < 0 || rank >= 4 || !devices4 || (slot != 0 && slot != 1) || !key || !barrierFn ||
+        !wDownLocal || !wUpLocal || !wInjLocal || (localCh % (groups * 8)) != 0 || (rankDim & 7) != 0) {
         return false;
     }
     if (!EnsureQwen4Tp4P2PInit(devices4) || !EnsureQwen4Tp4HcAgInit(devices4)) return false;
-
-    const size_t downBytes = wDownLocal.GetBytes();
-    const size_t upBytes = wUpLocal.GetBytes();
-    const size_t injBytes = wInjLocal.GetBytes();
-    if (g_qwen4Tp4HcAg.wDownLocalBytes < downBytes || g_qwen4Tp4HcAg.wUpLocalBytes < upBytes ||
-        g_qwen4Tp4HcAg.wInjLocalBytes < injBytes) {
-        barrierFn(barrierCtx);
-        {
-            std::lock_guard<std::mutex> lock(g_qwen4Tp4HcAg.mu);
-            if (g_qwen4Tp4HcAg.wDownLocalBytes < downBytes || g_qwen4Tp4HcAg.wUpLocalBytes < upBytes ||
-                g_qwen4Tp4HcAg.wInjLocalBytes < injBytes) {
-                int prevDev = 0; cudaGetDevice(&prevDev);
-                for (int r = 0; r < 4; ++r) {
-                    cudaSetDevice(devices4[r]);
-                    cudaDeviceSynchronize();
-                    if (g_qwen4Tp4HcAg.dWDownStack[r]) cudaFree(g_qwen4Tp4HcAg.dWDownStack[r]);
-                    if (g_qwen4Tp4HcAg.dWUpStack[r]) cudaFree(g_qwen4Tp4HcAg.dWUpStack[r]);
-                    if (g_qwen4Tp4HcAg.dWInjStack[r]) cudaFree(g_qwen4Tp4HcAg.dWInjStack[r]);
-                    if (g_qwen4Tp4HcAg.dWDownFull[r]) cudaFree(g_qwen4Tp4HcAg.dWDownFull[r]);
-                    if (g_qwen4Tp4HcAg.dWUpFull[r]) cudaFree(g_qwen4Tp4HcAg.dWUpFull[r]);
-                    if (g_qwen4Tp4HcAg.dWInjFull[r]) cudaFree(g_qwen4Tp4HcAg.dWInjFull[r]);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWDownStack[r], downBytes * 4);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWUpStack[r], upBytes * 4);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWInjStack[r], injBytes * 4);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWDownFull[r], downBytes * 4);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWUpFull[r], upBytes * 4);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dWInjFull[r], injBytes * 4);
-                    g_qwen4Tp4HcAg.wUsedOnce[r] = false;
-                }
-                g_qwen4Tp4HcAg.wDownLocalBytes = downBytes;
-                g_qwen4Tp4HcAg.wUpLocalBytes = upBytes;
-                g_qwen4Tp4HcAg.wInjLocalBytes = injBytes;
-                cudaSetDevice(prevDev);
-            }
-        }
-        barrierFn(barrierCtx);
+    const size_t downBytes = size_t(rankDim) * localCh * sizeof(half);
+    const size_t upBytes = size_t(localCh) * rankDim * sizeof(half);
+    const size_t injBytes = size_t(groups) * localCh * sizeof(half);
+    if (!EnsureQwen4Tp4HcWeightBufsAll(devices4, downBytes, upBytes, injBytes, barrierFn, barrierCtx)) {
+        return false;
     }
+    if (g_qwen4Tp4HcAg.wSlotKey[rank][slot] == key) return true;
 
     const int myDev = devices4[rank];
     cudaSetDevice(myDev);
-    cudaStream_t stream = cudaStreamPerThread;
-    if (g_qwen4Tp4HcAg.wUsedOnce[rank]) {
-        for (int o = 0; o < 4; ++o) {
-            if (o != rank) cudaStreamWaitEvent(stream, g_qwen4Tp4HcAg.evWDone[o], 0);
+    cudaStream_t wStream = g_qwen4Tp4HcAg.hcWeightStream[rank];
+    // Wait for all peers' previous unpack on this slot to finish before overwriting their stack[slot]
+    for (int dst = 0; dst < 4; ++dst) {
+        if (g_qwen4Tp4HcAg.wUnpackOnce[dst][slot]) {
+            cudaStreamWaitEvent(wStream, g_qwen4Tp4HcAg.evWUnpackDone[dst][slot], 0);
         }
     }
-    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWDownStack[rank]) + size_t(rank) * downBytes,
-                    wDownLocal.cudaData, downBytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWUpStack[rank]) + size_t(rank) * upBytes,
-                    wUpLocal.cudaData, upBytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWInjStack[rank]) + size_t(rank) * injBytes,
-                    wInjLocal.cudaData, injBytes, cudaMemcpyDeviceToDevice, stream);
+    // Posted P2P WRITE (PUSH) at full 12.59 GB/s on dedicated DMA stream!
+    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWDownStack[rank][slot]) + size_t(rank) * downBytes,
+                    wDownLocal, downBytes, cudaMemcpyDeviceToDevice, wStream);
+    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWUpStack[rank][slot]) + size_t(rank) * upBytes,
+                    wUpLocal, upBytes, cudaMemcpyDeviceToDevice, wStream);
+    cudaMemcpyAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWInjStack[rank][slot]) + size_t(rank) * injBytes,
+                    wInjLocal, injBytes, cudaMemcpyDeviceToDevice, wStream);
     for (int step = 1; step < 4; ++step) {
         const int dst = (rank + step) & 3;
-        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWDownStack[dst]) + size_t(rank) * downBytes,
-                            devices4[dst], wDownLocal.cudaData, myDev, downBytes, stream);
-        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWUpStack[dst]) + size_t(rank) * upBytes,
-                            devices4[dst], wUpLocal.cudaData, myDev, upBytes, stream);
-        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWInjStack[dst]) + size_t(rank) * injBytes,
-                            devices4[dst], wInjLocal.cudaData, myDev, injBytes, stream);
+        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWDownStack[dst][slot]) + size_t(rank) * downBytes,
+                            devices4[dst], wDownLocal, myDev, downBytes, wStream);
+        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWUpStack[dst][slot]) + size_t(rank) * upBytes,
+                            devices4[dst], wUpLocal, myDev, upBytes, wStream);
+        cudaMemcpyPeerAsync(static_cast<char *>(g_qwen4Tp4HcAg.dWInjStack[dst][slot]) + size_t(rank) * injBytes,
+                            devices4[dst], wInjLocal, myDev, injBytes, wStream);
     }
-    cudaEventRecord(g_qwen4Tp4HcAg.evWPush[rank], stream);
+    cudaEventRecord(g_qwen4Tp4HcAg.evWPush[rank][slot], wStream);
     barrierFn(barrierCtx);
-    for (int o = 0; o < 4; ++o) {
-        if (o != rank) cudaStreamWaitEvent(stream, g_qwen4Tp4HcAg.evWPush[o], 0);
+    for (int src = 0; src < 4; ++src) {
+        if (src != rank) cudaStreamWaitEvent(wStream, g_qwen4Tp4HcAg.evWPush[src][slot], 0);
     }
-    Qwen4UnpackHcWeights4Kernel<<<256, 256, 0, stream>>>(
-        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWDownStack[rank]),
-        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWUpStack[rank]),
-        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWInjStack[rank]),
-        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWDownFull[rank]),
-        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWUpFull[rank]),
-        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWInjFull[rank]),
+    if (g_qwen4Tp4HcAg.wConsumedOnce[rank][slot]) {
+        cudaStreamWaitEvent(wStream, g_qwen4Tp4HcAg.evWConsumed[rank][slot], 0);
+    }
+    Qwen4UnpackHcWeights4Kernel<<<256, 256, 0, wStream>>>(
+        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWDownStack[rank][slot]),
+        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWUpStack[rank][slot]),
+        reinterpret_cast<const uint4 *>(g_qwen4Tp4HcAg.dWInjStack[rank][slot]),
+        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWDownFull[rank][slot]),
+        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWUpFull[rank][slot]),
+        reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWInjFull[rank][slot]),
         rankDim, groups, localCh / groups);
-    cudaEventRecord(g_qwen4Tp4HcAg.evWDone[rank], stream);
-    barrierFn(barrierCtx);
-    g_qwen4Tp4HcAg.wUsedOnce[rank] = true;
+    cudaEventRecord(g_qwen4Tp4HcAg.evWUnpackDone[rank][slot], wStream);
+    g_qwen4Tp4HcAg.wUnpackOnce[rank][slot] = true;
+    g_qwen4Tp4HcAg.wSlotKey[rank][slot] = key;
+    return cudaGetLastError() == cudaSuccess;
+}
 
+bool FastllmCudaQwen4Tp4AcquireHcWeightsAsync(
+        int rank, const int *devices4, int slot, const char *key,
+        const void *wDownLocal, const void *wUpLocal, const void *wInjLocal,
+        int rankDim, int localCh, int groups,
+        fastllm::Data &fullDownOut, fastllm::Data &fullUpOut, fastllm::Data &fullInjOut,
+        void (*barrierFn)(void *), void *barrierCtx) {
+    using namespace fastllm;
+    if (!FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+            rank, devices4, slot, key, wDownLocal, wUpLocal, wInjLocal,
+            rankDim, localCh, groups, barrierFn, barrierCtx)) {
+        return false;
+    }
+    const int myDev = devices4[rank];
+    cudaSetDevice(myDev);
+    cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4HcAg.evWUnpackDone[rank][slot], 0);
     auto wrapBorrowed = [&](Data &out, void *ptr, const std::vector<int> &dims) {
         out.FreeSpace();
         out.dataType = FLOAT16;
@@ -13122,8 +13296,15 @@ bool FastllmCudaQwen4Tp4AllGatherHcWeights(
         out.expansionSize = out.Count(0);
         out.expansionBytes = out.GetBytes();
     };
-    wrapBorrowed(fullDownOut, g_qwen4Tp4HcAg.dWDownFull[rank], {rankDim, localCh * 4});
-    wrapBorrowed(fullUpOut, g_qwen4Tp4HcAg.dWUpFull[rank], {localCh * 4, rankDim});
-    wrapBorrowed(fullInjOut, g_qwen4Tp4HcAg.dWInjFull[rank], {groups, localCh * 4});
+    wrapBorrowed(fullDownOut, g_qwen4Tp4HcAg.dWDownFull[rank][slot], {rankDim, localCh * 4});
+    wrapBorrowed(fullUpOut, g_qwen4Tp4HcAg.dWUpFull[rank][slot], {localCh * 4, rankDim});
+    wrapBorrowed(fullInjOut, g_qwen4Tp4HcAg.dWInjFull[rank][slot], {groups, localCh * 4});
     return cudaGetLastError() == cudaSuccess;
+}
+
+void FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(int rank, const int *devices4, int slot) {
+    if (rank < 0 || rank >= 4 || !devices4 || (slot != 0 && slot != 1) || !g_qwen4Tp4HcAg.initialized) return;
+    cudaSetDevice(devices4[rank]);
+    cudaEventRecord(g_qwen4Tp4HcAg.evWConsumed[rank][slot], cudaStreamPerThread);
+    g_qwen4Tp4HcAg.wConsumedOnce[rank][slot] = true;
 }

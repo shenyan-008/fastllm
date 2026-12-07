@@ -4,11 +4,18 @@ bool FastllmCudaQwen4Tp4P2PArBeginOverlap(int rank, const int *devices4);
 bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void *data, int count, int dataType,
                                              void (*barrierFn)(void *), void *barrierCtx, int *outSlot);
 void FastllmCudaQwen4Tp4P2PArWaitTile(int rank, int slot);
-bool FastllmCudaQwen4Tp4AllGatherHcWeights(
-        int rank, const int *devices4,
-        const fastllm::Data &wDownLocal, const fastllm::Data &wUpLocal, const fastllm::Data &wInjLocal,
+bool FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+        int rank, const int *devices4, int slot, const char *key,
+        const void *wDownLocal, const void *wUpLocal, const void *wInjLocal,
+        int rankDim, int localCh, int groups,
+        void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4Tp4AcquireHcWeightsAsync(
+        int rank, const int *devices4, int slot, const char *key,
+        const void *wDownLocal, const void *wUpLocal, const void *wInjLocal,
+        int rankDim, int localCh, int groups,
         fastllm::Data &fullDownOut, fastllm::Data &fullUpOut, fastllm::Data &fullInjOut,
         void (*barrierFn)(void *), void *barrierCtx);
+void FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(int rank, const int *devices4, int slot);
 #endif
 #include <random>
 #include "utils/qwen38_hybrid.h"
@@ -10460,17 +10467,33 @@ namespace fastllm {
             Data downScratch, injectScratch, upScratch;
             Data fullDownAg, fullUpAg, fullInjAg;
             Data *down = nullptr, *inject = nullptr, *up = nullptr;
+            int acquiredHcSlot = -1;
+            struct HcReleaseGuard {
+                int rank = -1;
+                const int *devs = nullptr;
+                int slot = -1;
+                ~HcReleaseGuard() {
+                    if (slot >= 0 && devs) FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(rank, devs, slot);
+                }
+            } hcReleaseGuard;
             if (model.tpShardedHc && model.threadTpRank >= 0 && model.threadTpOwner &&
                 model.threadTpOwner->devices.size() == 4) {
-                if (!FastllmCudaQwen4Tp4AllGatherHcWeights(
+                const int hcSlot = (prefix.find("mlp_hyper_connection") != std::string::npos) ? 1 : 0;
+                const Data &locDown = model.weight[prefix + "input_mix_weight_down.weight"];
+                const Data &locUp = model.weight[prefix + "input_mix_weight_up.weight"];
+                const Data &locInj = model.weight[prefix + "block_inject_weight.weight"];
+                if (!FastllmCudaQwen4Tp4AcquireHcWeightsAsync(
                         model.threadTpRank, model.threadTpOwner->devices.data(),
-                        model.weight[prefix + "input_mix_weight_down.weight"],
-                        model.weight[prefix + "input_mix_weight_up.weight"],
-                        model.weight[prefix + "block_inject_weight.weight"],
+                        hcSlot, prefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
+                        locDown.dims[0], locDown.dims[1], locInj.dims[0],
                         fullDownAg, fullUpAg, fullInjAg,
                         [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, model.threadTpOwner)) {
                     return false;
                 }
+                acquiredHcSlot = hcSlot;
+                hcReleaseGuard.rank = model.threadTpRank;
+                hcReleaseGuard.devs = model.threadTpOwner->devices.data();
+                hcReleaseGuard.slot = acquiredHcSlot;
                 down = &fullDownAg;
                 up = &fullUpAg;
                 inject = &fullInjAg;
@@ -11312,6 +11335,23 @@ namespace fastllm {
                                      inputIds.dims[1] >= 1024 &&
                                      !(f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == FirstGlobalFullAttentionLayer()));
         allowDeferPrefillAllReduce = canDeferAttnAr;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (tpShardedHc && threadTpRank >= 0 && threadTpOwner &&
+            threadTpOwner->devices.size() == 4 &&
+            inputIds.dims[1] >= 512 && !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr) {
+            const std::string nextMlpPrefix = layerPrefix + "mlp_hyper_connection.";
+            const Data &locDown = weight[nextMlpPrefix + "input_mix_weight_down.weight"];
+            const Data &locUp = weight[nextMlpPrefix + "input_mix_weight_up.weight"];
+            const Data &locInj = weight[nextMlpPrefix + "block_inject_weight.weight"];
+            if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
+                FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+                    threadTpRank, threadTpOwner->devices.data(),
+                    1, nextMlpPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
+                    locDown.dims[0], locDown.dims[1], locInj.dims[0],
+                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+            }
+        }
+#endif
         if (this->IsLinearAttentionLayer(layer)) {
             RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
                                pastKeyValues[layer].second, attentionOutput,
@@ -11410,6 +11450,25 @@ namespace fastllm {
             mlpNorm.FreeSpace();
             mlpProjection.FreeSpace();
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (tpShardedHc && threadTpRank >= 0 && threadTpOwner &&
+            threadTpOwner->devices.size() == 4 &&
+            inputIds.dims[1] >= 512 && !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr &&
+            layer + 1 < this->block_cnt && layer + 1 != this->pleLayer) {
+            const std::string nextAttnPrefix = languagePrefix + "layers." +
+                std::to_string(layer + 1) + ".attn_hyper_connection.";
+            const Data &locDown = weight[nextAttnPrefix + "input_mix_weight_down.weight"];
+            const Data &locUp = weight[nextAttnPrefix + "input_mix_weight_up.weight"];
+            const Data &locInj = weight[nextAttnPrefix + "block_inject_weight.weight"];
+            if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
+                FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+                    threadTpRank, threadTpOwner->devices.data(),
+                    0, nextAttnPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
+                    locDown.dims[0], locDown.dims[1], locInj.dims[0],
+                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+            }
+        }
+#endif
         return false;
     }
 
