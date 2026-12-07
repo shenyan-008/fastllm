@@ -5,6 +5,7 @@
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
                                      void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count, int dataType, int deviceId);
 void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
 void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int tpCount,
                                             const void *cpuPtr, size_t bytes, size_t reserveBytes);
@@ -773,6 +774,12 @@ namespace fastllm {
             return;
         }
 #ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) <= 8192 &&
+            FastllmCudaCustomPushAllReduce4(data.cudaData, data.cudaData, int(data.Count(0)), int(data.dataType), device)) {
+            return;
+        }
         if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
             !FastllmCudaGraphIsCapturingFast() &&
             FastllmCudaQwen4Tp4P2PAllReduce(

@@ -48,6 +48,12 @@
 #include "devices/cuda/fastllm-moe-prefetch.h"
 #endif
 #include "fastllm-multicuda.cuh"
+#ifndef USE_ROCM
+namespace fastllm::qwen4 {
+bool ConvertFp32ToBf16(const Data &src, Data &dst);
+bool ConvertBf16ToFp32(const Data &src, Data &dst);
+}
+#endif
 #endif
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -10378,6 +10384,12 @@ namespace fastllm {
         void AdvanceHyperResidual(const Data &block, const Data &injection, Data &weight,
                                   Data &normalized, Data *projection = nullptr) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (hiddenStates && hiddenStates->dataType == DataType::BFLOAT16) {
+                if (qwen4::ConvertBf16ToFp32(*hiddenStates, *nextHiddenStates)) {
+                    std::swap(hiddenStates, nextHiddenStates);
+                    nextHiddenStates->FreeSpace();
+                }
+            }
             if (projection && !qwen4MtpDecodeEquivalentTarget) {
                 // Each CTA reads and updates its own residual row. Only consume
                 // local workspace storage; a pipeline or verifier may retain its input.
@@ -10404,7 +10416,7 @@ namespace fastllm {
             if (qwen4MtpDecodeEquivalentTarget ||
                 verificationCapture != nullptr ||
                 !hiddenStates || hiddenStates->dataDevice != DataDevice::CUDA ||
-                hiddenStates->dataType != DataType::FLOAT32 ||
+                (hiddenStates->dataType != DataType::FLOAT32 && hiddenStates->dataType != DataType::BFLOAT16) ||
                 hiddenStates->dims.size() != 3 || hiddenStates->dims[0] != 1) {
                 return false;
             }
@@ -10433,7 +10445,7 @@ namespace fastllm {
                 !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed;
             Data &dest = consume ? *hiddenStates : *nextHiddenStates;
             if (!consume) {
-                dest.dataType = DataType::FLOAT32;
+                dest.dataType = hiddenStates->dataType;
                 dest.UpdateUnitSize();
                 dest.Resize(hiddenStates->dims);
                 dest.ToDevice(DataDevice::CUDA, {device}, false);
@@ -11231,6 +11243,19 @@ namespace fastllm {
         const DataType mlpPrefillType = (dataType == FLOAT16 &&
             executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
             ? DataType::FLOAT16 : DataType::FLOAT32;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (layer == this->pleLayer && FastllmCudaRuntimeArch() == 75 &&
+            !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr &&
+            hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
+            hiddenStates->dataType == DataType::FLOAT32 &&
+            hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
+            hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
+            if (qwen4::ConvertFp32ToBf16(*hiddenStates, *f.nextHiddenStates)) {
+                std::swap(f.hiddenStates, f.nextHiddenStates);
+                f.nextHiddenStates->FreeSpace();
+            }
+        }
+#endif
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
                 mlpHyperPrefix, f.layerData->mlpInput, f.mlpBlock->injection, mlpPrefillType)) {
 #ifdef USE_CUDA
@@ -11287,7 +11312,7 @@ namespace fastllm {
             if (!qwen4MtpDecodeEquivalentTarget &&
                 f.verificationCapture == nullptr &&
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
-                hiddenStates->dataType == DataType::FLOAT32 &&
+                (hiddenStates->dataType == DataType::FLOAT32 || hiddenStates->dataType == DataType::BFLOAT16) &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
                 hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
                 carryMlpBlock = true;
@@ -11316,6 +11341,14 @@ namespace fastllm {
             // At a device boundary, carry only the residual and compute
             // the norm/projection on the receiving device; carrying both
             // intermediates would transfer the large activation again.
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (hiddenStates && hiddenStates->dataType == DataType::BFLOAT16) {
+                if (qwen4::ConvertBf16ToFp32(*hiddenStates, *nextHiddenStates)) {
+                    std::swap(hiddenStates, nextHiddenStates);
+                    nextHiddenStates->FreeSpace();
+                }
+            }
+#endif
             HyperCombine(*hiddenStates, mlpOutput, mlpInjection,
                          *nextHiddenStates);
             std::swap(hiddenStates, nextHiddenStates);

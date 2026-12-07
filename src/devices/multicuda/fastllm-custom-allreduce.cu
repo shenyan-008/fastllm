@@ -4352,6 +4352,47 @@ bool FastllmCudaCustomAllReduce(void *data, void *dest, int count,
     return RunCustomArCandidate(data, dest, count, dataType, deviceId, true);
 }
 
+// Fast device-only staged 4-GPU FP16 Push16B AllReduce: zero pointer registration,
+// zero host barriers, zero D2D staging memcpy. Used by eager small-batch TP4 steps (e.g. MTP draft).
+bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count,
+                                     int dataType, int deviceId) {
+    if (dataType != fastllm::DataType::FLOAT16 || count <= 0 || count > 8192 || (count & 7) != 0) {
+        return false;
+    }
+    if (!data || !dest || (((uintptr_t)data | (uintptr_t)dest) & 15u) != 0) {
+        return false;
+    }
+    static const bool allowPush16B = []() {
+        const char *e = std::getenv("FASTLLM_DISABLE_PUSH16B_AR");
+        return !(e && e[0] == '1');
+    }();
+    if (!allowPush16B) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.push16BReady || state.devices.size() != 4) {
+        return false;
+    }
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) {
+            rank = i;
+            break;
+        }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPush16BFp16Kernel4<<<4, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const half *>(data),
+        reinterpret_cast<half *>(dest),
+        state.push16BPtrs.buf[rank],
+        state.push16BFlags,
+        state.push16BFlags.flag[rank],
+        count / 8, rank, state.push16BPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
 // The consumer lives on the first device. Peers publish their BF16 inputs
 // and keep them alive through the final barrier without reading other shards.
 bool FastllmCudaCustomReduceOwnerBF16(void *data, int count, int owner, int device) {

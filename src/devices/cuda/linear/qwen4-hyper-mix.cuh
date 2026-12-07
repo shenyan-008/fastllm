@@ -7,8 +7,10 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
                  const Data *scales, const Data *affine) {
     const int arch = FastllmCudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
+    const bool factoredBf16 = (scales != nullptr && halfNormalized != nullptr && normalized.dataType == BFLOAT16);
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
-        (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) || normalized.dataType != FLOAT32 ||
+        (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) ||
+        (normalized.dataType != FLOAT32 && !factoredBf16) ||
         !DenseOn(down, devices) || !DenseOn(inject, devices) || !DenseOn(up, devices) ||
         down.dataType != FLOAT16 || inject.dataType != FLOAT16 || up.dataType != FLOAT16 ||
         down.dims.size() != 2 || (arch != 60 && arch < 70)) return false;

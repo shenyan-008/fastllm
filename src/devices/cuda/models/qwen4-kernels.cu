@@ -1952,6 +1952,81 @@ namespace {
         *dst = v;
 #endif
     }
+    __device__ __forceinline__ float Qwen4Bf16BitsToFloat(uint16_t b) {
+        return __uint_as_float(static_cast<uint32_t>(b) << 16);
+    }
+    __device__ __forceinline__ uint16_t Qwen4FloatToBf16Bits(float f) {
+        uint32_t u = __float_as_uint(f);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    }
+    __global__ void Qwen4Fp32ToBf16Vec4Kernel(const float4 * __restrict__ src, ushort4 * __restrict__ dst, size_t nVec4) {
+        const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < nVec4) {
+            const float4 v = src[i];
+            dst[i] = make_ushort4(
+                Qwen4FloatToBf16Bits(v.x), Qwen4FloatToBf16Bits(v.y),
+                Qwen4FloatToBf16Bits(v.z), Qwen4FloatToBf16Bits(v.w));
+        }
+    }
+    __global__ void Qwen4Bf16ToFp32Vec4Kernel(const ushort4 * __restrict__ src, float4 * __restrict__ dst, size_t nVec4) {
+        const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < nVec4) {
+            const ushort4 v = src[i];
+            dst[i] = make_float4(
+                Qwen4Bf16BitsToFloat(v.x), Qwen4Bf16BitsToFloat(v.y),
+                Qwen4Bf16BitsToFloat(v.z), Qwen4Bf16BitsToFloat(v.w));
+        }
+    }
+    template<int Threads, int Tiles, class Block>
+    __global__ void Qwen4FactoredPrefillNormBf16(const ushort4 *input, const Block *block,
+            const void *injection, int injectionType, const float4 *weight, ushort4 *residual,
+            float *scales, ushort4 *projection, int vectors, int groups, float eps) {
+        const int item = blockIdx.x, group = item % groups;
+        const uint64_t base = uint64_t(item) * vectors, blockBase = uint64_t(item / groups) * vectors;
+        const float gate = Qwen4CudaLoadActivation(injection, injectionType, item);
+        float4 retained[Tiles];
+        float sum = 0;
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            const int i = threadIdx.x + tile * Threads;
+            if (i >= vectors) continue;
+            const ushort4 oldB = input[base + i];
+            const float4 b = Qwen4LoadBlock4(block, blockBase + i);
+            const float4 y = {
+                Qwen4Bf16BitsToFloat(oldB.x) + b.x * gate,
+                Qwen4Bf16BitsToFloat(oldB.y) + b.y * gate,
+                Qwen4Bf16BitsToFloat(oldB.z) + b.z * gate,
+                Qwen4Bf16BitsToFloat(oldB.w) + b.w * gate};
+            retained[tile] = y;
+            residual[base + i] = make_ushort4(
+                Qwen4FloatToBf16Bits(y.x), Qwen4FloatToBf16Bits(y.y),
+                Qwen4FloatToBf16Bits(y.z), Qwen4FloatToBf16Bits(y.w));
+            sum += y.x * y.x + y.y * y.y + y.z * y.z + y.w * y.w;
+        }
+        __shared__ float warps[Threads / 32], scale;
+        const int lane = threadIdx.x % 32;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane == 0) warps[threadIdx.x / 32] = sum;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            sum = lane < Threads / 32 ? warps[lane] : 0.f;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+            if (lane == 0) scales[item] = scale = rsqrtf(sum / (vectors * 4) + eps);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            const int i = threadIdx.x + tile * Threads;
+            if (i >= vectors) continue;
+            const float4 x = retained[tile], w = weight[group * vectors + i];
+            projection[base + i] = make_ushort4(
+                __half_as_ushort(__float2half_rz(x.x * scale * w.x)), __half_as_ushort(__float2half_rz(x.y * scale * w.y)),
+                __half_as_ushort(__float2half_rz(x.z * scale * w.z)), __half_as_ushort(__float2half_rz(x.w * scale * w.w)));
+        }
+    }
     template<int Threads, int Tiles, class Block>
     __global__ void Qwen4FactoredPrefillNorm(const float4 *input, const Block *block,
             const void *injection, int injectionType, const float4 *weight, float4 *residual,
@@ -6056,13 +6131,40 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
 
 #ifndef USE_ROCM
 namespace fastllm::qwen4 {
+bool ConvertFp32ToBf16(const Data &src, Data &dst) {
+    if (src.dataDevice != CUDA || src.dataType != FLOAT32 || !src.cudaData ||
+        src.dataDeviceIds.size() != 1 || src.dataDeviceIds.front() != FastllmCudaGetDevice()) return false;
+    const size_t total = src.Count(0);
+    if ((total & 3) != 0) return false;
+    const int device = src.dataDeviceIds.front();
+    if (!PrepareOutput(dst, BFLOAT16, src.dims, device)) return false;
+    const size_t nVec4 = total >> 2;
+    Qwen4Fp32ToBf16Vec4Kernel<<<(nVec4 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const float4 *>(src.cudaData), static_cast<ushort4 *>(dst.cudaData), nVec4);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool ConvertBf16ToFp32(const Data &src, Data &dst) {
+    if (src.dataDevice != CUDA || src.dataType != BFLOAT16 || !src.cudaData ||
+        src.dataDeviceIds.size() != 1 || src.dataDeviceIds.front() != FastllmCudaGetDevice()) return false;
+    const size_t total = src.Count(0);
+    if ((total & 3) != 0) return false;
+    const int device = src.dataDeviceIds.front();
+    if (!PrepareOutput(dst, FLOAT32, src.dims, device)) return false;
+    const size_t nVec4 = total >> 2;
+    Qwen4Bf16ToFp32Vec4Kernel<<<(nVec4 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const ushort4 *>(src.cudaData), static_cast<float4 *>(dst.cudaData), nVec4);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
                      int groups, float eps, Data &residual, Data &scales, Data &projection) {
     constexpr int threads = 512, tiles = 2;
     if (&input == &residual && (input.isFake || input.cudaDataBorrowed || !input.cudaData ||
         input.expansionBytes < input.GetBytes())) return false;
+    const bool isBf16 = (input.dataType == BFLOAT16);
     if (groups != 4 || input.dims.empty() || input.dims.back() <= 0 ||
-        input.dims.back() % (4 * groups) || input.dataType != FLOAT32 || weight.dataType != FLOAT32 ||
+        input.dims.back() % (4 * groups) || (input.dataType != FLOAT32 && !isBf16) || weight.dataType != FLOAT32 ||
         !Qwen4CudaActivationType(block.dataType) || !Qwen4CudaActivationType(injection.dataType) ||
         input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != FastllmCudaGetDevice()) return false;
     const int width = input.dims.back() / groups;
@@ -6073,14 +6175,22 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     for (const Data *tensor : {&input, &block, &injection, &weight})
         if (!DenseOn(*tensor, input.dataDeviceIds) || uintptr_t(tensor->cudaData) % 16) return false;
     const int device = input.dataDeviceIds.front(), rows = int(n);
-    if (!PrepareOutput(residual, FLOAT32, input.dims, device) ||
+    const DataType resType = isBf16 ? BFLOAT16 : FLOAT32;
+    if (!PrepareOutput(residual, resType, input.dims, device) ||
         !PrepareOutput(scales, FLOAT32, {rows, groups}, device) ||
         !PrepareOutput(projection, FLOAT16, input.dims, device)) return false;
     auto launch = [&](auto *values) {
-        Qwen4FactoredPrefillNorm<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
-            static_cast<const float4 *>(input.cudaData), values, injection.cudaData, int(injection.dataType),
-            static_cast<const float4 *>(weight.cudaData), static_cast<float4 *>(residual.cudaData),
-            static_cast<float *>(scales.cudaData), static_cast<ushort4 *>(projection.cudaData), width / 4, groups, eps);
+        if (isBf16) {
+            Qwen4FactoredPrefillNormBf16<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
+                static_cast<const ushort4 *>(input.cudaData), values, injection.cudaData, int(injection.dataType),
+                static_cast<const float4 *>(weight.cudaData), static_cast<ushort4 *>(residual.cudaData),
+                static_cast<float *>(scales.cudaData), static_cast<ushort4 *>(projection.cudaData), width / 4, groups, eps);
+        } else {
+            Qwen4FactoredPrefillNorm<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
+                static_cast<const float4 *>(input.cudaData), values, injection.cudaData, int(injection.dataType),
+                static_cast<const float4 *>(weight.cudaData), static_cast<float4 *>(residual.cudaData),
+                static_cast<float *>(scales.cudaData), static_cast<ushort4 *>(projection.cudaData), width / 4, groups, eps);
+        }
     };
     if (block.dataType == FLOAT32) launch(static_cast<const float *>(block.cudaData));
     else if (block.dataType == FLOAT16) launch(static_cast<const half *>(block.cudaData));

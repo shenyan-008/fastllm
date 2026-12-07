@@ -7161,12 +7161,6 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
 }
 
 namespace {
-__device__ __forceinline__ unsigned FastllmSm75Fp8PairToHalf2(unsigned short packed) {
-    // Unscaled FP8 -> FP16 (values are fp8 / 256.0f); caller folds * 256.0f into per-block bScale.
-    const unsigned x = __byte_perm(static_cast<unsigned>(packed), 0u, 0x1404u);
-    return (x & 0x80008000u) | ((x & 0x7f007f00u) >> 1);
-}
-
 __device__ __forceinline__ uint32_t FastllmSm75Fp8PairPrmt(uint32_t x, uint32_t sel) {
     uint32_t u;
     asm("prmt.b32 %0, %1, 0, %2;" : "=r"(u) : "r"(x), "r"(sel));
@@ -7179,10 +7173,6 @@ __device__ __forceinline__ uint4 FastllmSm75Fp8Dequant8(uint2 bits) {
         FastllmSm75Fp8PairPrmt(bits.x, 0x4342u),
         FastllmSm75Fp8PairPrmt(bits.y, 0x4140u),
         FastllmSm75Fp8PairPrmt(bits.y, 0x4342u));
-}
-
-__device__ __forceinline__ uint4 FastllmSm75Fp8Load8(const uint8_t *ptr) {
-    return FastllmSm75Fp8Dequant8(__ldg(reinterpret_cast<const uint2 *>(ptr)));
 }
 
 __global__ void Sm75MoeCountKernel(const int32_t * __restrict__ indices, int32_t * __restrict__ expertCounts,
@@ -7564,7 +7554,8 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
         return false;
     }
     if (sharedFp32 && (sharedFp32->dataDevice != fastllm::DataDevice::CUDA ||
-                       sharedFp32->dataType != fastllm::DataType::FLOAT32 ||
+                       (sharedFp32->dataType != fastllm::DataType::FLOAT32 &&
+                        sharedFp32->dataType != fastllm::DataType::FLOAT16) ||
                        sharedFp32->cudaData == nullptr ||
                        sharedFp32->Count(0) != uint64_t(batch) * hidden)) {
         return false;
@@ -7592,11 +7583,19 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
         useHalf2Atomic ? 0 : size_t(batch) * hidden);
     if (!scratch) return false;
 
-    output.dataDevice = input.dataDevice;
-    output.dataDeviceIds = input.dataDeviceIds;
-    output.dataType = fastllm::DataType::FLOAT16;
-    output.Resize({batch, hidden});
-    output.Allocate(false);
+    const bool inPlaceSharedHalf = (sharedFp32 != nullptr &&
+                                    sharedFp32->dataType == fastllm::DataType::FLOAT16 &&
+                                    output.dataDevice == fastllm::DataDevice::CUDA &&
+                                    output.dataType == fastllm::DataType::FLOAT16 &&
+                                    output.cudaData == sharedFp32->cudaData &&
+                                    output.Count(0) == uint64_t(batch) * hidden);
+    if (!inPlaceSharedHalf) {
+        output.dataDevice = input.dataDevice;
+        output.dataDeviceIds = input.dataDeviceIds;
+        output.dataType = fastllm::DataType::FLOAT16;
+        output.Resize({batch, hidden});
+        output.Allocate(false);
+    }
 
     void *cudaInputRaw = FastllmCudaPrepareInput(input);
     half *cudaOutput = (half *)FastllmCudaPrepareOutput(output);
@@ -7615,9 +7614,16 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
 
     cudaMemsetAsync(scratch->expertCounts, 0, size_t(experts) * sizeof(int32_t), stream);
     if (useHalf2Atomic) {
-        // Initialize output directly with sharedOutput (FP32 -> FP16); saves 32MB fp32Out memset + join!
-        Sm75MoeFp32ToHalfKernel<<<((batch * hidden) / 2 + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const float *>(sharedFp32->cudaData), cudaOutput, (batch * hidden) / 2);
+        if (sharedFp32->dataType == fastllm::DataType::FLOAT16) {
+            if (static_cast<const void *>(sharedFp32->cudaData) != static_cast<const void *>(cudaOutput)) {
+                cudaMemcpyAsync(cudaOutput, sharedFp32->cudaData,
+                                size_t(batch) * hidden * sizeof(half), cudaMemcpyDeviceToDevice, stream);
+            }
+        } else {
+            // Initialize output directly with sharedOutput (FP32 -> FP16); saves 32MB fp32Out memset + join!
+            Sm75MoeFp32ToHalfKernel<<<((batch * hidden) / 2 + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const float *>(sharedFp32->cudaData), cudaOutput, (batch * hidden) / 2);
+        }
     } else {
         cudaMemsetAsync(scratch->fp32Out, 0, size_t(batch) * hidden * sizeof(float), stream);
     }

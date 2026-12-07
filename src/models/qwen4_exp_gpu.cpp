@@ -187,6 +187,10 @@ namespace fastllm {
         const auto mT0 = subNow();
         qwen4::ResidentExpertPrefill expertPrefill;
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
+            if (fp16Reduction && gpuPrefill && flattened.dims[0] > 64 && FastllmCudaRuntimeArch() == 75) {
+                sharedOutput.dataType = FLOAT16;
+                sharedOutput.UpdateUnitSize();
+            }
             projectedShared = expertPrefill.ProjectRouterAndShared(flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"], weight[mlp + "shared_expert.down_proj.weight"],
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
@@ -339,32 +343,38 @@ namespace fastllm {
             return;
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
-            sharedOutput.dataType == FLOAT32 &&
-            FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedOutput,
-                                                  output, moeWeights.data(),
-                                                  (int)moeWeights.size())) {
-            const auto mT3 = subNow();
-            FastllmCudaGraphMarkParallelJoin(deviceLayer);
-            output.Reshape(input.dims);
-            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-            if (reduceOutput) ThreadTpAllReduce(output);
-            if (doSub) {
-                const auto mT4 = subNow();
-                sMoeShared += subMs(mT0, mT1);
-                sMoeTopk += subMs(mT1, mT2);
-                sMoeKernel += subMs(mT2, mT3);
-                sMoeAr += subMs(mT3, mT4);
-                sMoeLayers++;
-                if (sMoeLayers == 40) {
-                    printf("[SubProf-MoE40] tok=%d shared+router=%.1f topk=%.1f tcMoe=%.1f allreduce=%.1f sum=%.1fms\n",
-                           flattened.dims[0], sMoeShared, sMoeTopk, sMoeKernel, sMoeAr,
-                           sMoeShared + sMoeTopk + sMoeKernel + sMoeAr);
-                    fflush(stdout);
-                    sMoeShared = sMoeTopk = sMoeKernel = sMoeAr = 0;
-                    sMoeLayers = 0;
+            (sharedOutput.dataType == FLOAT32 || sharedOutput.dataType == FLOAT16)) {
+            const bool swapInPlace = (sharedOutput.dataType == FLOAT16 && !output.isFake &&
+                                      !sharedOutput.isFake && !sharedOutput.cudaDataBorrowed);
+            if (swapInPlace) std::swap(output, sharedOutput);
+            const Data &sharedArg = swapInPlace ? output : sharedOutput;
+            if (FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
+                                                      output, moeWeights.data(),
+                                                      (int)moeWeights.size())) {
+                const auto mT3 = subNow();
+                FastllmCudaGraphMarkParallelJoin(deviceLayer);
+                output.Reshape(input.dims);
+                ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+                if (reduceOutput) ThreadTpAllReduce(output);
+                if (doSub) {
+                    const auto mT4 = subNow();
+                    sMoeShared += subMs(mT0, mT1);
+                    sMoeTopk += subMs(mT1, mT2);
+                    sMoeKernel += subMs(mT2, mT3);
+                    sMoeAr += subMs(mT3, mT4);
+                    sMoeLayers++;
+                    if (sMoeLayers == 40) {
+                        printf("[SubProf-MoE40] tok=%d shared+router=%.1f topk=%.1f tcMoe=%.1f allreduce=%.1f sum=%.1fms\n",
+                               flattened.dims[0], sMoeShared, sMoeTopk, sMoeKernel, sMoeAr,
+                               sMoeShared + sMoeTopk + sMoeKernel + sMoeAr);
+                        fflush(stdout);
+                        sMoeShared = sMoeTopk = sMoeKernel = sMoeAr = 0;
+                        sMoeLayers = 0;
+                    }
                 }
+                return;
             }
-            return;
+            if (swapInPlace) std::swap(output, sharedOutput);
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
             sharedOutput.dataType == FLOAT32 &&

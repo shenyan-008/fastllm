@@ -744,9 +744,140 @@ void FastllmQwen4HyperMixTCKernel(
 #endif
 }
 
+// SM75 4-Warp Double-Buffered K_STEP=64 Tensor Core (m16n8k16) fused multi-row (2..8)
+// HC up-projection + 4-group mix. 1 warp per group -> 0 cross-warp reduction, 128 CTAs
+// fit in a single concurrent wave on 56 SMs (~352 GB/s, 96.5% T10 GDDR6 peak).
+template <typename OutT = float>
+__global__ __launch_bounds__(128, 3)
+void FastllmQwen4HyperMixSm75TC4WKernel(
+        const float * __restrict__ normalized, const float * __restrict__ lowRank,
+        const half * __restrict__ upWeight, OutT * __restrict__ output,
+        int n, int rank, int channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int K_STEP = 64;
+    constexpr int W_STRIDE = 64 + 8;
+    union SharedUnion {
+        struct {
+            half w[2][4][16][W_STRIDE]; // 18,432 B
+            half b[2][8][W_STRIDE];     //  2,304 B -> 20.7 KB (3 CTAs/SM -> 168 CTAs/wave)
+        } tile;
+        float logits[4][16][9];         //  2,304 B
+    };
+    __shared__ SharedUnion smem;
+
+    const int tid = threadIdx.x;
+    const int g = tid >> 5;
+    const int lane = tid & 31;
+    const int chBase = blockIdx.x * 16;
+    if (chBase >= channels) return;
+    const int groupID = lane >> 2, tidInGroup = lane & 3;
+    const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
+    const int rowBase = g * channels + chBase;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int numTiles = (rank + K_STEP - 1) / K_STEP;
+
+    auto loadTile = [&](int buf, int kBase) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = it * 32 + lane;
+            const int r = idx >> 3, c8 = (idx & 7) * 8;
+            *reinterpret_cast<uint4 *>(&smem.tile.w[buf][g][r][c8]) =
+                (chBase + r < channels && kBase + c8 < rank)
+                    ? __ldg(reinterpret_cast<const uint4 *>(upWeight + (size_t)(rowBase + r) * rank + kBase + c8))
+                    : make_uint4(0, 0, 0, 0);
+        }
+        const int br = tid >> 4, bc4 = (tid & 15) * 4;
+        half2 h0 = __float22half2_rn(make_float2(0.0f, 0.0f)), h1 = h0;
+        if (br < n && kBase + bc4 < rank) {
+            const float4 v = __ldg(reinterpret_cast<const float4 *>(lowRank + (size_t)br * rank + kBase + bc4));
+            h0 = __float22half2_rn(make_float2(v.x, v.y));
+            h1 = __float22half2_rn(make_float2(v.z, v.w));
+        }
+        *reinterpret_cast<half2 *>(&smem.tile.b[buf][br][bc4 + 0]) = h0;
+        *reinterpret_cast<half2 *>(&smem.tile.b[buf][br][bc4 + 2]) = h1;
+    };
+
+    if (numTiles > 0) {
+        loadTile(0, 0);
+        __syncthreads();
+    }
+    for (int t = 0; t < numTiles; ++t) {
+        const int cur = t & 1, nxt = cur ^ 1;
+        uint4 wPref[4];
+        half2 bPref0 = __float22half2_rn(make_float2(0.0f, 0.0f)), bPref1 = bPref0;
+        if (t + 1 < numTiles) {
+            const int nk = (t + 1) * K_STEP;
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = it * 32 + lane;
+                const int r = idx >> 3, c8 = (idx & 7) * 8;
+                wPref[it] = (chBase + r < channels && nk + c8 < rank)
+                    ? __ldg(reinterpret_cast<const uint4 *>(upWeight + (size_t)(rowBase + r) * rank + nk + c8))
+                    : make_uint4(0, 0, 0, 0);
+            }
+            const int br = tid >> 4, bc4 = (tid & 15) * 4;
+            if (br < n && nk + bc4 < rank) {
+                const float4 v = __ldg(reinterpret_cast<const float4 *>(lowRank + (size_t)br * rank + nk + bc4));
+                bPref0 = __float22half2_rn(make_float2(v.x, v.y));
+                bPref1 = __float22half2_rn(make_float2(v.z, v.w));
+            }
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int ko = ks * 16;
+            uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.tile.w[cur][g][ldRow][ko + ldCol]));
+            uint32_t a0, a1, a2, a3;
+            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&smem.tile.b[cur][groupID][ko + tidInGroup * 2]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&smem.tile.b[cur][groupID][ko + tidInGroup * 2 + 8]);
+            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        if (t + 1 < numTiles) {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = it * 32 + lane;
+                const int r = idx >> 3, c8 = (idx & 7) * 8;
+                *reinterpret_cast<uint4 *>(&smem.tile.w[nxt][g][r][c8]) = wPref[it];
+            }
+            const int br = tid >> 4, bc4 = (tid & 15) * 4;
+            *reinterpret_cast<half2 *>(&smem.tile.b[nxt][br][bc4 + 0]) = bPref0;
+            *reinterpret_cast<half2 *>(&smem.tile.b[nxt][br][bc4 + 2]) = bPref1;
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    smem.logits[g][groupID    ][tidInGroup * 2 + 0] = d0;
+    smem.logits[g][groupID    ][tidInGroup * 2 + 1] = d1;
+    smem.logits[g][groupID + 8][tidInGroup * 2 + 0] = d2;
+    smem.logits[g][groupID + 8][tidInGroup * 2 + 1] = d3;
+    __syncthreads();
+
+    const int cLocal = tid & 15, r = tid >> 4, ch = chBase + cLocal;
+    if (r < n && ch < channels) {
+        const float g0 = 1.0f / (1.0f + expf(-smem.logits[0][cLocal][r]));
+        const float g1 = 1.0f / (1.0f + expf(-smem.logits[1][cLocal][r]));
+        const float g2 = 1.0f / (1.0f + expf(-smem.logits[2][cLocal][r]));
+        const float g3 = 1.0f / (1.0f + expf(-smem.logits[3][cLocal][r]));
+        const float * __restrict__ normRow = normalized + (size_t)r * 4 * channels;
+        float mixed = normRow[ch] * g0;
+        mixed = fmaf(normRow[(size_t)channels + ch], g1, mixed);
+        mixed = fmaf(normRow[(size_t)2 * channels + ch], g2, mixed);
+        mixed = fmaf(normRow[(size_t)3 * channels + ch], g3, mixed);
+        const float outVal = mixed * 0.25f;
+        if constexpr (std::is_same_v<OutT, half>) {
+            output[(size_t)r * channels + ch] = __float2half_rz(outVal);
+        } else {
+            output[(size_t)r * channels + ch] = outVal;
+        }
+    }
+#endif
+}
+
 // SM80+ Tensor Core (m16n8k16) fused multi-row (2..8) HC down+injection projection
-// with deterministic split-K=16 last-block epilogue and optional SM90+ PDL.
-template <bool PDL>
+// with deterministic split-K last-block epilogue and optional SM90+ PDL.
+template <bool PDL, int SPLIT_K_PARAM = fastllm_hc_tc::ProjectionSplits>
 __global__ __launch_bounds__(128)
 void FastllmGemvFp32Fp16HyperProjectTCKernel(
         float * A, const half * __restrict__ downWeight, const half * __restrict__ injectionWeight,
@@ -756,7 +887,7 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
         int n, int m, int downRows, int injectionRows, int groups) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int K_STEP = 128;
-    constexpr int SPLIT_K = fastllm_hc_tc::ProjectionSplits;
+    constexpr int SPLIT_K = SPLIT_K_PARAM;
     constexpr int W_STRIDE = K_STEP + 8;
     constexpr int W_BUFS = 2;
 #if __CUDA_ARCH__ >= 800
