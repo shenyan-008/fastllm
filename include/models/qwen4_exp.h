@@ -183,6 +183,7 @@ namespace fastllm {
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        bool qsaLayerSplitTp4 = false;
         bool allowDeferPrefillAllReduce = false;
         Data *deferredPrefillAllReduceData = nullptr;
         void InitThreadTp();
@@ -628,6 +629,24 @@ namespace fastllm {
         void PrepareMtpDraftLmHeadWeight();
         void PrepareMtpDraftSubsetHead();
         bool IsLinearAttentionLayer(int layer) const;
+        int FullAttentionLayerOrdinal(int layer) const {
+            int ord = 0;
+            for (int l = 0; l < layer && l < block_cnt; ++l) {
+                if (!IsLinearAttentionLayer(l)) ++ord;
+            }
+            return ord;
+        }
+        bool IsActiveFullAttentionLayer(int layer) const {
+            if (!qsaLayerSplitTp4 || threadTpRank < 0 || layer >= block_cnt || IsLinearAttentionLayer(layer))
+                return true;
+            return (FullAttentionLayerOrdinal(layer) & 1) == (threadTpRank >> 1);
+        }
+        int FirstGlobalFullAttentionLayer() const {
+            for (int l = 0; l < block_cnt; ++l) {
+                if (!IsLinearAttentionLayer(l)) return l;
+            }
+            return kvCacheId;
+        }
         void PrepareVision();
         void ApplyVisionRotary(Data &input, const Data &posX,
                                const Data &posY);

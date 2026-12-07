@@ -5894,6 +5894,7 @@ namespace fastllm {
                 }
                 continue;
             }
+            if (!this->IsActiveFullAttentionLayer(layer)) continue;
             checkpoint.keyLengths[layer] =
                 first.dims.size() > 1 ? first.dims[1] : 0;
             checkpoint.valueLengths[layer] =
@@ -6287,6 +6288,7 @@ namespace fastllm {
             Data &first = pastKeyValues[layer].first;
             Data &second = pastKeyValues[layer].second;
             if (!this->IsLinearAttentionLayer(layer)) {
+                if (!this->IsActiveFullAttentionLayer(layer)) continue;
                 AssertInFastLLM(
                     first.dims.size() > 1 && second.dims.size() > 1 &&
                     first.dims[1] >= checkpoint.keyLengths[layer] +
@@ -6579,7 +6581,7 @@ namespace fastllm {
 
 
         for (int layer = 0; layer < this->block_cnt; layer++) {
-            if (this->IsLinearAttentionLayer(layer)) {
+            if (this->IsLinearAttentionLayer(layer) || !this->IsActiveFullAttentionLayer(layer)) {
                 continue;
             }
             if (!rollbackQsaBlock) {
@@ -8278,7 +8280,7 @@ namespace fastllm {
 
         cachedLen = 0;
         for (int layer = 0; layer < this->block_cnt; layer++) {
-            if (this->IsLinearAttentionLayer(layer)) {
+            if (this->IsLinearAttentionLayer(layer) || !this->IsActiveFullAttentionLayer(layer)) {
                 continue;
             }
             const Data &key = pastKeyValues[layer].first;
@@ -8348,7 +8350,7 @@ namespace fastllm {
         const auto &pleHistory = state.pleConvHistoryTensors[state.pleConvHistoryIndex];
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const auto index = state.indexerBlockKeyTensors.find(layer);
-            if (!this->IsLinearAttentionLayer(layer) &&
+            if (!this->IsLinearAttentionLayer(layer) && this->IsActiveFullAttentionLayer(layer) &&
                 (index == state.indexerBlockKeyTensors.end() || !index->second || !Qwen4IsPagedIndex(*index->second))) {
                 MaterializeQsaHostHistory(layer, cachedLen, state);
             }
@@ -8391,6 +8393,7 @@ namespace fastllm {
 
         uint64_t tensorBytes = pleHistory ? pleHistory->GetBytes() : 0;
         for (int layer = 0; layer < this->block_cnt; layer++) {
+            if (!this->IsLinearAttentionLayer(layer) && !this->IsActiveFullAttentionLayer(layer)) continue;
             const Data &first = pastKeyValues[layer].first;
             const Data &second = pastKeyValues[layer].second;
             if (first.dims.empty() || second.dims.empty() ||
@@ -8516,6 +8519,7 @@ namespace fastllm {
         for (int layer = 0; layer < this->block_cnt; layer++) {
             PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
             layerSnapshot.linear = this->IsLinearAttentionLayer(layer);
+            if (!layerSnapshot.linear && !this->IsActiveFullAttentionLayer(layer)) continue;
             layerSnapshot.firstDevice =
                 pastKeyValues[layer].first.dataDevice;
             layerSnapshot.firstDeviceIds =
@@ -8752,6 +8756,7 @@ namespace fastllm {
         }
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
+            if (!this->IsLinearAttentionLayer(layer) && !this->IsActiveFullAttentionLayer(layer)) continue;
             if (layerSnapshot.first.dims.empty() ||
                 layerSnapshot.second.dims.empty() ||
                 layerSnapshot.linear !=
@@ -8852,6 +8857,7 @@ namespace fastllm {
         };
 
         for (int layer = 0; layer < this->block_cnt; layer++) {
+            if (!this->IsLinearAttentionLayer(layer) && !this->IsActiveFullAttentionLayer(layer)) continue;
             const PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
             if (!restoreTensor(
                     layerSnapshot.first,
@@ -9432,6 +9438,7 @@ namespace fastllm {
         }
         for (int layer = 0; layer < block_cnt; ++layer) {
             const bool linear = IsLinearAttentionLayer(layer);
+            if (!linear && !IsActiveFullAttentionLayer(layer)) continue;
             AssertInFastLLM(Qwen4BorrowCudaTensor(source[layer].first, cache[layer].first, linear, false) &&
                 Qwen4BorrowCudaTensor(source[layer].second, cache[layer].second, linear, false),
                 "Qwen4 reusable graph slot cannot publish cache metadata.");
@@ -10956,7 +10963,7 @@ namespace fastllm {
 #endif
 
         for (int layer = firstLayer; layer < endLayer; layer++) {
-            if (!this->IsLinearAttentionLayer(layer)) {
+            if (!this->IsLinearAttentionLayer(layer) && this->IsActiveFullAttentionLayer(layer)) {
                 const Data &pastKey = pastKeyValues[layer].first;
                 qsaPreviousLength = pastKey.dims.empty()
                     ? 0 : pastKey.dims[1];
@@ -10981,7 +10988,7 @@ namespace fastllm {
             int &width = requestState->denseGraphWidth;
             bool geometricGrowth = false;
             for (int layer = 0; layer < block_cnt; ++layer) {
-                if (!IsLinearAttentionLayer(layer)) {
+                if (!IsLinearAttentionLayer(layer) && IsActiveFullAttentionLayer(layer)) {
                     geometricGrowth = requestState->geometricCacheGrowthReadyLayers.count(
                         layer) != 0;
                     if (width == 0 && qsaPreviousLength > 0) {
@@ -11277,7 +11284,7 @@ namespace fastllm {
         const bool canDeferAttnAr = (verificationCapture == nullptr &&
                                      !qwen4MtpDecodeEquivalentTarget &&
                                      inputIds.dims[1] >= 1024 &&
-                                     !(f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == kvCacheId));
+                                     !(f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == FirstGlobalFullAttentionLayer()));
         allowDeferPrefillAllReduce = canDeferAttnAr;
         if (this->IsLinearAttentionLayer(layer)) {
             RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
@@ -11287,7 +11294,8 @@ namespace fastllm {
             f.EnsureFallbackCausalMask();
             layerPositionIds = &f.PositionsFor(attentionInput);
 #ifdef USE_CUDA
-            if (!(requestState->causalServingCache && Qwen4IsPagedKV(pastKeyValues[layer].first) &&
+            if (IsActiveFullAttentionLayer(layer) &&
+                !(requestState->causalServingCache && Qwen4IsPagedKV(pastKeyValues[layer].first) &&
                   pastKeyValues[layer].first.pagedKVCacheData->auxiliaryPages) &&
                 f.qsaPreviousLength == 0 && qsaDeviceCompatibleMask &&
                 !requestState->hasMultimodalInput && attentionInput.dataDevice == CUDA) {
@@ -11314,7 +11322,7 @@ namespace fastllm {
         allowDeferPrefillAllReduce = false;
         DumpTensorIfRequested("layer_" + std::to_string(layer) +
                               "_attention", attentionOutput);
-        if (f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == kvCacheId &&
+        if (f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == FirstGlobalFullAttentionLayer() &&
             TryRunDecodeCudaGraphBackbone(f.graphMode,
                 layer, false, *hiddenStates, attentionOutput, attentionInjection,
                 *effectiveAttentionMask, *layerPositionIds, qsaDeviceCompatibleMask,
@@ -12254,6 +12262,10 @@ namespace fastllm {
             shapes.emplace_back();
             for (int layer = 0; layer < (int)sources.size(); ++layer) {
                 const bool linear = layer < block_cnt && IsLinearAttentionLayer(layer);
+                if (!linear && !target.first->IsActiveFullAttentionLayer(layer)) {
+                    shapes.back().emplace_back(Shape{}, Shape{});
+                    continue;
+                }
                 for (const Data *tensor : {sources[layer].first, sources[layer].second}) {
                     if (tensor->dataDevice != DataDevice::CUDA ||
                         tensor->cudaData == nullptr || tensor->dataDeviceIds.size() != 1) return;
@@ -12454,6 +12466,7 @@ namespace fastllm {
             reserved->prefixTails.resize(shapes[rank].size());
             for (int layer = 0; layer < (int)shapes[rank].size(); ++layer) {
                 const bool linear = layer < block_cnt && IsLinearAttentionLayer(layer);
+                if (!linear && !targets[rank].first->IsActiveFullAttentionLayer(layer)) continue;
                 auto &source = shapes[rank][layer];
                 auto &destination = layer < block_cnt ? reserved->layers[layer] : reserved->mtp;
                 // Full KV belongs to each tiered request, not a full-context
@@ -12624,7 +12637,7 @@ namespace fastllm {
             if (slot < 0 && !cache[layer].first.pageIndex.empty()) slot = cache[layer].first.pageIndex.front();
         }
         for (int layer = 0; layer < block_cnt; ++layer) {
-            if (!IsLinearAttentionLayer(layer))
+            if (!IsLinearAttentionLayer(layer) && IsActiveFullAttentionLayer(layer))
                 attach(layer, servingCache->layers[layer], cache[layer].first, cache[layer].second, false, state);
         }
         if (state.mtpState && servingCache->mtp.first) {
@@ -12634,9 +12647,10 @@ namespace fastllm {
         state.servingCache = servingCache;
         Qwen4PagedAppendBatch single;
         auto &pages = batch ? *batch : single;
-        for (auto &layer : cache) {
-            pages.Add(layer.first, appendTokens);
-            pages.Add(layer.second, appendTokens);
+        for (int layer = 0; layer < (int)cache.size(); ++layer) {
+            if (!IsLinearAttentionLayer(layer) && !IsActiveFullAttentionLayer(layer)) continue;
+            pages.Add(cache[layer].first, appendTokens);
+            pages.Add(cache[layer].second, appendTokens);
         }
         if (state.mtpState && servingCache->mtp.first) {
             const int count = appendTokens + Qwen4MtpDraftsPerStep();

@@ -305,9 +305,11 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
         for (size_t i = 0; i < requests.size(); ++i) {
             if (!slots[i]->ownsRankZero) continue;
             for (int layer = 0; layer < block_cnt; ++layer) {
+                const bool linear = IsLinearAttentionLayer(layer);
+                if (!linear && !tp.ranks[0]->IsActiveFullAttentionLayer(layer)) continue;
                 auto &kv = slots[i]->ranks[0][layer], &view = requests[i]->cache->at(layer);
-                Qwen4BorrowCudaTensor(kv.first, view.first, IsLinearAttentionLayer(layer), false);
-                Qwen4BorrowCudaTensor(kv.second, view.second, IsLinearAttentionLayer(layer), false);
+                Qwen4BorrowCudaTensor(kv.first, view.first, linear, false);
+                Qwen4BorrowCudaTensor(kv.second, view.second, linear, false);
             }
         }
     };

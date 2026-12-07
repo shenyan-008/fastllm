@@ -422,7 +422,42 @@ namespace fastllm {
                 axis = 0;
             }
         } else if (full) {
-            if (name.find("q_proj.weight") != std::string::npos) {
+            const bool splitTargetQsa = qsaLayerSplitTp4 && name.rfind("mtp.", 0) != 0 &&
+                name.find("layers.") != std::string::npos;
+            if (splitTargetQsa) {
+                const int attnLayer = std::atoi(name.c_str() + name.find("layers.") + 7);
+                const int group = FullAttentionLayerOrdinal(attnLayer) & 1;
+                const int activeDevs[2] = {devices[group * 2], devices[group * 2 + 1]};
+                auto activeScheme = [&](int width) {
+                    AssertInFastLLM(width % 2 == 0, "Qwen4 QSA Layer-Split weight dimension is not even.");
+                    DivisionScheme result;
+                    result[activeDevs[0]].push_back({0, width / 2});
+                    result[activeDevs[1]].push_back({width / 2, width});
+                    return result;
+                };
+                if (name.find("q_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_attention_heads * head_dim * 2);
+                    axis = 0;
+                } else if (name.find("o_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_attention_heads * head_dim);
+                    axis = 1;
+                } else if (name.find("k_proj.weight") != std::string::npos ||
+                           name.find("v_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_key_value_heads * head_dim);
+                    axis = 0;
+                }
+                if (axis >= 0) {
+                    if (source.dims.size() != 2)
+                        source.Reshape({source.dims[0], (int)source.Count(1)});
+                    Data bias;
+                    std::vector<int> activeVec{activeDevs[0], activeDevs[1]};
+                    bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+                    AssertInFastLLM(
+                        SplitMultiCudaWeight(source, bias, activeVec, scheme, axis, true, compact),
+                        "Qwen4 QSA Layer-Split TP failed to split " + name);
+                    return axis;
+                }
+            } else if (name.find("q_proj.weight") != std::string::npos) {
                 scheme = equalScheme(num_attention_heads * head_dim * 2);
                 axis = 0;
             } else if (name.find("o_proj.weight") != std::string::npos) {
@@ -508,10 +543,16 @@ namespace fastllm {
         tp.bf16MoeReduce = canReduceBF16 && (useCustomMoeAtype ? moeAtype : dataType) == BFLOAT16;
         // The prefill merge accumulates in FP32 and rounds once for transport.
         tp.bf16PrefillMoeReduce = canReduceBF16 && (!useCustomMoeAtype || moeAtype == BFLOAT16);
+        const char *qsaSplitEnv = std::getenv("FASTLLM_QWEN4_QSA_LAYER_SPLIT");
+        const bool enableQsaLayerSplit = count == 4 && num_key_value_heads == 2 &&
+            (num_attention_heads % 2) == 0 && !tp.hybrid.hostMoe &&
+            FastllmCudaRuntimeArch() == 75 && !(qsaSplitEnv && qsaSplitEnv[0] == '0');
+        this->qsaLayerSplitTp4 = enableQsaLayerSplit;
         for (int rank = 0; rank < count; ++rank) {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
+            model->qsaLayerSplitTp4 = enableQsaLayerSplit;
             model->weight.dicts = weight.dicts;
             model->InitParams();
             // The loader also reads stop IDs from generation/tokenizer config.
@@ -525,8 +566,16 @@ namespace fastllm {
             model->kvMemConfig = kvMemConfig;
             model->num_k_heads = num_k_heads / count;
             model->num_v_heads = num_v_heads / count;
-            model->num_attention_heads = num_attention_heads / count;
+            model->num_attention_heads = enableQsaLayerSplit ? (num_attention_heads / 2) : (num_attention_heads / count);
             model->num_key_value_heads = std::max(1, num_key_value_heads / count);
+            if (enableQsaLayerSplit) {
+                for (int l = 0; l < model->block_cnt; ++l) {
+                    if (!model->IsLinearAttentionLayer(l) && model->IsActiveFullAttentionLayer(l)) {
+                        model->kvCacheId = l;
+                        break;
+                    }
+                }
+            }
             model->deviceMap = {{"cuda:" + std::to_string(devices[rank]), 1}};
             // Preserve the layer boundaries, but execute every CUDA expert
             // shard on its own rank's device. Host layers retain their policy.
@@ -690,7 +739,9 @@ namespace fastllm {
                 // Both split weights and streamed replicas transfer their
                 // allocations to ranks without a CPU round trip.
                 for (int r = 0; r < count; ++r) {
-                    Data *shard = source.multiDeviceDatas.at(devices[r]);
+                    auto shardIt = source.multiDeviceDatas.find(devices[r]);
+                    if (shardIt == source.multiDeviceDatas.end()) continue;
+                    Data *shard = shardIt->second;
                     Data &local = tp.ranks[r]->weight[name];
                     local = *shard; // Transfer allocation ownership to the rank.
                     shard->isFake = true;
@@ -702,8 +753,15 @@ namespace fastllm {
                     }
                 }
             } else {
+                int activeGroup = -1;
+                if (enableQsaLayerSplit && name.find(".self_attn.") != std::string::npos &&
+                    name.rfind("mtp.", 0) != 0 && name.find("layers.") != std::string::npos) {
+                    const int attnLayer = std::atoi(name.c_str() + name.find("layers.") + 7);
+                    activeGroup = FullAttentionLayerOrdinal(attnLayer) & 1;
+                }
                 source.ToDevice(DataDevice::CPU);
                 for (int r = 0; r < count; ++r) {
+                    if (activeGroup >= 0 && (r >> 1) != activeGroup) continue;
                     Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r]);
                 }
                 // Rank-local copies own their CUDA storage. Host lookup tables
@@ -1138,7 +1196,7 @@ namespace fastllm {
                 // must not pin a long-context KV allocation through its own
                 // prefill, cancellation or admission of a concurrent request.
                 for (int layer = 0; layer < block_cnt; ++layer) {
-                    if (!IsLinearAttentionLayer(layer) &&
+                    if (!IsLinearAttentionLayer(layer) && tp.ranks[0]->IsActiveFullAttentionLayer(layer) &&
                         Qwen4AxisCapacity(tp.idleCache->ranks[0][layer].first, 1) >
                             2LL * Qwen4RoundUpCacheCapacity(generationConfig.input_token_length,
                                                             128)) {
@@ -1271,6 +1329,7 @@ namespace fastllm {
             // in the TP slot until graphs are destroyed or the slot is reused.
             for (int layer = 0; layer < block_cnt; ++layer) {
                 const bool linear = IsLinearAttentionLayer(layer);
+                if (!linear && !tp.ranks[0]->IsActiveFullAttentionLayer(layer)) continue;
                 Qwen4BorrowCudaTensor(caches[0][layer].first, pastKeyValues[layer].first, linear,
                                       false);
                 Qwen4BorrowCudaTensor(caches[0][layer].second, pastKeyValues[layer].second, linear,

@@ -164,6 +164,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         }
         const int gdnConvChannels = (num_k_heads * 2 + num_v_heads) * head_k_dim;
         for (int layer = firstLayer; layer < endLayer; ++layer) {
+            if (!draft && !IsLinearAttentionLayer(layer) && !IsActiveFullAttentionLayer(layer)) continue;
             auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
             auto &value = draft ? drafts[i]->state->mtpState->value : frames[i]->work->pastKeyValues[layer].second;
             if (!draft && IsLinearAttentionLayer(layer)) {
@@ -439,7 +440,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             for (int layer = firstLayer; layer < endLayer; ++layer) {
                 if (IsLinearAttentionLayer(layer)) {
                     g.convSpecOffsets[layer] = off; off += convBytes;
-                } else {
+                } else if (IsActiveFullAttentionLayer(layer)) {
                     g.qsaPackOffsets[layer] = off; off += qsaBytes;
                 }
             }
@@ -505,7 +506,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             gdnKey.push_back(uint64_t(pendCnt));
                         }
                     }
-                } else {
+                } else if (IsActiveFullAttentionLayer(layer)) {
                     for (size_t i = 0; i < count; ++i) {
                         auto &a = *g.requests[i];
                         auto &state = *frames[i]->work->requestState;
@@ -646,7 +647,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             !qwen4::FillBatchGdnSeqSpec(hostBase + g.gdnSpecOffsets[layer],
                                 gdnRows, totalVerifyRows, gdnHeads, dataType, device)) return false;
                     }
-                } else {
+                } else if (IsActiveFullAttentionLayer(layer)) {
                     if (!fillQsaPack(layer, hostBase + g.qsaPackOffsets[layer], qsaSig)) return false;
                 }
             }
@@ -753,7 +754,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
         const int length = a.previous + a.validRows, oldTail = a.previous % indexerCompressRatio;
         const int completed = (oldTail + a.validRows) / indexerCompressRatio * indexerCompressRatio;
         for (int layer = g.firstLayer; layer < g.endLayer; ++layer) {
-            if (!draft && IsLinearAttentionLayer(layer)) continue;
+            if (!draft && (IsLinearAttentionLayer(layer) || !IsActiveFullAttentionLayer(layer))) continue;
             auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
             auto &value = draft ? drafts[i]->state->mtpState->value : frames[i]->work->pastKeyValues[layer].second;
             if (completed && !Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
@@ -820,7 +821,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
                     if (updSrc.dims.size() == 4)
                         copy(dst.linearUpdates[layer], updSrc);
                     else dst.linearUpdates[layer].Resize({0});
-                } else copy(dst.qsaRawKeys[layer], graph.verification.qsaRawKeys[layer]);
+                } else if (IsActiveFullAttentionLayer(layer)) copy(dst.qsaRawKeys[layer], graph.verification.qsaRawKeys[layer]);
             }
         }
     }

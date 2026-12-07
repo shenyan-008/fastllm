@@ -612,7 +612,7 @@ namespace fastllm {
                 const int queryStart = fixedCausalWidth || sequence > 1 ? previousLength : -1;
                 bool tp4Selected = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-                if (sequence >= 256 && queryStart >= 0 && threadTpRank >= 0 && threadTpOwner &&
+                if (!qsaLayerSplitTp4 && sequence >= 256 && queryStart >= 0 && threadTpRank >= 0 && threadTpOwner &&
                     threadTpOwner->devices.size() == 4 &&
                     completeKeyBlocks > (this->indexerBudget / ratio)) {
                     const int outputWidth = this->indexerBudget + ratio - 1;
@@ -1093,7 +1093,7 @@ namespace fastllm {
                  keyLength > sparsePrefillMinContext);
             bool tp4Selected = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            if (useSparseAttention && sequence >= 256 && threadTpRank >= 0 && threadTpOwner &&
+            if (!qsaLayerSplitTp4 && useSparseAttention && sequence >= 256 && threadTpRank >= 0 && threadTpOwner &&
                 threadTpOwner->devices.size() == 4 &&
                 completeKeyBlocks > (this->indexerBudget / this->indexerCompressRatio)) {
                 const int outputWidth = this->indexerBudget + this->indexerCompressRatio - 1;
@@ -1418,6 +1418,26 @@ namespace fastllm {
                                           bool skipOutput) {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
+        if (!IsActiveFullAttentionLayer(stateLayer)) {
+            if (!skipOutput) {
+#ifdef USE_CUDA
+                const int device = threadTpOwner->devices[threadTpRank];
+                AssertInFastLLM(qwen4::PrepareOutput(output, dataType, {batch, sequence, embed_dim}, device),
+                    "Qwen4 QSA Layer-Split zero stub allocation failed.");
+                FastllmCudaMemset0(output.cudaData, output.GetBytes());
+#else
+                output.dataType = dataType;
+                output.UpdateUnitSize();
+                output.Resize({batch, sequence, embed_dim});
+                output.Allocate(0.0f);
+#endif
+#ifdef USE_CUDA
+                if (threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->Barrier();
+#endif
+                ThreadTpAllReduce(output);
+            }
+            return;
+        }
         const int previousLength = pastKey.dims.empty() ? 0 : pastKey.dims[1];
         static const bool subProf = std::getenv("FASTLLM_QWEN4_SUB_PROFILE") != nullptr;
         const bool doSub = subProf && (threadTpRank <= 0) && sequence >= 512 && !skipOutput && stateLayer < this->block_cnt;
@@ -1663,6 +1683,9 @@ namespace fastllm {
         Linear(fusedOutput ? gatedContext : context,
                this->weight[attention + "o_proj.weight"], Data(), output);
         const auto qT4 = subNow();
+#ifdef USE_CUDA
+        if (qsaLayerSplitTp4 && threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->Barrier();
+#endif
         ThreadTpAllReduce(output);
         if (doSub) {
             const auto qT5 = subNow();
@@ -1686,6 +1709,24 @@ namespace fastllm {
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                                     Data *pagedMeta, Data &output,
                                     const void *indirectQsaPack, int indirectQsaMaxCap) {
+        if (!IsActiveFullAttentionLayer(layer)) {
+#ifdef USE_CUDA
+            const int device = threadTpOwner->devices[threadTpRank];
+            AssertInFastLLM(qwen4::PrepareOutput(output, dataType, {1, input.dims[1], embed_dim}, device),
+                "Qwen4 QSA Layer-Split batch zero stub allocation failed.");
+            FastllmCudaMemset0(output.cudaData, output.GetBytes());
+#else
+            output.dataType = dataType;
+            output.UpdateUnitSize();
+            output.Resize({1, input.dims[1], embed_dim});
+            output.Allocate(0.0f);
+#endif
+#ifdef USE_CUDA
+            if (threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->Barrier();
+#endif
+            ThreadTpAllReduce(output);
+            return;
+        }
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
         Data typed, qGate, key, value, unprojected;
         Qwen4AttentionInput(input, typed, dataType);
@@ -1705,6 +1746,7 @@ namespace fastllm {
                     !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
                     Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
                 }
+                if (qsaLayerSplitTp4 && threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->Barrier();
                 ThreadTpAllReduce(output);
                 return;
             }
@@ -1748,6 +1790,9 @@ namespace fastllm {
         }
         Qwen4BatchPack(parts, unprojected);
         Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+#ifdef USE_CUDA
+        if (qsaLayerSplitTp4 && threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->Barrier();
+#endif
         ThreadTpAllReduce(output);
     }
 }

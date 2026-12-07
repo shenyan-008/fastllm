@@ -9548,7 +9548,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         (reinterpret_cast<uintptr_t>(valueData) & 15))
         return false;
     const auto *tiered = Qwen4GetKvMem(key);
-    if (arch == 75 && groups == 4 && !tiered && dim == 256 && rows >= 16 && width > 0) {
+    if (arch == 75 && (groups == 4 || groups == 8) && !tiered && dim == 256 && rows >= 16 && width > 0) {
         const int numPages = (key.dims[1] + 3) / 4;
         static const bool forceBq8 = []() {
             const char *e = std::getenv("FASTLLM_QWEN4_SPARSE_BQ8");
@@ -9593,15 +9593,16 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                         planPages, planMasks, planCounts,
                         rows, width, key.dims[1], maxPlanPages);
                 }
+                const int gridY = int(key.dims[0]) * (groups / 4);
                 if (address.fp8) {
-                    Qwen4SparseFlashPage4Sm75G4Bq4<true><<<dim3(numGroups, int(key.dims[0])), 128, 0, cudaStreamPerThread>>>(
+                    Qwen4SparseFlashPage4Sm75G4Bq4<true><<<dim3(numGroups, gridY), 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, valueData,
                         planPages, planMasks, planCounts,
                         static_cast<half *>(output.cudaData),
                         rows, heads, key.dims[1], maxPlanPages,
                         key.strides[0], value.strides[0], roundedScale, address);
                 } else {
-                    Qwen4SparseFlashPage4Sm75G4Bq4<false><<<dim3(numGroups, int(key.dims[0])), 128, 0, cudaStreamPerThread>>>(
+                    Qwen4SparseFlashPage4Sm75G4Bq4<false><<<dim3(numGroups, gridY), 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, valueData,
                         planPages, planMasks, planCounts,
                         static_cast<half *>(output.cudaData),

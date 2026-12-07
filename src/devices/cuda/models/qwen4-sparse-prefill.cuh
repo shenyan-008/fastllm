@@ -764,8 +764,9 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
     __shared__ uint8_t shTokMask[16];              //     16 B
 
     const int g = blockIdx.x;
-    const int kvHead = blockIdx.y;
-    const int firstHead = kvHead * 4;
+    const int subGroups = max(1, queryHeads / (4 * max(1, address.heads)));
+    const int kvHead = blockIdx.y / subGroups;
+    const int firstHead = blockIdx.y * 4;
     const int qStart = g * 8;
     const int activeQ = min(8, sequence - qStart);
     const int numActivePages = planCounts[g];
@@ -1285,8 +1286,9 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
     __shared__ uint8_t shTokMask[16];                  //     16 B
 
     const int g = blockIdx.x;
-    const int kvHead = blockIdx.y;
-    const int firstHead = kvHead * 4;
+    const int subGroups = max(1, queryHeads / (4 * max(1, address.heads)));
+    const int kvHead = blockIdx.y / subGroups;
+    const int firstHead = blockIdx.y * 4;
     const int qStart = g * 4;
     const int activeQ = min(4, sequence - qStart);
     const int numActivePages = planCounts[g];
