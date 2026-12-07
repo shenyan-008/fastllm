@@ -10422,7 +10422,7 @@ namespace fastllm {
             }
             const int rows = hiddenStates->dims[1];
             const int fullWidth = hiddenStates->dims[2];
-            if (rows < tileRowsCfg * 2 || model.hcCount != 4 || (fullWidth % 16) != 0) {
+            if (rows < 512 || model.hcCount != 4 || (fullWidth % 16) != 0) {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
@@ -11249,7 +11249,7 @@ namespace fastllm {
             hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
             hiddenStates->dataType == DataType::FLOAT32 &&
             hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-            hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
+            hiddenStates->dims[1] >= 512) {
             if (qwen4::ConvertFp32ToBf16(*hiddenStates, *f.nextHiddenStates)) {
                 std::swap(f.hiddenStates, f.nextHiddenStates);
                 f.nextHiddenStates->FreeSpace();
@@ -11314,7 +11314,7 @@ namespace fastllm {
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 (hiddenStates->dataType == DataType::FLOAT32 || hiddenStates->dataType == DataType::BFLOAT16) &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
+                hiddenStates->dims[1] >= 512) {
                 carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;

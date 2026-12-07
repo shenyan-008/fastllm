@@ -7185,24 +7185,44 @@ __global__ void Sm75MoeCountKernel(const int32_t * __restrict__ indices, int32_t
     }
 }
 
-__global__ void Sm75MoePrefixBlocksKernel(const int32_t * __restrict__ expertCounts,
-                                          int32_t * __restrict__ expertBlockStarts,
-                                          int32_t * __restrict__ expertCursors,
-                                          int32_t * __restrict__ blockExperts,
-                                          int32_t * __restrict__ numTokensPostPadded,
-                                          int experts, int maxBlocks) {
-    int blk = 0;
+__global__ void Sm75MoePrefixDualBlocksKernel(const int32_t * __restrict__ expertCounts,
+                                              int32_t * __restrict__ expertBlockStarts,
+                                              int32_t * __restrict__ expertCursors,
+                                              int32_t * __restrict__ blockExperts64,
+                                              int32_t * __restrict__ blockStarts64,
+                                              int32_t * __restrict__ blockExperts32,
+                                              int32_t * __restrict__ blockStarts32,
+                                              int32_t * __restrict__ numBlocksDual,
+                                              int experts, int maxBlocks64, int maxBlocks32) {
+    int blk64 = 0;
+    int blk32 = 0;
+    int pos = 0;
     for (int e = 0; e < experts; ++e) {
         const int c = expertCounts[e];
-        expertBlockStarts[e] = blk * 64;
+        expertBlockStarts[e] = pos;
         expertCursors[e] = 0;
-        const int nb = (c + 63) >> 6;
-        for (int b = 0; b < nb; ++b) {
-            if (blk < maxBlocks) blockExperts[blk] = e;
-            ++blk;
+        const int full64 = c >> 6;
+        const int rem = c & 63;
+        const int n64 = full64 + (rem > 32 ? 1 : 0);
+        for (int b = 0; b < n64; ++b) {
+            if (blk64 < maxBlocks64) {
+                blockExperts64[blk64] = e;
+                blockStarts64[blk64] = pos;
+            }
+            pos += 64;
+            ++blk64;
+        }
+        if (rem >= 1 && rem <= 32) {
+            if (blk32 < maxBlocks32) {
+                blockExperts32[blk32] = e;
+                blockStarts32[blk32] = pos;
+            }
+            pos += 32;
+            ++blk32;
         }
     }
-    *numTokensPostPadded = blk * 64;
+    numBlocksDual[0] = blk64;
+    numBlocksDual[1] = blk32;
 }
 
 __global__ void Sm75MoeFillSentinelKernel(int32_t * __restrict__ sortedTasks, int sentinel, int count) {
@@ -7223,22 +7243,6 @@ __global__ void Sm75MoeScatterTasksKernel(const int32_t * __restrict__ indices,
     sortedTasks[pos] = t;
 }
 
-__global__ void Sm75MoeSwigluKernel(const half * __restrict__ gateUp, half * __restrict__ act,
-                                    int totalTasks, int inter) {
-    const int inter2 = inter >> 1;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = totalTasks * inter2;
-    if (idx >= total) return;
-    const int task = idx / inter2;
-    const int col2 = idx - task * inter2;
-    const half2 *gu2 = reinterpret_cast<const half2 *>(gateUp + static_cast<size_t>(task) * (inter * 2));
-    const float2 g = __half22float2(gu2[col2]);
-    const float2 u = __half22float2(gu2[inter2 + col2]);
-    const float v0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
-    const float v1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
-    reinterpret_cast<half2 *>(act)[idx] = __floats2half2_rn(v0, v1);
-}
-
 __global__ void Sm75MoeFp32ToHalfKernel(const float * __restrict__ src, half * __restrict__ dst, int countPairs) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= countPairs) return;
@@ -7246,8 +7250,225 @@ __global__ void Sm75MoeFp32ToHalfKernel(const float * __restrict__ src, half * _
     reinterpret_cast<half2 *>(dst)[idx] = __floats2half2_rn(f.x, f.y);
 }
 
-template <bool GatherA, bool MulRouteScore, int ReduceMode, bool SingleKGroup = false>
-__global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
+// Fused GateUp + SwiGLU dual-bucket SM75 Tensor Core kernel (BM=64 8-warp or BM=32 4-warp).
+// Each CTA computes 64 gate cols + 64 matching up cols and writes SwiGLU(gate, up) directly to outAct,
+// eliminating the intermediate gateUp buffer traffic and separate SwiGLU kernel.
+template <int BM>
+__global__ __launch_bounds__((BM == 64 ? 256 : 128), 2) void Sm75W8A16GateUpSwigluDualKernel(
+    const half * __restrict__ A,
+    uint8_t *const * __restrict__ bPtrs,
+    float *const * __restrict__ bScalePtrs,
+    half * __restrict__ outAct,
+    const int32_t * __restrict__ sortedTaskIds,
+    const int32_t * __restrict__ blockExperts,
+    const int32_t * __restrict__ blockStarts,
+    const int32_t * __restrict__ numBlocksPtr,
+    int inter, int K, int topk, int numValidTasks, int scaleCols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int pidM = blockIdx.x;
+    if (pidM >= *numBlocksPtr) return;
+    const int expert = blockExperts[pidM];
+    if (expert < 0) return;
+
+    const int mBase = blockStarts[pidM];
+    const int colBase = blockIdx.y * 64;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int warpM = (BM == 64) ? (warp >> 2) : 0;
+    const int warpN = warp & 3;
+    constexpr int NT = (BM == 64) ? 256 : 128;
+
+    __shared__ __align__(16) half sA[2][BM][32];
+    __shared__ __align__(16) half sB[2][128][32]; // [0..63] = gate, [64..127] = up
+    __shared__ int32_t sTask[BM];
+    __shared__ int32_t sARow[BM];
+
+    if (tid < BM) {
+        const int t = sortedTaskIds[mBase + tid];
+        sTask[tid] = t;
+        sARow[tid] = (t < numValidTasks) ? (t / topk) : -1;
+    }
+    __syncthreads();
+
+    const uint8_t *bGate = bPtrs[expert] + static_cast<size_t>(colBase) * K;
+    const uint8_t *bUp = bPtrs[expert] + static_cast<size_t>(inter + colBase) * K;
+    const float *sGate = bScalePtrs[expert] + static_cast<size_t>(colBase >> 7) * scaleCols;
+    const float *sUp = bScalePtrs[expert] + static_cast<size_t>((inter + colBase) >> 7) * scaleCols;
+
+    const int ldRowA = tid >> 2;
+    const int ldColC = tid & 3;
+    const int ldSwizA = ldColC ^ (ldRowA & 3);
+    const int aRow = sARow[ldRowA];
+
+    auto loadStage = [&](int kBase, int stage) {
+        *reinterpret_cast<uint4 *>(&sA[stage][ldRowA][ldSwizA * 8]) =
+            (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kBase + ldColC * 8))
+                        : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int it = 0; it < (512 / NT); ++it) {
+            const int idx = tid + it * NT;
+            const int r = idx >> 2;
+            const int c = idx & 3;
+            const int sw = c ^ (r & 3);
+            const uint8_t *src = (r < 64) ? (bGate + static_cast<size_t>(r) * K + kBase + c * 8)
+                                          : (bUp + static_cast<size_t>(r - 64) * K + kBase + c * 8);
+            *reinterpret_cast<uint4 *>(&sB[stage][r][sw * 8]) =
+                FastllmSm75Fp8Dequant8(__ldg(reinterpret_cast<const uint2 *>(src)));
+        }
+    };
+
+    float totG[2][2][4] = {};
+    float totU[2][2][4] = {};
+
+    const int rA = lane & 15;
+    const int cABit = lane >> 4;
+    const int rB = (lane & 7) + ((lane >> 4) * 8);
+    const int cBBit = (lane >> 3) & 1;
+
+    loadStage(0, 0);
+    __syncthreads();
+
+    int stage = 0;
+    const int numK128 = K >> 7;
+    for (int kg = 0; kg < numK128; ++kg) {
+        const float scG = __ldg(&sGate[kg]) * 256.0f;
+        const float scU = __ldg(&sUp[kg]) * 256.0f;
+        float accG[2][2][4] = {};
+        float accU[2][2][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int kNext = kg * 128 + ks * 32 + 32;
+            const bool hasNext = (kNext < K);
+
+            uint4 aP;
+            uint2 rawB[512 / NT];
+            if (hasNext) {
+                aP = (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kNext + ldColC * 8))
+                                 : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int it = 0; it < (512 / NT); ++it) {
+                    const int idx = tid + it * NT;
+                    const int r = idx >> 2;
+                    const int c = idx & 3;
+                    const uint8_t *src = (r < 64) ? (bGate + static_cast<size_t>(r) * K + kNext + c * 8)
+                                                  : (bUp + static_cast<size_t>(r - 64) * K + kNext + c * 8);
+                    rawB[it] = __ldg(reinterpret_cast<const uint2 *>(src));
+                }
+            }
+
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                unsigned aF[2][4];
+#pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    const int row = warpM * 32 + wm * 16 + rA;
+                    const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
+                                 : "r"(addr));
+                }
+                unsigned bFG[4], bFU[4];
+                {
+                    const int rowG = warpN * 16 + rB;
+                    const int chG = (kh * 2 + cBBit) ^ (rowG & 3);
+                    const uint32_t addrG = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][rowG][chG * 8]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(bFG[0]), "=r"(bFG[1]), "=r"(bFG[2]), "=r"(bFG[3])
+                                 : "r"(addrG));
+                    const int rowU = 64 + warpN * 16 + rB;
+                    const int chU = (kh * 2 + cBBit) ^ (rowU & 3);
+                    const uint32_t addrU = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][rowU][chU * 8]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(bFU[0]), "=r"(bFU[1]), "=r"(bFU[2]), "=r"(bFU[3])
+                                 : "r"(addrU));
+                }
+#pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(accG[wm][0][0]), "+f"(accG[wm][0][1]), "+f"(accG[wm][0][2]), "+f"(accG[wm][0][3])
+                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bFG[0]),
+                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bFG[1]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(accG[wm][1][0]), "+f"(accG[wm][1][1]), "+f"(accG[wm][1][2]), "+f"(accG[wm][1][3])
+                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bFG[2]),
+                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bFG[3]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(accU[wm][0][0]), "+f"(accU[wm][0][1]), "+f"(accU[wm][0][2]), "+f"(accU[wm][0][3])
+                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bFU[0]),
+                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bFU[1]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(accU[wm][1][0]), "+f"(accU[wm][1][1]), "+f"(accU[wm][1][2]), "+f"(accU[wm][1][3])
+                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bFU[2]),
+                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bFU[3]));
+                }
+            }
+
+            if (hasNext) {
+                const int nxt = stage ^ 1;
+                *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA][ldSwizA * 8]) = aP;
+#pragma unroll
+                for (int it = 0; it < (512 / NT); ++it) {
+                    const int idx = tid + it * NT;
+                    const int r = idx >> 2;
+                    const int c = idx & 3;
+                    const int sw = c ^ (r & 3);
+                    *reinterpret_cast<uint4 *>(&sB[nxt][r][sw * 8]) = FastllmSm75Fp8Dequant8(rawB[it]);
+                }
+                __syncthreads();
+                stage = nxt;
+            }
+        }
+#pragma unroll
+        for (int wm = 0; wm < 2; ++wm)
+#pragma unroll
+            for (int wn = 0; wn < 2; ++wn)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    totG[wm][wn][i] += accG[wm][wn][i] * scG;
+                    totU[wm][wn][i] += accU[wm][wn][i] * scU;
+                }
+    }
+
+    auto swiglu = [](float g, float u) { return (g / (1.0f + __expf(-g))) * u; };
+    const int g = lane >> 2;
+    const int pair = 2 * (lane & 3);
+#pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        const int r0 = warpM * 32 + wm * 16 + g;
+        const int r1 = r0 + 8;
+        const int t0 = sTask[r0];
+        const int t1 = sTask[r1];
+#pragma unroll
+        for (int wn = 0; wn < 2; ++wn) {
+            const int col = colBase + warpN * 16 + wn * 8 + pair;
+            if (t0 < numValidTasks) {
+                *reinterpret_cast<half2 *>(&outAct[static_cast<size_t>(t0) * inter + col]) = __floats2half2_rn(
+                    swiglu(totG[wm][wn][0], totU[wm][wn][0]),
+                    swiglu(totG[wm][wn][1], totU[wm][wn][1]));
+            }
+            if (t1 < numValidTasks) {
+                *reinterpret_cast<half2 *>(&outAct[static_cast<size_t>(t1) * inter + col]) = __floats2half2_rn(
+                    swiglu(totG[wm][wn][2], totU[wm][wn][2]),
+                    swiglu(totG[wm][wn][3], totU[wm][wn][3]));
+            }
+        }
+    }
+#endif
+}
+
+// Dual-bucket SM75 Down projection + weighted atomic reduction (BM=64 8-warp or BM=32 4-warp).
+template <int BM, int ReduceMode, bool SingleKGroup>
+__global__ __launch_bounds__((BM == 64 ? 256 : 128), 2) void Sm75W8A16DownDualKernel(
     const half * __restrict__ A,
     uint8_t *const * __restrict__ bPtrs,
     float *const * __restrict__ bScalePtrs,
@@ -7255,57 +7476,55 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
     float * __restrict__ fp32Out,
     const int32_t * __restrict__ sortedTaskIds,
     const int32_t * __restrict__ blockExperts,
-    const int32_t * __restrict__ numTokensPostPadded,
+    const int32_t * __restrict__ blockStarts,
+    const int32_t * __restrict__ numBlocksPtr,
     const float * __restrict__ routeScores,
     int N, int K, int topk, int numValidTasks, int scaleCols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    const int numPost = *numTokensPostPadded;
     const int pidM = blockIdx.x;
-    const int pidN = blockIdx.y;
-    const int mBase = pidM * 64;
-    if (mBase >= numPost) return;
+    if (pidM >= *numBlocksPtr) return;
     const int expert = blockExperts[pidM];
     if (expert < 0) return;
 
-    const int nBase = pidN * 128; // 128 cols = 1 exact FP8 128x128 scale group, 2x less A gather!
+    const int mBase = blockStarts[pidM];
+    const int nBase = blockIdx.y * 128;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int warpM = warp >> 2;  // 0..1 (32 rows each)
-    const int warpN = warp & 3;   // 0..3 (32 cols each -> 128 cols!)
+    const int warpM = (BM == 64) ? (warp >> 2) : 0;
+    const int warpN = warp & 3;
+    constexpr int NT = (BM == 64) ? 256 : 128;
 
-    __shared__ __align__(16) half sA[2][64][32];
+    __shared__ __align__(16) half sA[2][BM][32];
     __shared__ __align__(16) half sB[2][128][32];
-    __shared__ int32_t sTask[64];
-    __shared__ int32_t sARow[64];
+    __shared__ int32_t sTask[BM];
 
-    if (tid < 64) {
-        const int t = sortedTaskIds[mBase + tid];
-        sTask[tid] = t;
-        sARow[tid] = (t < numValidTasks) ? (GatherA ? (t / topk) : t) : -1;
+    if (tid < BM) {
+        sTask[tid] = sortedTaskIds[mBase + tid];
     }
     __syncthreads();
 
     const uint8_t *bBase = bPtrs[expert] + static_cast<size_t>(nBase) * K;
     const float *sBase = bScalePtrs[expert] + static_cast<size_t>(nBase >> 7) * scaleCols;
 
-    const int ldRowA = tid >> 2;         // 0..63
-    const int ldColC = tid & 3;          // 0..3
+    const int ldRowA = tid >> 2;
+    const int ldColC = tid & 3;
     const int ldSwizA = ldColC ^ (ldRowA & 3);
-    const int aRow = sARow[ldRowA];
-    const int ldRowB0 = tid >> 2;        // 0..63
-    const int ldRowB1 = ldRowB0 + 64;    // 64..127
-    const int ldSwizB0 = ldColC ^ (ldRowB0 & 3);
-    const int ldSwizB1 = ldColC ^ (ldRowB1 & 3);
+    const int tRow = sTask[ldRowA];
 
     auto loadStage = [&](int kBase, int stage) {
-        const uint4 a0 = (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kBase + ldColC * 8))
-                                     : make_uint4(0, 0, 0, 0);
-        const uint2 b0 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB0) * K + kBase + ldColC * 8));
-        const uint2 b1 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB1) * K + kBase + ldColC * 8));
-        *reinterpret_cast<uint4 *>(&sA[stage][ldRowA][ldSwizA * 8]) = a0;
-        *reinterpret_cast<uint4 *>(&sB[stage][ldRowB0][ldSwizB0 * 8]) = FastllmSm75Fp8Dequant8(b0);
-        *reinterpret_cast<uint4 *>(&sB[stage][ldRowB1][ldSwizB1 * 8]) = FastllmSm75Fp8Dequant8(b1);
+        *reinterpret_cast<uint4 *>(&sA[stage][ldRowA][ldSwizA * 8]) =
+            (tRow < numValidTasks) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(tRow) * K + kBase + ldColC * 8))
+                                   : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int it = 0; it < (512 / NT); ++it) {
+            const int idx = tid + it * NT;
+            const int r = idx >> 2;
+            const int c = idx & 3;
+            const int sw = c ^ (r & 3);
+            *reinterpret_cast<uint4 *>(&sB[stage][r][sw * 8]) =
+                FastllmSm75Fp8Dequant8(__ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(r) * K + kBase + c * 8)));
+        }
     };
 
     float total[2][4][4] = {};
@@ -7320,22 +7539,28 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
 
     int stage = 0;
     const int numK128 = SingleKGroup ? 1 : (K >> 7);
+    const float singleBScale = SingleKGroup ? (__ldg(&sBase[0]) * 256.0f) : 1.0f;
     for (int kg = 0; kg < numK128; ++kg) {
-        const float bScale = __ldg(&sBase[kg]) * 256.0f;
+        const float bScale = SingleKGroup ? singleBScale : (__ldg(&sBase[kg]) * 256.0f);
         float accLocal[2][4][4] = {};
         auto &acc = SingleKGroup ? total : accLocal;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const int kCur = kg * 128 + ks * 32;
-            const int kNext = kCur + 32;
-            const bool hasNext = (kNext < K);
+            const int kNext = kg * 128 + ks * 32 + 32;
+            const bool hasNext = SingleKGroup ? (ks < 3) : (kNext < K);
 
             uint4 aP;
-            uint2 rawB0, rawB1;
+            uint2 rawB[512 / NT];
             if (hasNext) {
-                aP = (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
-                rawB0 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB0) * K + kNext + ldColC * 8));
-                rawB1 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB1) * K + kNext + ldColC * 8));
+                aP = (tRow < numValidTasks) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(tRow) * K + kNext + ldColC * 8))
+                                            : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int it = 0; it < (512 / NT); ++it) {
+                    const int idx = tid + it * NT;
+                    const int r = idx >> 2;
+                    const int c = idx & 3;
+                    rawB[it] = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(r) * K + kNext + c * 8));
+                }
             }
 
 #pragma unroll
@@ -7383,21 +7608,19 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
             if (hasNext) {
                 const int nxt = stage ^ 1;
                 *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA][ldSwizA * 8]) = aP;
-                *reinterpret_cast<uint4 *>(&sB[nxt][ldRowB0][ldSwizB0 * 8]) = FastllmSm75Fp8Dequant8(rawB0);
-                *reinterpret_cast<uint4 *>(&sB[nxt][ldRowB1][ldSwizB1 * 8]) = FastllmSm75Fp8Dequant8(rawB1);
+#pragma unroll
+                for (int it = 0; it < (512 / NT); ++it) {
+                    const int idx = tid + it * NT;
+                    const int r = idx >> 2;
+                    const int c = idx & 3;
+                    const int sw = c ^ (r & 3);
+                    *reinterpret_cast<uint4 *>(&sB[nxt][r][sw * 8]) = FastllmSm75Fp8Dequant8(rawB[it]);
+                }
                 __syncthreads();
                 stage = nxt;
             }
         }
-        if constexpr (SingleKGroup) {
-#pragma unroll
-            for (int wm = 0; wm < 2; ++wm)
-#pragma unroll
-                for (int wn = 0; wn < 4; ++wn)
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        total[wm][wn][i] *= bScale;
-        } else {
+        if constexpr (!SingleKGroup) {
 #pragma unroll
             for (int wm = 0; wm < 2; ++wm)
 #pragma unroll
@@ -7416,8 +7639,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
         const int r1 = r0 + 8;
         const int t0 = sTask[r0];
         const int t1 = sTask[r1];
-        const float sc0 = (MulRouteScore && t0 < numValidTasks) ? routeScores[t0] : 1.0f;
-        const float sc1 = (MulRouteScore && t1 < numValidTasks) ? routeScores[t1] : 1.0f;
+        const float sc0 = (t0 < numValidTasks) ? (SingleKGroup ? routeScores[t0] * singleBScale : routeScores[t0]) : 0.0f;
+        const float sc1 = (t1 < numValidTasks) ? (SingleKGroup ? routeScores[t1] * singleBScale : routeScores[t1]) : 0.0f;
         if constexpr (ReduceMode == 1) {
             if (t0 < numValidTasks) {
                 float *out0 = fp32Out + static_cast<size_t>(t0 / topk) * N + nBase + warpN * 32 + pair;
@@ -7435,7 +7658,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
                     atomicAdd(out1 + wn * 8 + 1, total[wm][wn][3] * sc1);
                 }
             }
-        } else if constexpr (ReduceMode == 2) {
+        } else {
             if (t0 < numValidTasks) {
                 half *out0 = C + static_cast<size_t>(t0 / topk) * N + nBase + warpN * 32 + pair;
 #pragma unroll
@@ -7452,23 +7675,6 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
                               __floats2half2_rn(total[wm][wn][2] * sc1, total[wm][wn][3] * sc1));
                 }
             }
-        } else {
-            if (t0 < numValidTasks) {
-                half *out0 = C + static_cast<size_t>(t0) * N + nBase + warpN * 32 + pair;
-#pragma unroll
-                for (int wn = 0; wn < 4; ++wn) {
-                    *reinterpret_cast<half2 *>(out0 + wn * 8) =
-                        __floats2half2_rn(total[wm][wn][0] * sc0, total[wm][wn][1] * sc0);
-                }
-            }
-            if (t1 < numValidTasks) {
-                half *out1 = C + static_cast<size_t>(t1) * N + nBase + warpN * 32 + pair;
-#pragma unroll
-                for (int wn = 0; wn < 4; ++wn) {
-                    *reinterpret_cast<half2 *>(out1 + wn * 8) =
-                        __floats2half2_rn(total[wm][wn][2] * sc1, total[wm][wn][3] * sc1);
-                }
-            }
         }
     }
 #endif
@@ -7478,17 +7684,19 @@ struct Sm75MoeScratch {
     int32_t *expertCounts = nullptr;
     int32_t *expertBlockStarts = nullptr;
     int32_t *expertCursors = nullptr;
-    int32_t *blockExperts = nullptr;
+    int32_t *blockExperts64 = nullptr;
+    int32_t *blockStarts64 = nullptr;
+    int32_t *blockExperts32 = nullptr;
+    int32_t *blockStarts32 = nullptr;
     int32_t *sortedTasks = nullptr;
-    int32_t *numPost = nullptr;
+    int32_t *numBlocksDual = nullptr; // [0]=numBlocks64, [1]=numBlocks32
     half *inputHalf = nullptr;
-    half *gateUp = nullptr;
     half *act = nullptr;
     float *fp32Out = nullptr;
     int capExperts = 0;
-    int capBlocks = 0;
+    int capBlocks64 = 0;
+    int capBlocks32 = 0;
     size_t capInputHalf = 0;
-    size_t capGateUp = 0;
     size_t capAct = 0;
     size_t capFp32Out = 0;
 };
@@ -7496,7 +7704,8 @@ struct Sm75MoeScratch {
 static std::mutex g_sm75MoeScratchMutex;
 static std::map<int, Sm75MoeScratch> g_sm75MoeScratch;
 
-static Sm75MoeScratch *EnsureSm75MoeScratch(int dev, int experts, int maxBlocks, size_t inputHalfElems, size_t gateUpElems, size_t actElems, size_t fp32OutElems) {
+static Sm75MoeScratch *EnsureSm75MoeScratch(int dev, int experts, int maxBlocks64, int maxBlocks32,
+                                            size_t inputHalfElems, size_t actElems, size_t fp32OutElems) {
     std::lock_guard<std::mutex> lock(g_sm75MoeScratchMutex);
     auto &s = g_sm75MoeScratch[dev];
     auto grow = [](auto *&ptr, auto &cap, auto need) -> bool {
@@ -7508,9 +7717,9 @@ static Sm75MoeScratch *EnsureSm75MoeScratch(int dev, int experts, int maxBlocks,
         cap = need;
         return true;
     };
-    if (!s.numPost) {
-        s.numPost = reinterpret_cast<int32_t *>(FastllmCudaMalloc(sizeof(int32_t)));
-        if (!s.numPost) return nullptr;
+    if (!s.numBlocksDual) {
+        s.numBlocksDual = reinterpret_cast<int32_t *>(FastllmCudaMalloc(2 * sizeof(int32_t)));
+        if (!s.numBlocksDual) return nullptr;
     }
     int capExp = s.capExperts;
     if (!grow(s.expertCounts, capExp, experts)) return nullptr;
@@ -7520,14 +7729,21 @@ static Sm75MoeScratch *EnsureSm75MoeScratch(int dev, int experts, int maxBlocks,
     if (!grow(s.expertCursors, capExp, experts)) return nullptr;
     s.capExperts = capExp;
 
-    int capBlk = s.capBlocks;
-    if (!grow(s.blockExperts, capBlk, maxBlocks)) return nullptr;
-    int capSorted = s.capBlocks * 64;
-    if (!grow(s.sortedTasks, capSorted, maxBlocks * 64)) return nullptr;
-    s.capBlocks = capBlk;
+    int capBlk64 = s.capBlocks64;
+    if (!grow(s.blockExperts64, capBlk64, maxBlocks64)) return nullptr;
+    capBlk64 = s.capBlocks64;
+    if (!grow(s.blockStarts64, capBlk64, maxBlocks64)) return nullptr;
+    int capSorted = s.capBlocks64 * 64;
+    if (!grow(s.sortedTasks, capSorted, maxBlocks64 * 64)) return nullptr;
+    s.capBlocks64 = capBlk64;
+
+    int capBlk32 = s.capBlocks32;
+    if (!grow(s.blockExperts32, capBlk32, maxBlocks32)) return nullptr;
+    capBlk32 = s.capBlocks32;
+    if (!grow(s.blockStarts32, capBlk32, maxBlocks32)) return nullptr;
+    s.capBlocks32 = capBlk32;
 
     if (!grow(s.inputHalf, s.capInputHalf, inputHalfElems)) return nullptr;
-    if (!grow(s.gateUp, s.capGateUp, gateUpElems)) return nullptr;
     if (!grow(s.act, s.capAct, actElems)) return nullptr;
     if (!grow(s.fp32Out, s.capFp32Out, fp32OutElems)) return nullptr;
     return &s;
@@ -7571,14 +7787,14 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
 
     const int experts = table->experts;
     const int totalTasks = batch * topk;
-    const int maxBlocks = (totalTasks + experts * 63 + 63) / 64;
+    const int maxBlocks64 = (totalTasks + experts * 63 + 63) / 64;
+    const int maxBlocks32 = experts;
     const int dev = FastllmCudaGetDevice();
     const bool needInputCast = (input.dataType == fastllm::DataType::FLOAT32);
     const bool useHalf2Atomic = (sharedFp32 != nullptr);
     auto *scratch = EnsureSm75MoeScratch(
-        dev, experts, maxBlocks,
+        dev, experts, maxBlocks64, maxBlocks32,
         needInputCast ? size_t(batch) * hidden : 0,
-        size_t(totalTasks) * inter * 2,
         size_t(totalTasks) * inter,
         useHalf2Atomic ? 0 : size_t(batch) * hidden);
     if (!scratch) return false;
@@ -7630,49 +7846,69 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
 
     Sm75MoeCountKernel<<<(totalTasks + 255) / 256, 256, 0, stream>>>(
         cudaIdx, scratch->expertCounts, totalTasks, experts);
-    Sm75MoePrefixBlocksKernel<<<1, 1, 0, stream>>>(
+    Sm75MoePrefixDualBlocksKernel<<<1, 1, 0, stream>>>(
         scratch->expertCounts, scratch->expertBlockStarts, scratch->expertCursors,
-        scratch->blockExperts, scratch->numPost, experts, maxBlocks);
-    Sm75MoeFillSentinelKernel<<<(maxBlocks * 64 + 255) / 256, 256, 0, stream>>>(
-        scratch->sortedTasks, totalTasks, maxBlocks * 64);
+        scratch->blockExperts64, scratch->blockStarts64,
+        scratch->blockExperts32, scratch->blockStarts32,
+        scratch->numBlocksDual, experts, maxBlocks64, maxBlocks32);
+    Sm75MoeFillSentinelKernel<<<(maxBlocks64 * 64 + 255) / 256, 256, 0, stream>>>(
+        scratch->sortedTasks, totalTasks, maxBlocks64 * 64);
     Sm75MoeScatterTasksKernel<<<(totalTasks + 255) / 256, 256, 0, stream>>>(
         cudaIdx, scratch->expertBlockStarts, scratch->expertCursors,
         scratch->sortedTasks, totalTasks, experts);
 
-    // 1. GateUp: [totalTasks, 2*inter] (64x128 8-warp tile -> 2x less A gather!)
-    Sm75W8A16GroupedGemmKernel<true, false, 0, false><<<dim3(maxBlocks, (inter * 2) / 128), 256, 0, stream>>>(
-        cudaInput, table->gateWeights, table->gateScales, scratch->gateUp, nullptr,
-        scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-        inter * 2, hidden, topk, totalTasks, hidden / 128);
+    // 1. Fused GateUp + SwiGLU directly into scratch->act (Dual-Bucket: BM=64 + BM=32 remainder)
+    const int gateUpGridY = inter / 64;
+    Sm75W8A16GateUpSwigluDualKernel<64><<<dim3(maxBlocks64, gateUpGridY), 256, 0, stream>>>(
+        cudaInput, table->gateWeights, table->gateScales, scratch->act,
+        scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64,
+        scratch->numBlocksDual, inter, hidden, topk, totalTasks, hidden / 128);
+    Sm75W8A16GateUpSwigluDualKernel<32><<<dim3(maxBlocks32, gateUpGridY), 128, 0, stream>>>(
+        cudaInput, table->gateWeights, table->gateScales, scratch->act,
+        scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32,
+        scratch->numBlocksDual + 1, inter, hidden, topk, totalTasks, hidden / 128);
 
-    // 2. SwiGLU: [totalTasks, inter] (vectorized half2)
-    Sm75MoeSwigluKernel<<<((totalTasks * (inter >> 1)) + 255) / 256, 256, 0, stream>>>(
-        scratch->gateUp, scratch->act, totalTasks, inter);
-
-    // 3. Down + weighted atomic reduce (64x128 8-warp tile!)
+    // 2. Down + weighted atomic reduce (Dual-Bucket: BM=64 + BM=32 remainder)
+    const int downGridY = hidden / 128;
     if (useHalf2Atomic) {
         if (inter == 128) {
-            Sm75W8A16GroupedGemmKernel<false, true, 2, true><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+            Sm75W8A16DownDualKernel<64, 2, true><<<dim3(maxBlocks64, downGridY), 256, 0, stream>>>(
                 scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
-                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-                hidden, inter, topk, totalTasks, inter / 128);
+                scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64,
+                scratch->numBlocksDual, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
+            Sm75W8A16DownDualKernel<32, 2, true><<<dim3(maxBlocks32, downGridY), 128, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
+                scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32,
+                scratch->numBlocksDual + 1, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
         } else {
-            Sm75W8A16GroupedGemmKernel<false, true, 2, false><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+            Sm75W8A16DownDualKernel<64, 2, false><<<dim3(maxBlocks64, downGridY), 256, 0, stream>>>(
                 scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
-                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-                hidden, inter, topk, totalTasks, inter / 128);
+                scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64,
+                scratch->numBlocksDual, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
+            Sm75W8A16DownDualKernel<32, 2, false><<<dim3(maxBlocks32, downGridY), 128, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
+                scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32,
+                scratch->numBlocksDual + 1, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
         }
     } else {
         if (inter == 128) {
-            Sm75W8A16GroupedGemmKernel<false, true, 1, true><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+            Sm75W8A16DownDualKernel<64, 1, true><<<dim3(maxBlocks64, downGridY), 256, 0, stream>>>(
                 scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
-                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-                hidden, inter, topk, totalTasks, inter / 128);
+                scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64,
+                scratch->numBlocksDual, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
+            Sm75W8A16DownDualKernel<32, 1, true><<<dim3(maxBlocks32, downGridY), 128, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
+                scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32,
+                scratch->numBlocksDual + 1, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
         } else {
-            Sm75W8A16GroupedGemmKernel<false, true, 1, false><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+            Sm75W8A16DownDualKernel<64, 1, false><<<dim3(maxBlocks64, downGridY), 256, 0, stream>>>(
                 scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
-                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-                hidden, inter, topk, totalTasks, inter / 128);
+                scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64,
+                scratch->numBlocksDual, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
+            Sm75W8A16DownDualKernel<32, 1, false><<<dim3(maxBlocks32, downGridY), 128, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
+                scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32,
+                scratch->numBlocksDual + 1, cudaScore, hidden, inter, topk, totalTasks, inter / 128);
         }
         Sm75MoeFp32ToHalfKernel<<<((batch * hidden) / 2 + 255) / 256, 256, 0, stream>>>(
             scratch->fp32Out, cudaOutput, (batch * hidden) / 2);

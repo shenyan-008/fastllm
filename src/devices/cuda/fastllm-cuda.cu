@@ -14463,22 +14463,14 @@ __device__ __forceinline__ float FastllmUnpackRouter256Val(uint64_t key) {
     return __uint_as_float(u);
 }
 
-template <typename T, bool PDL = false>
-__global__ __launch_bounds__(32)
-void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
+template <typename T>
+__device__ __forceinline__ void FastllmFusedSoftmaxSelectExpert256Top8WarpBody(
         const T * __restrict__ logits, int32_t * __restrict__ index,
-        float * __restrict__ score, int tokens, float routeScale) {
+        float * __restrict__ score, int token, int lane, float routeScale) {
     constexpr int TOPK = 8;
-    const int token = blockIdx.x;
-    if (token >= tokens) return;
-    const int lane = threadIdx.x;
     const T *rowLogits = logits + (size_t)token * 256;
     int32_t *ids = index + (size_t)token * TOPK;
     float *outScores = score + (size_t)token * TOPK;
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if constexpr (PDL) cudaGridDependencySynchronize();
-#endif
 
     uint64_t k0, k1, k2, k3, k4, k5, k6, k7;
     if constexpr (std::is_same_v<T, float>) {
@@ -14562,9 +14554,6 @@ void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
 
     if (__builtin_expect(hasTie, 0)) {
         FastllmRouter256Top8LegacyTieFallback(rowLogits, ids, outScores, routeScale, lane);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-        cudaTriggerProgrammaticLaunchCompletion();
-#endif
         return;
     }
 
@@ -14579,9 +14568,34 @@ void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
         ids[lane] = myTopId;
         outScores[lane] = value / sum * routeScale;
     }
+}
+
+template <typename T, bool PDL = false>
+__global__ __launch_bounds__(32)
+void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
+        const T * __restrict__ logits, int32_t * __restrict__ index,
+        float * __restrict__ score, int tokens, float routeScale) {
+    const int token = blockIdx.x;
+    if (token >= tokens) return;
+    const int lane = threadIdx.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+    FastllmFusedSoftmaxSelectExpert256Top8WarpBody<T>(logits, index, score, token, lane, routeScale);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+}
+
+template <typename T>
+__global__ __launch_bounds__(128)
+void FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel(
+        const T * __restrict__ logits, int32_t * __restrict__ index,
+        float * __restrict__ score, int tokens, float routeScale) {
+    const int token = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (token >= tokens) return;
+    const int lane = threadIdx.x & 31;
+    FastllmFusedSoftmaxSelectExpert256Top8WarpBody<T>(logits, index, score, token, lane, routeScale);
 }
 
 template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
@@ -15218,6 +15232,10 @@ static bool FastllmCudaFusedSelectExpert(
                     <<<tokens, 32, 0, cudaStreamPerThread>>>(
                         (const half*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
             }
+        } else if (useSelectedLogitFastPath && arch == 75 && tokens > 256) {
+            FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel<half>
+                <<<(tokens + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                    (const half*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
         } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpertFp16Packed256Top8Kernel
                 <<<tokens, 32>>>(
@@ -15282,6 +15300,10 @@ static bool FastllmCudaFusedSelectExpert(
         } else if (useSelectedLogitFastPath && tokens <= 4 && FastllmCudaRuntimeArch() == 75) {
             FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel<float, true>
                 <<<tokens, 256, 0, cudaStreamPerThread>>>(
+                    (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
+        } else if (useSelectedLogitFastPath && arch == 75 && tokens > 256) {
+            FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel<float>
+                <<<(tokens + 3) / 4, 128, 0, cudaStreamPerThread>>>(
                     (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
         } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpert256Top8Kernel<float, 64, true>
