@@ -79,7 +79,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     allocate(lowRank, FLOAT16, {rows, rank});
     HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, false};
     AssertInFastLLM(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
-    AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
+    AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups, halfNormalized),
                     "Qwen HC up projection or grouped residual mix failed.");
     return true;
 #endif

@@ -211,6 +211,7 @@ bool FastllmInitNcclGraphPeer(int srcDevice, int dstDevice);
 bool FastllmNcclGraphPeerCopy(int dstDevice, void *dst,
                               int srcDevice, const void *src, size_t bytes);
 void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int deviceId);
+bool FastllmCudaCustomP2PBroadcast4(void *data, int count, int dataType, int rootDevice, int deviceId);
 void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, int root, int deviceId);
 // Stop waiting ranks after a thread-TP forward fails. The group is unusable afterwards.
 void FastllmNcclAbort(const char *reason);

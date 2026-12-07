@@ -1831,11 +1831,15 @@ namespace fastllm {
         }
         AssertInFastLLM(output.Count(0) <= std::numeric_limits<int>::max(),
                         "Qwen4 TP PLE broadcast is too large.");
-        threadTpOwner->Barrier();
-        FastllmNcclBroadcast(output.cudaData, output.Count(0), output.dataType,
-                             threadTpOwner->devices.front(),
-                             threadTpOwner->devices[threadTpRank]);
-        threadTpOwner->Barrier();
+        if (!FastllmCudaCustomP2PBroadcast4(output.cudaData, int(output.Count(0)), output.dataType,
+                                            threadTpOwner->devices.front(),
+                                            threadTpOwner->devices[threadTpRank])) {
+            threadTpOwner->Barrier();
+            FastllmNcclBroadcast(output.cudaData, output.Count(0), output.dataType,
+                                 threadTpOwner->devices.front(),
+                                 threadTpOwner->devices[threadTpRank]);
+            threadTpOwner->Barrier();
+        }
 #endif
     }
 

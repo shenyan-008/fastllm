@@ -480,6 +480,72 @@ struct CustomArPush16BFlagPtrs4 { CustomArPush16BFlag4 *flag[4]; };
 constexpr size_t kCustomArPush16BSlotBytes = 16384 + 128;
 constexpr size_t kCustomArPush16BFrameBytes = kCustomArPush16BSlotBytes * 4;
 
+// 4-GPU Device-Only PIX P2P Broadcast (up to 256 KiB, 16B aligned, 3 rotating frames).
+// Eliminates NCCL host-proxy wakeup (~1.3-1.6ms stall) inside CUDA Graphs.
+constexpr int kCustomBcastBlocks = 16;
+constexpr size_t kCustomBcastFrameBytes = 262144;
+struct CustomArBcastFlag4 {
+    alignas(128) uint32_t arrive[3][kCustomBcastBlocks];
+    alignas(128) uint32_t ack[3][kCustomBcastBlocks][4];
+    alignas(128) uint32_t step[kCustomBcastBlocks];
+};
+struct CustomArBcastFlagPtrs4 { CustomArBcastFlag4 *flag[4]; };
+
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomP2PBroadcastKernel4(
+        void * __restrict__ data,
+        char * __restrict__ localBuf,
+        CustomArBcastFlagPtrs4 allFlags,
+        CustomArBcastFlag4 * __restrict__ selfFlag,
+        int packedCount, int rank, CustomArPush16BPtrs4 peers) {
+    __shared__ uint32_t sStep;
+    if (threadIdx.x == 0) {
+        sStep = selfFlag->step[blockIdx.x] + 1;
+        selfFlag->step[blockIdx.x] = sStep;
+    }
+    __syncthreads();
+    const uint32_t tag = sStep;
+    const int frame = int(tag % 3);
+    const size_t frameBase = size_t(frame) * kCustomBcastFrameBytes;
+    const int stride = kCustomBcastBlocks * 256;
+    if (rank == 0) {
+        if (tag > 3) {
+            if (threadIdx.x >= 1 && threadIdx.x <= 3) {
+                while (CustomArLoadAcquire(&selfFlag->ack[frame][blockIdx.x][threadIdx.x]) != tag - 3) {}
+            }
+            __syncthreads();
+        }
+        const uint4 *src = reinterpret_cast<const uint4 *>(data);
+        uint4 *d1 = reinterpret_cast<uint4 *>(peers.buf[1] + frameBase);
+        uint4 *d2 = reinterpret_cast<uint4 *>(peers.buf[2] + frameBase);
+        uint4 *d3 = reinterpret_cast<uint4 *>(peers.buf[3] + frameBase);
+        for (int idx = blockIdx.x * 256 + threadIdx.x; idx < packedCount; idx += stride) {
+            const uint4 v = src[idx];
+            d1[idx] = v;
+            d2[idx] = v;
+            d3[idx] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x >= 1 && threadIdx.x <= 3) {
+            CustomArStoreRelease(&allFlags.flag[threadIdx.x]->arrive[frame][blockIdx.x], tag);
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            while (CustomArLoadAcquire(&selfFlag->arrive[frame][blockIdx.x]) != tag) {}
+        }
+        __syncthreads();
+        const uint4 *src = reinterpret_cast<const uint4 *>(localBuf + frameBase);
+        uint4 *dst = reinterpret_cast<uint4 *>(data);
+        for (int idx = blockIdx.x * 256 + threadIdx.x; idx < packedCount; idx += stride) {
+            dst[idx] = __ldcg(src + idx);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            CustomArStoreRelease(&allFlags.flag[0]->ack[frame][blockIdx.x][rank], tag);
+        }
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void FastllmCustomPush16BFp16Kernel4(
         const half * __restrict__ input, half * __restrict__ output,
@@ -1653,6 +1719,9 @@ struct CustomArState {
     CustomArPush16BPtrs4 push16BPtrs{};
     CustomArPush16BFlagPtrs4 push16BFlags{};
     bool push16BReady = false;
+    CustomArPush16BPtrs4 bcastPtrs{};
+    CustomArBcastFlagPtrs4 bcastFlags{};
+    bool bcastReady = false;
     std::unique_ptr<CustomArTaggedPeer> taggedPeer;
     int hopperSignalSlots = 0;
     bool swaFusionEnabled = false;
@@ -1733,11 +1802,16 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
         if (rank < 4) {
             collect(rank, state.push16BPtrs.buf[rank]);
             collect(rank, state.push16BFlags.flag[rank]);
+            collect(rank, state.bcastPtrs.buf[rank]);
+            collect(rank, state.bcastFlags.flag[rank]);
         }
     }
     state.push16BPtrs = CustomArPush16BPtrs4{};
     state.push16BFlags = CustomArPush16BFlagPtrs4{};
     state.push16BReady = false;
+    state.bcastPtrs = CustomArPush16BPtrs4{};
+    state.bcastFlags = CustomArBcastFlagPtrs4{};
+    state.bcastReady = false;
     for (const auto &registration : state.registrations) {
         for (int rank = 0; rank < (int)registration.second.size(); ++rank) {
             collect(rank, registration.second[rank]);
@@ -4128,6 +4202,33 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
                 if (state.push16BFlags.flag[rank]) { FastllmCudaFree(state.push16BFlags.flag[rank]); state.push16BFlags.flag[rank] = nullptr; }
             }
         }
+        bool bcOk = true;
+        const size_t bcBufBytes = kCustomBcastFrameBytes * 3;
+        for (int rank = 0; rank < 4 && bcOk; ++rank) {
+            FastllmCudaSetDevice(devices[rank]);
+            void *b = FastllmCudaMalloc(bcBufBytes);
+            void *f = FastllmCudaMalloc(sizeof(CustomArBcastFlag4));
+            if (!b || !f ||
+                cudaMemset(b, 0, bcBufBytes) != cudaSuccess ||
+                cudaMemset(f, 0, sizeof(CustomArBcastFlag4)) != cudaSuccess) {
+                cudaGetLastError();
+                if (b) FastllmCudaFree(b);
+                if (f) FastllmCudaFree(f);
+                bcOk = false;
+                break;
+            }
+            state.bcastPtrs.buf[rank] = static_cast<char *>(b);
+            state.bcastFlags.flag[rank] = static_cast<CustomArBcastFlag4 *>(f);
+        }
+        if (bcOk) {
+            state.bcastReady = true;
+        } else {
+            for (int rank = 0; rank < 4; ++rank) {
+                FastllmCudaSetDevice(devices[rank]);
+                if (state.bcastPtrs.buf[rank]) { FastllmCudaFree(state.bcastPtrs.buf[rank]); state.bcastPtrs.buf[rank] = nullptr; }
+                if (state.bcastFlags.flag[rank]) { FastllmCudaFree(state.bcastFlags.flag[rank]); state.bcastFlags.flag[rank] = nullptr; }
+            }
+        }
     }
     if (ok) {
         for (int device : devices) {
@@ -6329,4 +6430,30 @@ bool FastllmCudaCustomMarkovWinner(void *value, int device, int *tokens, const v
 bool FastllmCudaCustomMarkovWinners(void *values, int device, int *tokens, const void *embed,
                                      float *context, int batch, int steps) {
     return CustomScalarMax<true>(values, device, tokens, embed, context, batch, steps);
+}
+
+bool FastllmCudaCustomP2PBroadcast4(void *data, int count, int dataType, int rootDevice, int deviceId) {
+#if !defined(USE_ROCM)
+    if (!data || count <= 0 || (reinterpret_cast<uintptr_t>(data) & 15u) != 0u) return false;
+    const size_t elemBytes = CustomArTypeBytes(dataType);
+    if (elemBytes == 0) return false;
+    const size_t bytes = size_t(count) * elemBytes;
+    if (bytes > kCustomBcastFrameBytes || (bytes & 15u) != 0u) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.bcastReady || state.devices.size() != 4 || state.devices[0] != rootDevice) return false;
+    auto it = state.rankByDevice.find(deviceId);
+    if (it == state.rankByDevice.end()) return false;
+    const int rank = it->second;
+    FastllmCudaSetDevice(deviceId);
+    FastllmCustomP2PBroadcastKernel4<<<kCustomBcastBlocks, 256, 0, cudaStreamPerThread>>>(
+        data, state.bcastPtrs.buf[rank], state.bcastFlags, state.bcastFlags.flag[rank],
+        int(bytes >> 4), rank, state.bcastPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
 }

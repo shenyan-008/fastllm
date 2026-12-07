@@ -99,6 +99,7 @@ bool TryFactoredMix(const Data &residual, const Data &scales, const Data &weight
                     Data &up, int groups, Data &mixed);
 bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight,
                        const Data &logits, int groups, Data &mixed);
+bool FinishHalfMix(const Data &halfNormalized, const Data &logits, int groups, Data &mixed);
 #endif
 bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed);
 

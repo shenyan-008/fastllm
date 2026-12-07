@@ -2133,6 +2133,129 @@ void Qwen4FusedRouter256Top8Kernel(
 #endif
 }
 
+// SM75 1-wave 32-CTA FP32xFP16 Router GEMV + L2-cached 1-warp/row Top-8 Select.
+// Eliminates 128-CTA 3-wave atomicAdd(arriveCounter) + __stcg/__ldcg + double __threadfence.
+template <int MAX_B>
+__global__ __launch_bounds__(128, 2)
+void FastllmSm75Router256GemvKernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ logits,
+        int n, int m) {
+    extern __shared__ float sx[];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int e = (blockIdx.x << 2) + warp; // 0..255 (64 CTAs x 4 warps = all 56 SMs saturated!)
+    for (int b = 0; b < n; ++b) {
+        const float *src = input + size_t(b) * m;
+        float *dst = sx + size_t(b) * m;
+        for (int c = tid * 4; c < m; c += 128 * 4) {
+            *reinterpret_cast<float4 *>(dst + c) = __ldg(reinterpret_cast<const float4 *>(src + c));
+        }
+    }
+    __syncthreads();
+    const half *wPtr = weight + size_t(e) * m;
+    float acc[MAX_B];
+#pragma unroll
+    for (int b = 0; b < MAX_B; ++b) acc[b] = 0.0f;
+    for (int col = lane * 8; col < m; col += 256) {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wPtr + col));
+        const half2 *h = reinterpret_cast<const half2 *>(&wv);
+        const float2 f0 = __half22float2(h[0]);
+        const float2 f1 = __half22float2(h[1]);
+        const float2 f2 = __half22float2(h[2]);
+        const float2 f3 = __half22float2(h[3]);
+#pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < n) {
+                const float *xb = sx + size_t(b) * m + col;
+                const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+                const float4 a1 = *reinterpret_cast<const float4 *>(xb + 4);
+                acc[b] = fmaf(a0.x, f0.x, acc[b]);
+                acc[b] = fmaf(a0.y, f0.y, acc[b]);
+                acc[b] = fmaf(a0.z, f1.x, acc[b]);
+                acc[b] = fmaf(a0.w, f1.y, acc[b]);
+                acc[b] = fmaf(a1.x, f2.x, acc[b]);
+                acc[b] = fmaf(a1.y, f2.y, acc[b]);
+                acc[b] = fmaf(a1.z, f3.x, acc[b]);
+                acc[b] = fmaf(a1.w, f3.y, acc[b]);
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        if (b < n) {
+            float v = acc[b];
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+            if (lane == 0) logits[size_t(b) * 256 + e] = v;
+        }
+    }
+}
+
+__global__ __launch_bounds__(32)
+void FastllmSm75Router256Top8ReduceKernel(
+        const float * __restrict__ logits,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        float routeScale) {
+    constexpr int EXPERTS = 256;
+    constexpr int TOPK = 8;
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float *row = logits + size_t(b) * EXPERTS;
+    float vals[8];
+    int eids[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        eids[i] = lane * 4 + i;
+        eids[4 + i] = 128 + lane * 4 + i;
+        vals[i] = __ldg(row + lane * 4 + i);
+        vals[4 + i] = __ldg(row + 128 + lane * 4 + i);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (!isfinite(vals[j])) vals[j] = -1.0e38f;
+    }
+    float myTopVal = -1.0e38f;
+    int myTopId = 256;
+#pragma unroll
+    for (int step = 0; step < TOPK; ++step) {
+        float bestV = vals[0];
+        int bestI = eids[0];
+        int bestSlot = 0;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
+                bestV = vals[j]; bestI = eids[j]; bestSlot = j;
+            }
+        }
+        float wV = bestV;
+        int wI = bestI;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
+            const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
+            if (oV > wV || (oV == wV && oI < wI)) { wV = oV; wI = oI; }
+        }
+        if (bestI == wI) { vals[bestSlot] = -1.0e38f; eids[bestSlot] = 1024; }
+        if (lane == step) { myTopVal = wV; myTopId = wI; }
+    }
+    const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
+    const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
+    float sum = value;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
+    if (lane < TOPK) {
+        const int safeId = (myTopId >= 0 && myTopId < EXPERTS) ? myTopId : lane;
+        outIndex[size_t(b) * TOPK + lane] = safeId;
+        outScore[size_t(b) * TOPK + lane] = value / sum * routeScale;
+    }
+}
+
 } // namespace
 
 bool FastllmCudaQwen4FusedRouter256Top8(
@@ -2153,6 +2276,28 @@ bool FastllmCudaQwen4FusedRouter256Top8(
 
     SplitKWorkspace sc;
     if (!sc.Prepare(1, SK, n * 256)) return false;
+
+    if (FastllmCudaRuntimeArch() == 75 && n <= 4 && (m % 256) == 0 && size_t(n) * m * sizeof(float) <= 32768) {
+        static std::atomic<uint64_t> sm75RouterCarveout{0};
+        const int dev = FastllmCudaGetDevice();
+        if (dev >= 0 && dev < 64 && !(sm75RouterCarveout.load(std::memory_order_relaxed) & (1ULL << dev))) {
+            cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+            sm75RouterCarveout.fetch_or(1ULL << dev, std::memory_order_relaxed);
+        }
+        const size_t sm75Smem = size_t(n) * m * sizeof(float);
+        if (n == 1) {
+            FastllmSm75Router256GemvKernel<1><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
+                static_cast<const float *>(input), static_cast<const half *>(weight), sc.partials, n, m);
+        } else {
+            FastllmSm75Router256GemvKernel<4><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
+                static_cast<const float *>(input), static_cast<const half *>(weight), sc.partials, n, m);
+        }
+        FastllmSm75Router256Top8ReduceKernel<<<n, 32, 0, cudaStreamPerThread>>>(
+            sc.partials, static_cast<int32_t *>(outIndex), static_cast<float *>(outScore), routeScale);
+        return cudaGetLastError() == cudaSuccess;
+    }
 
     auto launch = [&](auto maxBTag) -> bool {
         constexpr int MAX_B = decltype(maxBTag)::value;
@@ -5080,7 +5225,8 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         const fastllm::Data &normalized,
         const fastllm::Data &lowRank,
         fastllm::Data &upWeight,
-        fastllm::Data &output, int groups) {
+        fastllm::Data &output, int groups,
+        const fastllm::Data *halfNormalized = nullptr) {
     if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
         lowRank.dataDevice != fastllm::DataDevice::CUDA ||
         upWeight.dataDevice != fastllm::DataDevice::CUDA ||
@@ -5421,7 +5567,13 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     }
     output.Allocate(false);
 #ifndef USE_ROCM
-    if (scales) return fastllm::qwen4::FinishFactoredMix(normalized, *scales, *weight, projected, groups, output);
+    if (scales) {
+        if (halfNormalized && FastllmCudaRuntimeArch() == 75 &&
+            fastllm::qwen4::FinishHalfMix(*halfNormalized, projected, groups, output)) {
+            return true;
+        }
+        return fastllm::qwen4::FinishFactoredMix(normalized, *scales, *weight, projected, groups, output);
+    }
 #endif
     return FastllmCudaQwen4HyperMixPromotedFloatLogits(normalized, projected, output, groups);
 #endif
@@ -6123,10 +6275,71 @@ static bool TryFastllmCudaHopperFp16Head(half *input, half *weight, half *output
     return false;
 }
 
+namespace {
+template <int ROWS>
+__global__ __launch_bounds__(128)
+void FastllmSm75GemvFp16Fp16WarpKernel(
+        const half * __restrict__ A, const half * __restrict__ B,
+        half * __restrict__ C, int m, int k) {
+    const int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    if (row >= k) return;
+    const int lane = threadIdx.x & 31;
+    const half *bRow = B + size_t(row) * m;
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+    for (int i = lane * 8; i < m; i += 256) {
+        const uint4 wb = __ldg(reinterpret_cast<const uint4 *>(bRow + i));
+        const half2 *hb = reinterpret_cast<const half2 *>(&wb);
+        const float2 b0 = __half22float2(hb[0]);
+        const float2 b1 = __half22float2(hb[1]);
+        const float2 b2 = __half22float2(hb[2]);
+        const float2 b3 = __half22float2(hb[3]);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint4 wa = __ldg(reinterpret_cast<const uint4 *>(A + size_t(r) * m + i));
+            const half2 *ha = reinterpret_cast<const half2 *>(&wa);
+            const float2 a0 = __half22float2(ha[0]);
+            const float2 a1 = __half22float2(ha[1]);
+            const float2 a2 = __half22float2(ha[2]);
+            const float2 a3 = __half22float2(ha[3]);
+            acc[r] = fmaf(a0.x, b0.x, acc[r]);
+            acc[r] = fmaf(a0.y, b0.y, acc[r]);
+            acc[r] = fmaf(a1.x, b1.x, acc[r]);
+            acc[r] = fmaf(a1.y, b1.y, acc[r]);
+            acc[r] = fmaf(a2.x, b2.x, acc[r]);
+            acc[r] = fmaf(a2.y, b2.y, acc[r]);
+            acc[r] = fmaf(a3.x, b3.x, acc[r]);
+            acc[r] = fmaf(a3.y, b3.y, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) C[size_t(r) * k + row] = __float2half_rn(v);
+    }
+}
+} // namespace
+
 void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bias,
                                int n, int m, int k, bool addTo,
                                bool allowRouterSpecialization) {
     if (TryFastllmCudaHopperFp16Head(input, weight, output, bias, n, m, k, addTo)) return;
+#if !defined(USE_ROCM)
+    if (FastllmCudaRuntimeArch() == 75 && n >= 1 && n <= 4 &&
+        bias == nullptr && !addTo && m >= 256 && (m & 255) == 0 &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15u) == 0u) {
+        const int blocks = (k + 3) >> 2;
+        switch (n) {
+            case 1: FastllmSm75GemvFp16Fp16WarpKernel<1><<<blocks, 128, 0, cudaStreamPerThread>>>(input, weight, output, m, k); return;
+            case 2: FastllmSm75GemvFp16Fp16WarpKernel<2><<<blocks, 128, 0, cudaStreamPerThread>>>(input, weight, output, m, k); return;
+            case 3: FastllmSm75GemvFp16Fp16WarpKernel<3><<<blocks, 128, 0, cudaStreamPerThread>>>(input, weight, output, m, k); return;
+            case 4: FastllmSm75GemvFp16Fp16WarpKernel<4><<<blocks, 128, 0, cudaStreamPerThread>>>(input, weight, output, m, k); return;
+        }
+    }
+#endif
 
     // DFlash verification must retain the compensated reduction state of each
     // q1 row independently.  A PART=n launch still lets those rows share each

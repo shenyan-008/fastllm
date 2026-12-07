@@ -3,7 +3,7 @@
 
 // Native SM80+ FP16 Tensor Core split-K sparse paged GQA attention + 8-warp split-parallel MergeGate.
 __device__ __forceinline__ uint32_t QsaSmemAddr(const void *p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 #else
     return 0;
@@ -17,6 +17,26 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
     } else {
         *reinterpret_cast<uint4*>(smemPtr) = make_uint4(0, 0, 0, 0);
     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    *reinterpret_cast<uint4*>(smemPtr) = pred ? __ldg(reinterpret_cast<const uint4*>(gmemPtr)) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void QsaMma16x8x16(
+        float &c0, float &c1, float &c2, float &c3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%7, %8}, {%9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
 #endif
 }
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
@@ -26,7 +46,7 @@ __global__ __launch_bounds__(128)
 void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
         float2 * __restrict__ partialML, int firstRow) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(H == 8 || H == 16, "H must be 8 or 16");
     static_assert(Chunk % 16 == 0 && Chunk <= 128, "Chunk 16..128");
@@ -103,7 +123,9 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
             if constexpr (Fp8) dst = base ? Qwen4Fp8Load8(base, c8 * 8) : make_uint4(0, 0, 0, 0);
             else QsaCpAsync16(&dst, base ? base + c8 * 8 : nullptr, base != nullptr);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (!Fp8) asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
 
     loadTile(kPtr, 0, 0);
@@ -134,10 +156,14 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = tt & 1;
         if (tt + 1 < T_TILES) {
             loadTile(kPtr, (tt + 1) * 16, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         } else {
             loadTile(vPtr, 0, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
@@ -156,11 +182,8 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qFrag[nt][ks][0]), "r"(qFrag[nt][ks][1]));
+                QsaMma16x8x16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                              a0, a1, a2, a3, qFrag[nt][ks][0], qFrag[nt][ks][1]);
             }
         }
 
@@ -218,9 +241,13 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = (vBuf0 + tt) & 1;
         if (tt + 1 < T_TILES) {
             loadTile(vPtr, (tt + 1) * 16, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Fp8) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
@@ -242,11 +269,8 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(outAcc[mt][nt][0]), "+f"(outAcc[mt][nt][1]), "+f"(outAcc[mt][nt][2]), "+f"(outAcc[mt][nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(pFrag[nt][0]), "r"(pFrag[nt][1]));
+                QsaMma16x8x16(outAcc[mt][nt][0], outAcc[mt][nt][1], outAcc[mt][nt][2], outAcc[mt][nt][3],
+                              a0, a1, a2, a3, pFrag[nt][0], pFrag[nt][1]);
             }
         }
         if (tt + 1 < T_TILES) __syncthreads();

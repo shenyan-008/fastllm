@@ -7167,13 +7167,22 @@ __device__ __forceinline__ unsigned FastllmSm75Fp8PairToHalf2(unsigned short pac
     return (x & 0x80008000u) | ((x & 0x7f007f00u) >> 1);
 }
 
-__device__ __forceinline__ uint4 FastllmSm75Fp8Load8(const uint8_t *ptr) {
-    const uint2 bits = *reinterpret_cast<const uint2 *>(ptr);
+__device__ __forceinline__ uint32_t FastllmSm75Fp8PairPrmt(uint32_t x, uint32_t sel) {
+    uint32_t u;
+    asm("prmt.b32 %0, %1, 0, %2;" : "=r"(u) : "r"(x), "r"(sel));
+    return ((u & 0x00800080u) << 8) | ((u & 0x007f007fu) << 7);
+}
+
+__device__ __forceinline__ uint4 FastllmSm75Fp8Dequant8(uint2 bits) {
     return make_uint4(
-        FastllmSm75Fp8PairToHalf2(bits.x),
-        FastllmSm75Fp8PairToHalf2(bits.x >> 16),
-        FastllmSm75Fp8PairToHalf2(bits.y),
-        FastllmSm75Fp8PairToHalf2(bits.y >> 16));
+        FastllmSm75Fp8PairPrmt(bits.x, 0x4140u),
+        FastllmSm75Fp8PairPrmt(bits.x, 0x4342u),
+        FastllmSm75Fp8PairPrmt(bits.y, 0x4140u),
+        FastllmSm75Fp8PairPrmt(bits.y, 0x4342u));
+}
+
+__device__ __forceinline__ uint4 FastllmSm75Fp8Load8(const uint8_t *ptr) {
+    return FastllmSm75Fp8Dequant8(__ldg(reinterpret_cast<const uint2 *>(ptr)));
 }
 
 __global__ void Sm75MoeCountKernel(const int32_t * __restrict__ indices, int32_t * __restrict__ expertCounts,
@@ -7247,8 +7256,8 @@ __global__ void Sm75MoeFp32ToHalfKernel(const float * __restrict__ src, half * _
     reinterpret_cast<half2 *>(dst)[idx] = __floats2half2_rn(f.x, f.y);
 }
 
-template <bool GatherA, bool MulRouteScore, int ReduceMode>
-__global__ void Sm75W8A16GroupedGemmKernel(
+template <bool GatherA, bool MulRouteScore, int ReduceMode, bool SingleKGroup = false>
+__global__ __launch_bounds__(256, 2) void Sm75W8A16GroupedGemmKernel(
     const half * __restrict__ A,
     uint8_t *const * __restrict__ bPtrs,
     float *const * __restrict__ bScalePtrs,
@@ -7268,15 +7277,15 @@ __global__ void Sm75W8A16GroupedGemmKernel(
     const int expert = blockExperts[pidM];
     if (expert < 0) return;
 
-    const int nBase = pidN * 64;
+    const int nBase = pidN * 128; // 128 cols = 1 exact FP8 128x128 scale group, 2x less A gather!
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int warpM = warp >> 1;
-    const int warpN = warp & 1;
+    const int warpM = warp >> 2;  // 0..1 (32 rows each)
+    const int warpN = warp & 3;   // 0..3 (32 cols each -> 128 cols!)
 
     __shared__ __align__(16) half sA[2][64][32];
-    __shared__ __align__(16) half sB[2][64][32];
+    __shared__ __align__(16) half sB[2][128][32];
     __shared__ int32_t sTask[64];
     __shared__ int32_t sARow[64];
 
@@ -7290,25 +7299,23 @@ __global__ void Sm75W8A16GroupedGemmKernel(
     const uint8_t *bBase = bPtrs[expert] + static_cast<size_t>(nBase) * K;
     const float *sBase = bScalePtrs[expert] + static_cast<size_t>(nBase >> 7) * scaleCols;
 
-    const int ldRow0 = (tid >> 2);
-    const int ldColC = (tid & 3);
-    const int ldSwiz0 = ldColC ^ (ldRow0 & 3);
-    const int ldSwiz1 = ldColC ^ ((ldRow0 + 32) & 3);
-
-    const int aRow0 = sARow[ldRow0];
-    const int aRow1 = sARow[ldRow0 + 32];
+    const int ldRowA = tid >> 2;         // 0..63
+    const int ldColC = tid & 3;          // 0..3
+    const int ldSwizA = ldColC ^ (ldRowA & 3);
+    const int aRow = sARow[ldRowA];
+    const int ldRowB0 = tid >> 2;        // 0..63
+    const int ldRowB1 = ldRowB0 + 64;    // 64..127
+    const int ldSwizB0 = ldColC ^ (ldRowB0 & 3);
+    const int ldSwizB1 = ldColC ^ (ldRowB1 & 3);
 
     auto loadStage = [&](int kBase, int stage) {
-        *reinterpret_cast<uint4 *>(&sA[stage][ldRow0][ldSwiz0 * 8]) =
-            (aRow0 >= 0) ? *reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow0) * K + kBase + ldColC * 8)
-                         : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&sA[stage][ldRow0 + 32][ldSwiz1 * 8]) =
-            (aRow1 >= 0) ? *reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow1) * K + kBase + ldColC * 8)
-                         : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&sB[stage][ldRow0][ldSwiz0 * 8]) =
-            FastllmSm75Fp8Load8(bBase + static_cast<size_t>(ldRow0) * K + kBase + ldColC * 8);
-        *reinterpret_cast<uint4 *>(&sB[stage][ldRow0 + 32][ldSwiz1 * 8]) =
-            FastllmSm75Fp8Load8(bBase + static_cast<size_t>(ldRow0 + 32) * K + kBase + ldColC * 8);
+        const uint4 a0 = (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kBase + ldColC * 8))
+                                     : make_uint4(0, 0, 0, 0);
+        const uint2 b0 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB0) * K + kBase + ldColC * 8));
+        const uint2 b1 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB1) * K + kBase + ldColC * 8));
+        *reinterpret_cast<uint4 *>(&sA[stage][ldRowA][ldSwizA * 8]) = a0;
+        *reinterpret_cast<uint4 *>(&sB[stage][ldRowB0][ldSwizB0 * 8]) = FastllmSm75Fp8Dequant8(b0);
+        *reinterpret_cast<uint4 *>(&sB[stage][ldRowB1][ldSwizB1 * 8]) = FastllmSm75Fp8Dequant8(b1);
     };
 
     float total[2][4][4] = {};
@@ -7322,22 +7329,23 @@ __global__ void Sm75W8A16GroupedGemmKernel(
     __syncthreads();
 
     int stage = 0;
-    const int numK128 = K >> 7;
+    const int numK128 = SingleKGroup ? 1 : (K >> 7);
     for (int kg = 0; kg < numK128; ++kg) {
-        const float bScale = sBase[kg] * 256.0f;
-        float acc[2][4][4] = {};
+        const float bScale = __ldg(&sBase[kg]) * 256.0f;
+        float accLocal[2][4][4] = {};
+        auto &acc = SingleKGroup ? total : accLocal;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int kCur = kg * 128 + ks * 32;
             const int kNext = kCur + 32;
             const bool hasNext = (kNext < K);
 
-            uint4 aP0, aP1, bP0, bP1;
+            uint4 aP;
+            uint2 rawB0, rawB1;
             if (hasNext) {
-                aP0 = (aRow0 >= 0) ? *reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow0) * K + kNext + ldColC * 8) : make_uint4(0, 0, 0, 0);
-                aP1 = (aRow1 >= 0) ? *reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow1) * K + kNext + ldColC * 8) : make_uint4(0, 0, 0, 0);
-                bP0 = FastllmSm75Fp8Load8(bBase + static_cast<size_t>(ldRow0) * K + kNext + ldColC * 8);
-                bP1 = FastllmSm75Fp8Load8(bBase + static_cast<size_t>(ldRow0 + 32) * K + kNext + ldColC * 8);
+                aP = (aRow >= 0) ? __ldg(reinterpret_cast<const uint4 *>(A + static_cast<size_t>(aRow) * K + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                rawB0 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB0) * K + kNext + ldColC * 8));
+                rawB1 = __ldg(reinterpret_cast<const uint2 *>(bBase + static_cast<size_t>(ldRowB1) * K + kNext + ldColC * 8));
             }
 
 #pragma unroll
@@ -7384,21 +7392,30 @@ __global__ void Sm75W8A16GroupedGemmKernel(
 
             if (hasNext) {
                 const int nxt = stage ^ 1;
-                *reinterpret_cast<uint4 *>(&sA[nxt][ldRow0][ldSwiz0 * 8]) = aP0;
-                *reinterpret_cast<uint4 *>(&sA[nxt][ldRow0 + 32][ldSwiz1 * 8]) = aP1;
-                *reinterpret_cast<uint4 *>(&sB[nxt][ldRow0][ldSwiz0 * 8]) = bP0;
-                *reinterpret_cast<uint4 *>(&sB[nxt][ldRow0 + 32][ldSwiz1 * 8]) = bP1;
+                *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA][ldSwizA * 8]) = aP;
+                *reinterpret_cast<uint4 *>(&sB[nxt][ldRowB0][ldSwizB0 * 8]) = FastllmSm75Fp8Dequant8(rawB0);
+                *reinterpret_cast<uint4 *>(&sB[nxt][ldRowB1][ldSwizB1 * 8]) = FastllmSm75Fp8Dequant8(rawB1);
                 __syncthreads();
                 stage = nxt;
             }
         }
+        if constexpr (SingleKGroup) {
 #pragma unroll
-        for (int wm = 0; wm < 2; ++wm)
+            for (int wm = 0; wm < 2; ++wm)
 #pragma unroll
-            for (int wn = 0; wn < 4; ++wn)
+                for (int wn = 0; wn < 4; ++wn)
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    total[wm][wn][i] += acc[wm][wn][i] * bScale;
+                    for (int i = 0; i < 4; ++i)
+                        total[wm][wn][i] *= bScale;
+        } else {
+#pragma unroll
+            for (int wm = 0; wm < 2; ++wm)
+#pragma unroll
+                for (int wn = 0; wn < 4; ++wn)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        total[wm][wn][i] += accLocal[wm][wn][i] * bScale;
+        }
     }
 
     const int g = lane >> 2;
@@ -7616,8 +7633,8 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
         cudaIdx, scratch->expertBlockStarts, scratch->expertCursors,
         scratch->sortedTasks, totalTasks, experts);
 
-    // 1. GateUp: [totalTasks, 2*inter]
-    Sm75W8A16GroupedGemmKernel<true, false, 0><<<dim3(maxBlocks, (inter * 2) / 64), 128, 0, stream>>>(
+    // 1. GateUp: [totalTasks, 2*inter] (64x128 8-warp tile -> 2x less A gather!)
+    Sm75W8A16GroupedGemmKernel<true, false, 0, false><<<dim3(maxBlocks, (inter * 2) / 128), 256, 0, stream>>>(
         cudaInput, table->gateWeights, table->gateScales, scratch->gateUp, nullptr,
         scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
         inter * 2, hidden, topk, totalTasks, hidden / 128);
@@ -7626,17 +7643,31 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
     Sm75MoeSwigluKernel<<<((totalTasks * (inter >> 1)) + 255) / 256, 256, 0, stream>>>(
         scratch->gateUp, scratch->act, totalTasks, inter);
 
-    // 3. Down + weighted atomic reduce
+    // 3. Down + weighted atomic reduce (64x128 8-warp tile!)
     if (useHalf2Atomic) {
-        Sm75W8A16GroupedGemmKernel<false, true, 2><<<dim3(maxBlocks, hidden / 64), 128, 0, stream>>>(
-            scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
-            scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-            hidden, inter, topk, totalTasks, inter / 128);
+        if (inter == 128) {
+            Sm75W8A16GroupedGemmKernel<false, true, 2, true><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
+                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
+                hidden, inter, topk, totalTasks, inter / 128);
+        } else {
+            Sm75W8A16GroupedGemmKernel<false, true, 2, false><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, cudaOutput, nullptr,
+                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
+                hidden, inter, topk, totalTasks, inter / 128);
+        }
     } else {
-        Sm75W8A16GroupedGemmKernel<false, true, 1><<<dim3(maxBlocks, hidden / 64), 128, 0, stream>>>(
-            scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
-            scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
-            hidden, inter, topk, totalTasks, inter / 128);
+        if (inter == 128) {
+            Sm75W8A16GroupedGemmKernel<false, true, 1, true><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
+                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
+                hidden, inter, topk, totalTasks, inter / 128);
+        } else {
+            Sm75W8A16GroupedGemmKernel<false, true, 1, false><<<dim3(maxBlocks, hidden / 128), 256, 0, stream>>>(
+                scratch->act, table->downWeights, table->downScales, nullptr, scratch->fp32Out,
+                scratch->sortedTasks, scratch->blockExperts, scratch->numPost, cudaScore,
+                hidden, inter, topk, totalTasks, inter / 128);
+        }
         Sm75MoeFp32ToHalfKernel<<<((batch * hidden) / 2 + 255) / 256, 256, 0, stream>>>(
             scratch->fp32Out, cudaOutput, (batch * hidden) / 2);
     }

@@ -753,9 +753,9 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
     __shared__ __align__(32) half shQ[32][264];    // 16,896 B
     __shared__ __align__(32) union {
         half kv[16][264];                          //  8,448 B
-        float qkPart[2][32][20];                   //  5,120 B
         float outStage[32][32];                    //  4,096 B
     } shBuf;
+    __shared__ __align__(32) float shQkPart[2][32][20]; // 5,120 B (separate from kv -> removes 2 syncs/tile!)
     __shared__ __align__(32) half shP[32][24];     //  1,536 B
     __shared__ float shAlpha[32];                  //    128 B
     __shared__ float shRowSum[32];                 //    128 B
@@ -887,6 +887,7 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
         __syncthreads();
 
         // QK WMMA: 2 row-tiles x 2 K-halves (each warp does 16x16 over 128 dims = 8 WMMAs).
+        // Issue raw V loads BEFORE QK WMMA? Better: shQkPart is separate from shBuf.kv so NO sync needed before store!
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
@@ -898,14 +899,25 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
                 wmma::load_matrix_sync(kb, &shBuf.kv[0][cBase + d], 264);
                 wmma::mma_sync(qc, qa, kb, qc);
             }
-            __syncthreads();
-            wmma::store_matrix_sync(&shBuf.qkPart[kHalf][rBase][0], qc, 20, wmma::mem_row_major);
+            wmma::store_matrix_sync(&shQkPart[kHalf][rBase][0], qc, 20, wmma::mem_row_major);
         }
-        // Issue V global loads BEFORE Softmax so HBM latency overlaps with exp2f Softmax.
-        uint4 vReg0 = shTokMask[kvR0] ? loadKV8(value, shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-        uint4 vReg1 = shTokMask[kvR1] ? loadKV8(value, shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
-        uint4 vReg2 = shTokMask[kvR2] ? loadKV8(value, shOffV[kvR2] + kvC) : make_uint4(0, 0, 0, 0);
-        uint4 vReg3 = shTokMask[kvR3] ? loadKV8(value, shOffV[kvR3] + kvC) : make_uint4(0, 0, 0, 0);
+        // Issue raw V global loads BEFORE Softmax so HBM latency overlaps with exp2f Softmax;
+        // defer FP8->FP16 dequant until after Softmax!
+        using RawKV = std::conditional_t<Fp8, uint2, uint4>;
+        auto loadRawKV = [&](const half *ptr, uint64_t off) -> RawKV {
+            if constexpr (Fp8) return __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const uint8_t *>(ptr) + off));
+            else return __ldg(reinterpret_cast<const uint4 *>(ptr + off));
+        };
+        auto unpackKV = [&](RawKV r) -> uint4 {
+            if constexpr (Fp8) return make_uint4(Qwen4Fp8Pair(r.x), Qwen4Fp8Pair(r.x >> 16), Qwen4Fp8Pair(r.y), Qwen4Fp8Pair(r.y >> 16));
+            else return r;
+        };
+        RawKV vRaw0{}, vRaw1{}, vRaw2{}, vRaw3{};
+        const uint8_t vm0 = shTokMask[kvR0], vm1 = shTokMask[kvR1], vm2 = shTokMask[kvR2], vm3 = shTokMask[kvR3];
+        if (vm0) vRaw0 = loadRawKV(value, shOffV[kvR0] + kvC);
+        if (vm1) vRaw1 = loadRawKV(value, shOffV[kvR1] + kvC);
+        if (vm2) vRaw2 = loadRawKV(value, shOffV[kvR2] + kvC);
+        if (vm3) vRaw3 = loadRawKV(value, shOffV[kvR3] + kvC);
         const uint8_t colMask = shTokMask[myCol16];
         __syncthreads();
 
@@ -927,7 +939,7 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
             float s4[4];
             #pragma unroll
             for (int rr = 0; rr < 4; ++rr) {
-                const float dot = shBuf.qkPart[0][r0 + rr][myCol16] + shBuf.qkPart[1][r0 + rr][myCol16];
+                const float dot = shQkPart[0][r0 + rr][myCol16] + shQkPart[1][r0 + rr][myCol16];
                 s4[rr] = active ? (dot * scaleLog2) : -1.0e38f;
             }
             float tMax[4] = {s4[0], s4[1], s4[2], s4[3]};
@@ -961,21 +973,24 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
                 shP[r0 + rr][myCol16] = __float2half_rn(p4[rr]);
             }
         }
+        // shBuf.kv is already free (QK WMMA finished before the sync above!) — write V directly without extra sync!
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vm0 ? unpackKV(vRaw0) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vm1 ? unpackKV(vRaw1) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR2][kvC]) = vm2 ? unpackKV(vRaw2) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR3][kvC]) = vm3 ? unpackKV(vRaw3) : make_uint4(0, 0, 0, 0);
         const int nextPBase = pBase + 4;
         if (nextPBase < numActivePages) loadTileMeta(nextPBase);
         __syncthreads();
 
-        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vReg0;
-        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
-        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR2][kvC]) = vReg2;
-        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR3][kvC]) = vReg3;
+        RawKV kRaw0{}, kRaw1{}, kRaw2{}, kRaw3{};
+        uint8_t km0 = 0, km1 = 0, km2 = 0, km3 = 0;
         if (nextPBase < numActivePages) {
-            kReg0 = shTokMask[kvR0] ? loadKV8(key, shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-            kReg1 = shTokMask[kvR1] ? loadKV8(key, shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
-            kReg2 = shTokMask[kvR2] ? loadKV8(key, shOffK[kvR2] + kvC) : make_uint4(0, 0, 0, 0);
-            kReg3 = shTokMask[kvR3] ? loadKV8(key, shOffK[kvR3] + kvC) : make_uint4(0, 0, 0, 0);
+            km0 = shTokMask[kvR0]; km1 = shTokMask[kvR1]; km2 = shTokMask[kvR2]; km3 = shTokMask[kvR3];
+            if (km0) kRaw0 = loadRawKV(key, shOffK[kvR0] + kvC);
+            if (km1) kRaw1 = loadRawKV(key, shOffK[kvR1] + kvC);
+            if (km2) kRaw2 = loadRawKV(key, shOffK[kvR2] + kvC);
+            if (km3) kRaw3 = loadRawKV(key, shOffK[kvR3] + kvC);
         }
-        __syncthreads();
 
         {
             const float a0 = shAlpha[accR0];
@@ -990,6 +1005,12 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
                 wmma::load_matrix_sync(vb, &shBuf.kv[0][cBase + j * 16], 264);
                 wmma::mma_sync(accO[j], pa, vb, accO[j]);
             }
+        }
+        if (nextPBase < numActivePages) {
+            kReg0 = km0 ? unpackKV(kRaw0) : make_uint4(0, 0, 0, 0);
+            kReg1 = km1 ? unpackKV(kRaw1) : make_uint4(0, 0, 0, 0);
+            kReg2 = km2 ? unpackKV(kRaw2) : make_uint4(0, 0, 0, 0);
+            kReg3 = km3 ? unpackKV(kRaw3) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
     }

@@ -515,9 +515,12 @@ __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t 
 
 template<int D>
 __device__ __forceinline__ void WriteEmptyPartials(float *partials, int heads) {
-    // Each head stores D value sums, the maximum score, and the softmax denominator.
-    for (int i = threadIdx.x; i < heads * (D + 2); i += blockDim.x)
-        partials[i] = i % (D + 2) == D ? -FLT_MAX : 0.0f;
+    // MergeGate skips all D value entries whenever m == -FLT_MAX; only write (m, sum).
+    if (threadIdx.x < heads) {
+        float *dst = partials + threadIdx.x * (D + 2);
+        dst[D] = -FLT_MAX;
+        dst[D + 1] = 0.0f;
+    }
 }
 
 // Strata chunked attention, generalized to independent cache strides, ragged
@@ -573,12 +576,12 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float k[D / 32];
 #pragma unroll
         for (int i = 0; i < D / 32; ++i)
-            k[i] = ids[c] < 0 ? 0 : loadKV(r.key, keyOffsets[c] + lane * (D / 32) + i);
+            k[i] = ids[c] < 0 ? 0 : loadKV(r.key, keyOffsets[c] + i * 32 + lane);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             float dot = 0;
 #pragma unroll
-            for (int i = 0; i < D / 32; ++i) dot += k[i] * q[h][lane * (D / 32) + i];
+            for (int i = 0; i < D / 32; ++i) dot += k[i] * q[h][i * 32 + lane];
             dot = Sum(dot);
             if (!lane) probabilities[h][c] = ids[c] < 0 ? -FLT_MAX : dot * rsqrtf(float(D));
         }
@@ -776,8 +779,8 @@ __global__ void MergeGate(Geometry g, const float *partials, const half *qgate, 
         for (int i = 0; i < 8; ++i) {
             const bool valid = first + i < splits;
             m[i] = valid ? src[(first + i) * stride + D] : -FLT_MAX;
-            l[i] = valid ? src[(first + i) * stride + D + 1] : 0;
-            a[i] = valid ? src[(first + i) * stride + d] : 0;
+            l[i] = (valid && m[i] != -FLT_MAX) ? src[(first + i) * stride + D + 1] : 0;
+            a[i] = (valid && m[i] != -FLT_MAX) ? src[(first + i) * stride + d] : 0;
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -939,8 +942,10 @@ bool RunAttention(void *opaque, int impl) {
         auto launchChunk = [&](auto dTag, auto hTag) {
             constexpr int D = decltype(dTag)::value;
             constexpr int H = decltype(hTag)::value;
-            if constexpr (H == 8) LaunchAttentionTC<D, H, 128>(c);
-            else LaunchAttentionTC<D, H, 64>(c);
+            if constexpr (H == 8) {
+                if (FastllmCudaRuntimeArch() == 75) LaunchAttentionTC<D, H, 64>(c);
+                else LaunchAttentionTC<D, H, 128>(c);
+            } else LaunchAttentionTC<D, H, 64>(c);
         };
         if (c.g.dim == 256) {
             if (groups <= 8 || (groups % 8 == 0 && groups != 16))
@@ -986,14 +991,14 @@ static bool SupportsSparseDecodeMma(int headDim, int64_t selectedWidth) {
     return false;
 #else
     if ((headDim != 128 && headDim != 256) || selectedWidth <= 0 || selectedWidth > 4096 ||
-        FastllmCudaRuntimeArch() < 80) return false;
+        FastllmCudaRuntimeArch() < 75) return false;
     const int device = FastllmCudaGetDevice();
     static thread_local int previous = -1;
     static thread_local bool available = false;
     if (device != previous) {
         cudaFuncAttributes attr{};
         const auto status = cudaFuncGetAttributes(&attr, fastllm_qsa_batch::AttentionTC<128,8,32>);
-        available = status == cudaSuccess && attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+        available = status == cudaSuccess && attr.binaryVersion >= 75 && attr.ptxVersion >= 75;
         if (status != cudaSuccess) cudaGetLastError();
         previous = device;
     }

@@ -1601,6 +1601,44 @@ namespace {
         return x;
     }
 
+    template <class Out, Qwen4Gate Gate = Qwen4Gate::Table>
+    __global__ void Qwen4HyperMixHalfVector(const ushort4 * __restrict__ halfNorm, const ushort4 * __restrict__ logits,
+            Out * __restrict__ output, const float * __restrict__ table, int vectors, uint64_t rows) {
+        const int col = int(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (col >= vectors) return;
+        for (uint64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+            const uint64_t item = row * 4 * vectors + col;
+            const ushort4 h0 = __ldg(&halfNorm[item]);
+            const ushort4 g0 = __ldg(&logits[item]);
+            float4 sum = make_float4(
+                __fmul_rn(__half2float(__ushort_as_half(h0.x)), Qwen4GateValue<Gate>(table, g0.x)),
+                __fmul_rn(__half2float(__ushort_as_half(h0.y)), Qwen4GateValue<Gate>(table, g0.y)),
+                __fmul_rn(__half2float(__ushort_as_half(h0.z)), Qwen4GateValue<Gate>(table, g0.z)),
+                __fmul_rn(__half2float(__ushort_as_half(h0.w)), Qwen4GateValue<Gate>(table, g0.w)));
+#pragma unroll
+            for (int group = 1; group < 4; ++group) {
+                const uint64_t next = item + uint64_t(group) * vectors;
+                const ushort4 h = __ldg(&halfNorm[next]);
+                const ushort4 gate = __ldg(&logits[next]);
+                sum.x = __fmaf_rn(__half2float(__ushort_as_half(h.x)), Qwen4GateValue<Gate>(table, gate.x), sum.x);
+                sum.y = __fmaf_rn(__half2float(__ushort_as_half(h.y)), Qwen4GateValue<Gate>(table, gate.y), sum.y);
+                sum.z = __fmaf_rn(__half2float(__ushort_as_half(h.z)), Qwen4GateValue<Gate>(table, gate.z), sum.z);
+                sum.w = __fmaf_rn(__half2float(__ushort_as_half(h.w)), Qwen4GateValue<Gate>(table, gate.w), sum.w);
+            }
+            const uint64_t dst = row * vectors + col;
+            if constexpr (std::is_same_v<Out, float>) {
+                reinterpret_cast<float4 *>(output)[dst] =
+                    make_float4(sum.x * 0.25f, sum.y * 0.25f, sum.z * 0.25f, sum.w * 0.25f);
+            } else {
+                reinterpret_cast<ushort4 *>(output)[dst] = make_ushort4(
+                    __half_as_ushort(Qwen4StoreMixed<Out>(sum.x * 0.25f)),
+                    __half_as_ushort(Qwen4StoreMixed<Out>(sum.y * 0.25f)),
+                    __half_as_ushort(Qwen4StoreMixed<Out>(sum.z * 0.25f)),
+                    __half_as_ushort(Qwen4StoreMixed<Out>(sum.w * 0.25f)));
+            }
+        }
+    }
+
     template <class Out, bool Factored = false, Qwen4Gate Gate = Qwen4Gate::Table>
     __global__ void Qwen4HyperMixVector(const float4 *normalized, const ushort4 *logits,
             Out *output, const float *table, int vectors, uint64_t rows,
@@ -6064,6 +6102,33 @@ bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &wei
             static_cast<const float4 *>(residual.cudaData), static_cast<const ushort4 *>(logits.cudaData),
             out, table, vectors, rows, static_cast<const float *>(scales.cudaData),
             static_cast<const float4 *>(weight.cudaData));
+    };
+    auto dispatch = [&](auto *out) {
+        if (!table) launch(std::integral_constant<Qwen4Gate, Qwen4Gate::Promoted>{}, out);
+        else if (arithmetic) launch(std::integral_constant<Qwen4Gate, Qwen4Gate::Arithmetic>{}, out);
+        else launch(std::integral_constant<Qwen4Gate, Qwen4Gate::Table>{}, out);
+    };
+    if (mixed.dataType == FLOAT16) dispatch(static_cast<half *>(mixed.cudaData));
+    else if (mixed.dataType == FLOAT32) dispatch(static_cast<float *>(mixed.cudaData));
+    else return false;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FinishHalfMix(const Data &halfNormalized, const Data &logits, int groups, Data &mixed) {
+    if (groups != 4 || halfNormalized.dataType != FLOAT16 || logits.dataType != FLOAT16 ||
+        halfNormalized.dims.empty() || halfNormalized.dims.back() % 16) return false;
+    bool arithmetic;
+    const float *table = Qwen4PromotedSigmoidTable(&arithmetic);
+    const int vectors = halfNormalized.dims.back() / (4 * groups);
+    const int rows = int(halfNormalized.Count(0) / halfNormalized.dims.back());
+    constexpr int threads = 128;
+    auto launch = [&](auto fast, auto *out) {
+        using Out = std::remove_pointer_t<decltype(out)>;
+        Qwen4HyperMixHalfVector<Out, decltype(fast)::value><<<
+            dim3((vectors + threads - 1) / threads, std::min(rows, 65535)), threads, 0, cudaStreamPerThread>>>(
+            static_cast<const ushort4 *>(halfNormalized.cudaData),
+            static_cast<const ushort4 *>(logits.cudaData),
+            out, table, vectors, rows);
     };
     auto dispatch = [&](auto *out) {
         if (!table) launch(std::integral_constant<Qwen4Gate, Qwen4Gate::Promoted>{}, out);

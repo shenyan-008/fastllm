@@ -1205,8 +1205,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     auto &history = f.requestState->processedTokens;
                     history.insert(history.end(), f.hostInputTokens->begin(), f.hostInputTokens->end());
                 }
-                FastllmNcclBroadcast(residual.cudaData, residual.Count(0), residual.dataType,
-                    threadTpOwner->devices.front(), threadTpOwner->devices[threadTpRank]);
+                if (!FastllmCudaCustomP2PBroadcast4(residual.cudaData, int(residual.Count(0)), residual.dataType,
+                        threadTpOwner->devices.front(), threadTpOwner->devices[threadTpRank])) {
+                    FastllmNcclBroadcast(residual.cudaData, residual.Count(0), residual.dataType,
+                        threadTpOwner->devices.front(), threadTpOwner->devices[threadTpRank]);
+                }
             }
 #endif
             hasCarriedRead = false;
