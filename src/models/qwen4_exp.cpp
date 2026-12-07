@@ -11917,9 +11917,11 @@ namespace fastllm {
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > 8) return;
         if (hasDraft) {
-            const int device = isTp ? threadTpState->devices.front() : servingCache->layers.front().first->dataDeviceIds.front();
+            const auto &df = isTp ? threadTpState->ranks.front()->dflash : dflash;
+            const int device = (df && df->BoundDevice() >= 0) ? df->BoundDevice()
+                : (isTp ? threadTpState->devices.front() : servingCache->layers.front().first->dataDeviceIds.front());
             Qwen4CudaDeviceGuard guard({device});
-            (isTp ? threadTpState->ranks.front()->dflash : dflash)->ReserveDFlashProposalSlots(device, maxBs);
+            df->ReserveDFlashProposalSlots(device, maxBs);
         }
 
         // Drop any stale pre-ReserveServingCache dense-KV graph before capturing paged-KV graphs.

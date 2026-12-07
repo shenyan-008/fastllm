@@ -1015,6 +1015,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         graph->dflashPreRows = 0;
         const bool preAllowedRank = (threadTpRank < 0) || (threadTpRank == 0);
         bool allVerifyWithDFlash = preAllowedRank && decodeEmbedding.weight && dflash &&
+            (dflash->BoundDevice() < 0 || dflash->BoundDevice() == graph->device) &&
             !frames.empty() && firstLayer == 0 && endLayer == block_cnt &&
             rows >= 1 && rows <= (threadTpRank < 0 && frames.size() == 1 ? 8 : 64);
         for (size_t i = 0; i < frames.size() && allVerifyWithDFlash; ++i) {

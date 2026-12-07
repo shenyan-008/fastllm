@@ -591,25 +591,25 @@ namespace fastllm {
             tp.ranks.push_back(std::move(model));
         }
         bool tp2DraftHead = false;
+        int dflashDraftDev = devices[0];
         if (this->dflash != nullptr) {
             tp.hasDFlash = true;
             tp.dflashLookahead = this->dflash->Lookahead();
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
-            int draftDev = devices[0];
             if (const char *env = std::getenv("FASTLLM_DFLASH_DRAFT_DEVICE"); env && env[0] != '\0') {
                 char *end = nullptr;
                 long parsed = std::strtol(env, &end, 10);
                 if (end != env && parsed >= 0 && parsed < 64) {
-                    draftDev = int(parsed);
+                    dflashDraftDev = int(parsed);
                 }
             }
-            tp2DraftHead = (draftDev == devices[0] && devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
-            tp.ranks[0]->dflash->BindForTpRank0(*this, draftDev, tp2DraftHead);
+            tp2DraftHead = (dflashDraftDev == devices[0] && devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
+            tp.ranks[0]->dflash->BindForTpRank0(*this, dflashDraftDev, tp2DraftHead);
             FastllmCudaSetDevice(devices[0]);
             std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (draft cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        draftDev, tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+                        dflashDraftDev, tp.dflashLookahead, tp2DraftHead ? 1 : 0);
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
@@ -731,7 +731,7 @@ namespace fastllm {
             }
         }
         if (tp.hasDFlash && tp.ranks[0]->dflash) {
-            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
+            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], dflashDraftDev);
             if (tp2DraftHead) {
                 tp.ranks[0]->dflash->BindTp2DraftHeads(
                     devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});

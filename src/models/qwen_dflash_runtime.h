@@ -41,6 +41,7 @@ namespace fastllm {
         using Qwen3_5Model::ReserveDFlashProposalSlots;
 #endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
+        int BoundDevice() const { return bound ? boundDevice : -1; }
         int SelectorTopK() const { return dflashSelectorTopK; }
         size_t PrefillFeatureBytes(int rows, DataType activation) const {
             return dflashTargetLayerIds.size() * GetDataBytes(activation, rows, embed_dim);
@@ -64,6 +65,7 @@ namespace fastllm {
                                       Data &scComb, Data &scProj, Data &scProjBf16,
                                       Data &scCtx, Data &scHalf, Data &scAllKvFp16,
                                       Data &outAllKv) {
+            if (bound && boundDevice >= 0 && boundDevice != device) return false;
             return PrepareDFlashPrecomputeScratch(device, rows, scComb, scProj, scProjBf16,
                 scCtx, scHalf, scAllKvFp16, outAllKv);
         }
@@ -263,6 +265,20 @@ namespace fastllm {
 #ifdef USE_CUDA
         const std::string name = language_prefix + "embed_tokens.weight";
         Data &owner = target.weight.weight.at(name);
+        if (owner.isFake && owner.dataDevice == CUDA && owner.cudaData != nullptr && !owner.lockInCPU) {
+            // Shared host-pinned UVA embed_tokens: accessible from every GPU including draft GPU 4!
+            Data &view = weight[name];
+            view = Data();
+            view.FakeFrom(owner, 0);
+            view.Resize(owner.dims);
+            view.name = name;
+            view.weightType = owner.weightType;
+            view.dataDevice = CUDA;
+            view.dataDeviceIds = {device};
+            view.cudaData = owner.cudaData;
+            view.lockInCPU = false;
+            return;
+        }
         // Host TP ranks borrow the same table. Moving a rank's view to
         // CUDA can release the CPU storage still used by its peers.
         const bool hostLookup = owner.lockInCPU || GetLowMemMode() || !GetCudaEmbedding();
@@ -336,14 +352,15 @@ namespace fastllm {
                         "DFlash batch append input mismatch.");
         AssertInFastLLM(!sessions[0]->features.empty() && sessions[0]->features.front().dataDevice == CUDA,
                         "DFlash batch append requires captured CUDA attention inputs.");
-        const int device = sessions[0]->features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+        const int srcDevice = sessions[0]->features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
             sessions[0]->features.front().dataDeviceIds.front();
+        const int device = (bound && boundDevice >= 0) ? boundDevice : srcDevice;
         EnsureBound(target, device);
         PrepareDFlashWeightsForDevice(device);
         const size_t batch = sessions.size();
         const size_t numFeat = dflashTargetLayerIds.size();
         bool packed = false;
-        if (batch >= 1 && numFeat > 0) {
+        if (device == srcDevice && batch >= 1 && numFeat > 0) {
             bool contiguous = true;
             std::vector<int> offsets(batch, 0);
             int totalRows = 0;
@@ -434,6 +451,7 @@ namespace fastllm {
             }
         }
         for (size_t b = 0; b < batch; ++b) sessions[b]->features.clear();
+        if (device != srcDevice) FastllmCudaSetDevice(srcDevice);
         return device;
 #else
         (void)target; (void)sessions; (void)committed;
@@ -449,10 +467,15 @@ namespace fastllm {
             DraftBatchAsync *asyncOut) {
 #ifdef USE_CUDA
         if (sessions.empty()) return {};
-        EnsureBound(target, device);
+        const int prevDevice = FastllmCudaGetDevice();
+        const int targetDev = (bound && boundDevice >= 0) ? boundDevice : device;
+        EnsureBound(target, targetDev);
+        if (targetDev != prevDevice) FastllmCudaSetDevice(targetDev);
         std::vector<DFlashContext*> contexts(sessions.size());
         for (size_t b = 0; b < sessions.size(); ++b) contexts[b] = &sessions[b]->proposal;
-        return RunDFlashDraftBatch(device, {device}, anchors, configs, contexts, asyncOut);
+        auto ret = RunDFlashDraftBatch(targetDev, {targetDev}, anchors, configs, contexts, asyncOut);
+        if (targetDev != prevDevice) FastllmCudaSetDevice(prevDevice);
+        return ret;
 #else
         (void)target; (void)device; (void)sessions; (void)anchors; (void)configs; (void)asyncOut;
         ErrorInFastLLM("DFlash requires CUDA.");
@@ -462,7 +485,10 @@ namespace fastllm {
 
     inline std::vector<std::vector<int>> QwenDFlashRuntime::FinishDraftBatch(DraftBatchAsync &state) {
 #ifdef USE_CUDA
-        return FinishDFlashDraftBatchAsync(state);
+        const int prevDevice = FastllmCudaGetDevice();
+        auto ret = FinishDFlashDraftBatchAsync(state);
+        if (prevDevice >= 0 && FastllmCudaGetDevice() != prevDevice) FastllmCudaSetDevice(prevDevice);
+        return ret;
 #else
         (void)state;
         ErrorInFastLLM("DFlash requires CUDA.");
