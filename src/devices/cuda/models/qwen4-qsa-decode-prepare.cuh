@@ -56,12 +56,12 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         if (!tid) scale = rsqrtf((sums[0] + sums[1]) / float(dim) + g.eps);
         __syncthreads();
         const float sc = scale;
-        float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * dim;
+        const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * dim;
         for (int e = 0; e < elemsPerThread; ++e) {
             const int d = dBase + e;
             const float nv = vals[e] * sc * ikn[d];
             if (d < g.rotary) sRot[d] = nv;
-            else dst[d] = nv;
+            else r.indexPages.Store(r.blocks, dstBase + d, nv);
         }
         __syncthreads();
         const int halfRot = g.rotary >> 1;
@@ -70,8 +70,8 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
             float si, co;
             sincosf(angle, &si, &co);
             const float a = sRot[tid], b = sRot[tid + halfRot];
-            dst[tid] = a * co - b * si;
-            dst[tid + halfRot] = a * si + b * co;
+            r.indexPages.Store(r.blocks, dstBase + tid, a * co - b * si);
+            r.indexPages.Store(r.blocks, dstBase + tid + halfRot, a * si + b * co);
         }
         return;
     }

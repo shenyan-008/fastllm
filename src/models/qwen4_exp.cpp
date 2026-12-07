@@ -8371,7 +8371,10 @@ namespace fastllm {
                 return it == map.end() ? nullptr : it->second.get();
             };
             auto valid = [](const Data *tensor, std::initializer_list<int> dims) {
-                return tensor && tensor->dataType == FLOAT32 && !tensor->multiDeviceData &&
+                return tensor &&
+                    (tensor->dataType == FLOAT32 ||
+                     (tensor->dataType == FLOAT16 && Qwen4IsPagedIndex(*tensor))) &&
+                    !tensor->multiDeviceData &&
                     std::equal(dims.begin(), dims.end(), tensor->dims.begin(), tensor->dims.end()) &&
                     ((tensor->dataDevice == CUDA && tensor->cudaData) ||
                      (tensor->dataDevice == CPU && tensor->cpuData));
@@ -12285,13 +12288,17 @@ namespace fastllm {
                 shapes.back().emplace_back(shapeOf(*sources[layer].first),
                                            shapeOf(*sources[layer].second));
                 if (!linear) {
-                    // The compressed index costs one FP32 row per compression group.
+                    const char *fp16IdxEnv = std::getenv("FASTLLM_QWEN4_FP16_INDEXER");
+                    const bool fp16PagedIndex = pagedIndex && FastllmCudaRuntimeArch() == 75 &&
+                        !(fp16IdxEnv && fp16IdxEnv[0] == '0');
+                    const long long idxElemBytes = fp16PagedIndex ? sizeof(uint16_t) : sizeof(float);
                     auto &budget = budgets[sources[layer].first->dataDeviceIds.front()];
-                    budget.additional += ((long long)indexerHeadDim * sizeof(float) + ratio - 1) / ratio;
+                    budget.additional += ((long long)indexerHeadDim * idxElemBytes + ratio - 1) / ratio;
                     if (pagedIndex) {
                         const int page = fullPageLen;
                         const int slots = std::max(1, maxBatch);
-                        const int tailWords = layer < block_cnt && Qwen4PrefixCacheEnabled() ? (ratio - 1) * (indexerHeadDim + 3) : 0;
+                        const int tailWords = (!fp16PagedIndex && layer < block_cnt && Qwen4PrefixCacheEnabled())
+                            ? (ratio - 1) * (indexerHeadDim + 3) : 0;
                         budget.additional += ((2LL * slots + tailWords) * sizeof(float) + page - 1) / page;
                         budget.fixed += 2LL * ratio * (indexerHeadDim + 3) * sizeof(float);
                     }
@@ -12501,8 +12508,11 @@ namespace fastllm {
                     tensor.Allocate();
                     manager->SetMaxPages(pages);
                     if (!linear && component == 0 && pagedIndex) {
+                        const char *fp16IdxEnv = std::getenv("FASTLLM_QWEN4_FP16_INDEXER");
+                        const bool fp16PagedIndex = FastllmCudaRuntimeArch() == 75 &&
+                            !(fp16IdxEnv && fp16IdxEnv[0] == '0');
                         auto &aux = manager->auxiliaryPages;
-                        aux = std::make_unique<Data>(FLOAT32);
+                        aux = std::make_unique<Data>(fp16PagedIndex ? FLOAT16 : FLOAT32);
                         aux->dataDevice = CUDA;
                         aux->dataDeviceIds = {shape.device};
                         aux->directMemory = true;
@@ -12517,7 +12527,7 @@ namespace fastllm {
                         meta->Resize({linearSlots, 2 * pages + 2 * ratio * (indexerHeadDim + 3)});
                         meta->Allocate();
                         allocatedBytes += meta->GetBytes();
-                        if (layer < block_cnt && Qwen4PrefixCacheEnabled()) {
+                        if (!fp16PagedIndex && layer < block_cnt && Qwen4PrefixCacheEnabled()) {
                             auto &tails = reserved->prefixTails[layer];
                             tails = std::make_shared<Data>(FLOAT32);
                             tails->dataDevice = CUDA;

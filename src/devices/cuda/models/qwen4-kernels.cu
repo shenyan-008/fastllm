@@ -4107,9 +4107,39 @@ namespace {
     struct Qwen4IndexPages {
         const int *table = nullptr;
         int rowsPerPage = 0;
+        int fp16 = 0;
 
         __device__ __forceinline__ int Row(int logical) const {
             return table ? table[logical / rowsPerPage] * rowsPerPage + logical % rowsPerPage : logical;
+        }
+        __device__ __forceinline__ float Load(const float *base, uint64_t idx) const {
+            return fp16 ? __half2float(reinterpret_cast<const half *>(base)[idx]) : base[idx];
+        }
+        __device__ __forceinline__ float4 Load4(const float *base, uint64_t rowBase, int vec4Idx) const {
+            if (fp16) {
+                const uint2 u = __ldg(reinterpret_cast<const uint2 *>(
+                    reinterpret_cast<const half *>(base) + rowBase) + vec4Idx);
+                const half2 h0 = *reinterpret_cast<const half2 *>(&u.x);
+                const half2 h1 = *reinterpret_cast<const half2 *>(&u.y);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                return make_float4(f0.x, f0.y, f1.x, f1.y);
+            }
+            return __ldg(reinterpret_cast<const float4 *>(base + rowBase) + vec4Idx);
+        }
+        __device__ __forceinline__ uint2 LoadHalf4(const float *base, uint64_t elemIdx) const {
+            if (fp16) {
+                return __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const half *>(base) + elemIdx));
+            }
+            const float4 fv = __ldg(reinterpret_cast<const float4 *>(base + elemIdx));
+            const half2 h0 = __floats2half2_rn(fv.x, fv.y);
+            const half2 h1 = __floats2half2_rn(fv.z, fv.w);
+            return make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
+                              *reinterpret_cast<const uint32_t *>(&h1));
+        }
+        __device__ __forceinline__ void Store(float *base, uint64_t idx, float v) const {
+            if (fp16) reinterpret_cast<half *>(base)[idx] = __float2half_rn(v);
+            else base[idx] = v;
         }
     };
 
@@ -4117,9 +4147,15 @@ namespace {
         return index.isFake && !index.isPagedKVCache && index.pagedKVCacheData && index.pagedKVCacheData->auxiliaryPages;
     }
 
+    static bool Qwen4ValidIndexDataType(const fastllm::Data &index) {
+        return index.dataType == fastllm::DataType::FLOAT32 ||
+               (Qwen4HasIndexPages(index) && index.dataType == fastllm::DataType::FLOAT16);
+    }
+
     static Qwen4IndexPages Qwen4IndexMapping(const fastllm::Data &index) {
         if (!Qwen4HasIndexPages(index)) return {};
-        return {(const int*)index.cudaData, index.pageLen};
+        const int isFp16 = index.pagedKVCacheData->auxiliaryPages->dataType == fastllm::DataType::FLOAT16 ? 1 : 0;
+        return {(const int*)index.cudaData, index.pageLen, isFp16};
     }
 
     static float *Qwen4IndexPayload(const fastllm::Data &index) {
@@ -4154,8 +4190,7 @@ namespace {
             if (block >= rowBlocks) {
                 continue;
             }
-            const float *blockKey = compressedKeys +
-                                    (uint64_t)pages.Row(block) * headDim;
+            const uint64_t blockBase = (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -4165,7 +4200,7 @@ namespace {
                 // independent heads, so score values and TopK ties stay stable.
                 for (int column = 0; column < headDim; column++) {
                     dot += Qwen4CudaToFloat(headQuery[column]) *
-                           blockKey[column];
+                           pages.Load(compressedKeys, blockBase + column);
                 }
             }
             float score = 0.0f;
@@ -4201,8 +4236,7 @@ namespace {
             if (block >= rowBlocks) {
                 continue;
             }
-            const float *blockKey = compressedKeys +
-                                    (uint64_t)pages.Row(block) * headDim;
+            const uint64_t blockBase = (uint64_t)pages.Row(block) * headDim;
             float score = 0.0f;
             for (int head = 0; head < heads; head++) {
                 const T *headQuery = query +
@@ -4213,7 +4247,7 @@ namespace {
                 // score item, avoiding a mostly idle warp when heads is four.
                 for (int column = 0; column < headDim; column++) {
                     dot += Qwen4CudaToFloat(headQuery[column]) *
-                           blockKey[column];
+                           pages.Load(compressedKeys, blockBase + column);
                 }
                 score += fmaxf(dot, 0.0f);
             }
@@ -4249,8 +4283,7 @@ namespace {
             if (block >= rowBlocks) {
                 continue;
             }
-            const float *blockKey = compressedKeys +
-                                    (uint64_t)pages.Row(block) * headDim;
+            const uint64_t blockBase = (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -4259,12 +4292,12 @@ namespace {
 #pragma unroll
                     for (int column = 0; column < 128; column++) {
                         dot += Qwen4CudaToFloat(headQuery[column]) *
-                               blockKey[column];
+                               pages.Load(compressedKeys, blockBase + column);
                     }
                 } else {
                     for (int column = 0; column < headDim; column++) {
                         dot += Qwen4CudaToFloat(headQuery[column]) *
-                               blockKey[column];
+                               pages.Load(compressedKeys, blockBase + column);
                     }
                 }
             }
@@ -4300,7 +4333,7 @@ namespace {
         for (int i = threadIdx.x; i < tileKeys * dim; i += tileKeys * heads) {
             const int key = i / dim, column = i % dim;
             keys[column][key] = firstKey + key < valid
-                ? compressedKeys[(uint64_t)pages.Row(firstKey + key) * dim + column] : 0.0f;
+                ? pages.Load(compressedKeys, (uint64_t)pages.Row(firstKey + key) * dim + column) : 0.0f;
         }
         #pragma unroll
         for (int i = threadIdx.x; i < heads * dim; i += tileKeys * heads)
@@ -4342,7 +4375,7 @@ namespace {
                 for (int i = threadIdx.x; i < tileKeys * depth / 4; i += blockDim.x) {
                     const int key = i / (depth / 4), c = (i % (depth / 4)) * 4;
                     const float4 v = firstKey + key < blocks
-                        ? Qwen4LoadBlock4(compressedKeys + uint64_t(pages.Row(firstKey + key)) * dim + d, c / 4)
+                        ? pages.Load4(compressedKeys, uint64_t(pages.Row(firstKey + key)) * dim + d, c / 4)
                         : make_float4(0.f, 0.f, 0.f, 0.f);
                     keys[c][key] = v.x;
                     keys[c + 1][key] = v.y;
@@ -4363,7 +4396,7 @@ namespace {
                 for (int i = threadIdx.x; i < tileKeys * depth; i += blockDim.x) {
                     const int key = i / depth, c = i % depth;
                     keys[c][key] = firstKey + key < blocks
-                        ? compressedKeys[uint64_t(pages.Row(firstKey + key)) * dim + d + c] : 0.f;
+                        ? pages.Load(compressedKeys, uint64_t(pages.Row(firstKey + key)) * dim + d + c) : 0.f;
                 }
                 for (int i = threadIdx.x; i < tileRows * heads * depth; i += blockDim.x) {
                     const int q = i / depth, c = i % depth;
@@ -4464,11 +4497,8 @@ namespace {
                 const int kr = kRow0 + s * 16;
                 const int prow = shPageRow[kr];
                 if (prow >= 0) {
-                    const float4 fv = *reinterpret_cast<const float4 *>(compressedKeys + uint64_t(prow) * DIM + d + kCol);
-                    half2 h0 = __floats2half2_rn(fv.x, fv.y);
-                    half2 h1 = __floats2half2_rn(fv.z, fv.w);
-                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(
-                        *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
+                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) =
+                        pages.LoadHalf4(compressedKeys, uint64_t(prow) * DIM + d + kCol);
                 } else {
                     *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(0, 0);
                 }
@@ -4582,11 +4612,8 @@ namespace {
                 const int kr = kRow0 + s * 32;
                 const int prow = shPageRow[kr];
                 if (prow >= 0) {
-                    const float4 fv = __ldg(reinterpret_cast<const float4 *>(compressedKeys + uint64_t(prow) * DIM + d + kCol));
-                    half2 h0 = __floats2half2_rn(fv.x, fv.y);
-                    half2 h1 = __floats2half2_rn(fv.z, fv.w);
-                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(
-                        *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
+                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) =
+                        pages.LoadHalf4(compressedKeys, uint64_t(prow) * DIM + d + kCol);
                 } else {
                     *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(0, 0);
                 }
@@ -4725,11 +4752,8 @@ namespace {
                 const int kr = kRow0 + s * 16;
                 const int prow = shPageRow[kr];
                 if (prow >= 0) {
-                    const float4 fv = *reinterpret_cast<const float4 *>(compressedKeys + uint64_t(prow) * DIM + d + kCol);
-                    half2 h0 = __floats2half2_rn(fv.x, fv.y);
-                    half2 h1 = __floats2half2_rn(fv.z, fv.w);
-                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(
-                        *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
+                    *reinterpret_cast<uint2 *>(&shK[kr][kCol]) =
+                        pages.LoadHalf4(compressedKeys, uint64_t(prow) * DIM + d + kCol);
                 } else {
                     *reinterpret_cast<uint2 *>(&shK[kr][kCol]) = make_uint2(0, 0);
                 }
@@ -5132,8 +5156,8 @@ namespace {
         }
         for (int column = threadIdx.x; column < headDim;
              column += blockDim.x) {
-            compressedKeys[(uint64_t)pages.Row(block) * headDim + column] =
-                compressedKey[column];
+            pages.Store(compressedKeys, (uint64_t)pages.Row(block) * headDim + column,
+                        compressedKey[column]);
         }
     }
 
@@ -5263,15 +5287,13 @@ namespace {
                     const float low = normalized[tid];
                     const float high = normalized[
                         tid + kRotaryPart / 2];
-                    compressedKeys[(uint64_t)block * kHeadDim + tid] =
-                        low * currentCos - high * currentSin;
-                    compressedKeys[(uint64_t)block * kHeadDim + tid +
-                                   kRotaryPart / 2] =
-                        low * currentSin + high * currentCos;
+                    pages.Store(compressedKeys, (uint64_t)block * kHeadDim + tid,
+                                low * currentCos - high * currentSin);
+                    pages.Store(compressedKeys, (uint64_t)block * kHeadDim + tid + kRotaryPart / 2,
+                                low * currentSin + high * currentCos);
                 }
-                compressedKeys[(uint64_t)block * kHeadDim +
-                               kRotaryPart + tid] =
-                    normalized[kRotaryPart + tid];
+                pages.Store(compressedKeys, (uint64_t)block * kHeadDim + kRotaryPart + tid,
+                            normalized[kRotaryPart + tid]);
             }
             __syncthreads();
         }
@@ -6788,7 +6810,7 @@ bool FastllmCudaQwen4QSASelect(
         indices.dataDevice != fastllm::DataDevice::CUDA ||
         query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
         indices.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
         indices.dataType != fastllm::DataType::INT32 ||
         compressedKeys.dims.size() != 2 ||
         compressedKeys.dims[0] < completeBlocks ||
@@ -6888,7 +6910,7 @@ bool FastllmCudaQwen4QSACommitRaggedGraph(
         compressedKey.cudaData == nullptr ||
         compressedKeys.cudaData == nullptr ||
         compressedKey.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
         headDim <= 0 || capacity <= 0 ||
         compressedKey.Count(0) != (uint64_t)headDim ||
         compressedKeys.strides.size() != 2 ||
@@ -6946,7 +6968,7 @@ static bool FastllmCudaQwen4QSAAppendCompress4Launch(
         normWeight.dataType != fastllm::DataType::FLOAT32 ||
         tailKeys.dataType != fastllm::DataType::FLOAT32 ||
         tailPositions.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
         sequence < 1 || sequence > ratio ||
         rawKeys.dims != std::vector<int>({sequence, headDim}) ||
         positions.Count(0) < sequence ||
@@ -7037,7 +7059,7 @@ bool FastllmCudaQwen4QSASelectGraph(
         query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
         scores.cudaData == nullptr || selectedBlocks.cudaData == nullptr ||
         indices.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
         scores.dataType != fastllm::DataType::FLOAT32 ||
         selectedBlocks.dataType != fastllm::DataType::INT32 ||
         indices.dataType != fastllm::DataType::INT32 ||
@@ -12363,7 +12385,7 @@ bool FastllmCudaQwen4QSASelectTp4(
         indices.dataDevice != fastllm::DataDevice::CUDA ||
         !query.cudaData || !compressedKeys.cudaData || !indices.cudaData ||
         !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        !Qwen4ValidIndexDataType(compressedKeys) ||
         indices.dataType != fastllm::DataType::INT32 ||
         compressedKeys.dims.size() != 2 || compressedKeys.dims[0] < completeBlocks ||
         compressedKeys.dims[1] != headDim || heads <= 0 || heads > 32 ||

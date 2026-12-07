@@ -502,7 +502,8 @@ namespace fastllm {
                      (axes == 3 ? std::vector<int>{oldTailCount, 3} : std::vector<int>{oldTailCount}));
             const bool validBlocks = cachedBlocks == 0 ||
                 (blockCache != nullptr && sameDevice(*blockCache) &&
-                 blockCache->dataType == DataType::FLOAT32 &&
+                 (blockCache->dataType == DataType::FLOAT32 ||
+                  (paged && blockCache->dataType == DataType::FLOAT16)) &&
                  blockCache->dims ==
                      std::vector<int>({cachedBlocks,
                                        this->indexerHeadDim}));

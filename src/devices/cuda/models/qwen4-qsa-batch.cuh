@@ -224,17 +224,17 @@ __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const half *
         __syncthreads();
         const int block = (r.meta[0] + token) / g.ratio;
         if (block >= r.capacity) continue;
-        float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * dim;
+        const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * dim;
         const int halfRot = g.rotary >> 1;
         for (int pair = tid; pair < halfRot; pair += blockDim.x) {
             const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), pair, g.rotary, g.theta, freqs);
             float si, co;
             sincosf(angle, &si, &co);
             const float a = values[pair], b = values[pair + halfRot];
-            dst[pair] = a * co - b * si;
-            dst[pair + halfRot] = a * si + b * co;
+            r.indexPages.Store(r.blocks, dstBase + pair, a * co - b * si);
+            r.indexPages.Store(r.blocks, dstBase + pair + halfRot, a * si + b * co);
         }
-        for (int d = g.rotary + tid; d < dim; d += 64) dst[d] = values[d];
+        for (int d = g.rotary + tid; d < dim; d += 64) r.indexPages.Store(r.blocks, dstBase + d, values[d]);
         __syncthreads();
     }
 }
@@ -300,16 +300,16 @@ void CompressAndIndexQuery128(Batch batch, Geometry g, QsaInvFreq freqs,
 
             const int block = posIdx >> 2;
             if (block < r.capacity) {
-                float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
+                const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * 128;
                 if (tid < halfRot) {
                     const float angle = QsaRopeAngle(float(int(sPos0)), tid, g.rotary, g.theta, freqs);
                     float si, co;
                     sincosf(angle, &si, &co);
                     const float a = values[tid], b = values[tid + halfRot];
-                    dst[tid] = a * co - b * si;
-                    dst[tid + halfRot] = a * si + b * co;
+                    r.indexPages.Store(r.blocks, dstBase + tid, a * co - b * si);
+                    r.indexPages.Store(r.blocks, dstBase + tid + halfRot, a * si + b * co);
                 }
-                if (tid >= g.rotary) dst[tid] = values[tid];
+                if (tid >= g.rotary) r.indexPages.Store(r.blocks, dstBase + tid, values[tid]);
             }
             __syncthreads();
         }
@@ -378,7 +378,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
         for (int blockBase = blockIdx.x * 8; blockBase < limit; blockBase += strideBlocks) {
             const int block = blockBase + warp;
             if (block >= limit) break;
-            const float4 kv = reinterpret_cast<const float4*>(r.blocks + uint64_t(r.indexPages.Row(block)) * 128)[lane];
+            const float4 kv = r.indexPages.Load4(r.blocks, uint64_t(r.indexPages.Row(block)) * 128, lane);
             float score = 0.0f;
             for (int h = 0; h < g.indexHeads; ++h) {
                 const float4 qv = reinterpret_cast<const float4*>(&sq[h][lane * 4])[0];
@@ -398,7 +398,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
             float dot = 0;
             for (int d = lane; d < g.indexDim; d += 32)
                 dot += __half2float(query[(uint64_t(row) * g.indexHeads + h) * g.indexDim + d]) *
-                    r.blocks[uint64_t(r.indexPages.Row(block)) * g.indexDim + d];
+                    r.indexPages.Load(r.blocks, uint64_t(r.indexPages.Row(block)) * g.indexDim + d);
             score += fmaxf(Sum(dot), 0.f);
         }
         if (!lane) r.scores[uint64_t(token) * r.capacity + block] = score * rsqrtf(float(g.indexDim));
@@ -435,16 +435,20 @@ __global__ void ScoresMultiRow(Batch batch, Geometry g, const half * __restrict_
         const int block = blockBase + subwarp;
         if (block >= limit) break;
 
-        const float *bp = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
+        const uint64_t rowBase = uint64_t(r.indexPages.Row(block)) * 128;
         float4 kv0, kv1, kv2, kv3;
         if ((uintptr_t(r.blocks) & 15) == 0) {
-            const float4 *bv = reinterpret_cast<const float4*>(bp);
-            kv0 = bv[sublane];
-            kv1 = bv[8 + sublane];
-            kv2 = bv[16 + sublane];
-            kv3 = bv[24 + sublane];
+            kv0 = r.indexPages.Load4(r.blocks, rowBase, sublane);
+            kv1 = r.indexPages.Load4(r.blocks, rowBase, 8 + sublane);
+            kv2 = r.indexPages.Load4(r.blocks, rowBase, 16 + sublane);
+            kv3 = r.indexPages.Load4(r.blocks, rowBase, 24 + sublane);
         } else {
-            auto ld4 = [&](int o) { return make_float4(bp[o], bp[o+1], bp[o+2], bp[o+3]); };
+            auto ld4 = [&](int o) {
+                return make_float4(r.indexPages.Load(r.blocks, rowBase + o),
+                                   r.indexPages.Load(r.blocks, rowBase + o + 1),
+                                   r.indexPages.Load(r.blocks, rowBase + o + 2),
+                                   r.indexPages.Load(r.blocks, rowBase + o + 3));
+            };
             kv0 = ld4(sublane * 4);
             kv1 = ld4((8 + sublane) * 4);
             kv2 = ld4((16 + sublane) * 4);
@@ -1195,8 +1199,9 @@ bool FastllmCudaQwen4QSABatchGraph(
             !r.meta || !r.scores || !r.selected || r.rows <= 0 || r.rows > INT_MAX - rows) return false;
         if (r.key == &output || r.value == &output ||
             !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
-        for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.blocks,r.positions,r.scores})
+        for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.positions,r.scores})
             if (!onDevice(*d,FLOAT32)) return false;
+        if (!onDevice(*r.blocks, r.blocks->dataType) || !Qwen4ValidIndexDataType(*r.blocks)) return false;
         for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected})
             if (!owners.insert(d->cudaData).second || &output == d) return false;
         const auto &tailCapacity = r.tailKeys->expansionDims.empty() ? r.tailKeys->dims : r.tailKeys->expansionDims;
@@ -1374,9 +1379,10 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
             !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
         if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
-        const Data *fp32Check[5] = {r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores};
+        const Data *fp32Check[4] = {r.tailKeys, r.tailPositions, r.positions, r.scores};
         for (const Data *d : fp32Check)
             if (!onDevice(*d, FLOAT32)) return false;
+        if (!onDevice(*r.blocks, r.blocks->dataType) || !Qwen4ValidIndexDataType(*r.blocks)) return false;
         if (!onDevice(*r.meta, INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected, INT32) ||
             !dense(*r.positions) || r.positions->Count(0) != uint64_t(r.rows) ||
             !dense(*r.scores) || !dense(*r.selected) ||

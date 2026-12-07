@@ -40,14 +40,14 @@ namespace fastllm {
         view.dataDeviceIds = key.dataDeviceIds;
         view.pagedKVCacheData = &pool;
         view.pageLen = rowsPerPage;
-        view.dataType = FLOAT32;
+        view.dataType = storage.dataType;
         view.UpdateUnitSize();
         const int capacity = std::min(int64_t(pool.maxPages) * rowsPerPage,
             (int64_t(std::max(tokens, contextLimit)) + ratio - 1) / ratio);
         view.strides = {uint64_t(dim), 1};
         view.expansionDims = {capacity, dim};
         view.expansionSize = uint64_t(capacity) * dim;
-        view.expansionBytes = view.expansionSize * sizeof(float);
+        view.expansionBytes = view.expansionSize * view.unitSize;
         view.Resize({tokens / ratio, dim});
     }
 
