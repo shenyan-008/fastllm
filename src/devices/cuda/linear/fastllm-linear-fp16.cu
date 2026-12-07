@@ -5246,6 +5246,30 @@ __global__ void FastllmHalf2FloatVec4Kernel(const uint2 * __restrict__ src, floa
         dst[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
     }
 }
+
+__global__ void SharedPackedUnpackSwigluKernel(
+        const half * __restrict__ packedOut, int packedStride,
+        float * __restrict__ routerLogits, int experts,
+        half * __restrict__ hidden, int inner,
+        half * __restrict__ scalarOut, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const half *rowSrc = packedOut + size_t(row) * packedStride;
+    for (int col = tid; col < experts; col += blockDim.x) {
+        routerLogits[size_t(row) * experts + col] = __half2float(rowSrc[col]);
+    }
+    const half *gatePtr = rowSrc + experts;
+    const half *upPtr = gatePtr + inner;
+    for (int col = tid; col < inner; col += blockDim.x) {
+        const float x = __half2float(gatePtr[col]);
+        hidden[size_t(row) * inner + col] =
+            __float2half_rz((x / (1.0f + __expf(-x))) * __half2float(upPtr[col]));
+    }
+    if (tid == 0) {
+        scalarOut[row] = rowSrc[experts + 2 * inner];
+    }
+}
 } // namespace
 #endif
 
@@ -5344,21 +5368,82 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
             FastllmCudaFloat2HalfKernel<<<(n-1)/256+1, 256>>>((float *)input.cudaData, (half *)activationBuf.cudaData, n);
         }
     }
-    project(router, activation, projected);
-    if ((r & 3) == 0 && (uintptr_t(projected.cudaData) & 7u) == 0u && (uintptr_t(routerLogits.cudaData) & 15u) == 0u) {
-        const int r4 = r >> 2;
-        FastllmHalf2FloatVec4Kernel<<<(r4 + 255) / 256, 256>>>((const uint2 *)projected.cudaData, (float4 *)routerLogits.cudaData, r4);
-    } else {
-        FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
+    // M10B-2 M1: Pack {router, gateUp, gate} into a reusable per-device scratch weight buffer (0 permanent KV cost)
+    // and execute 1 FP32-acc cublasGemmEx instead of 3 separate FP16-acc GEMMs (killing 2x 16MiB input reads + N=1 GEMM).
+    const int packedRowsRaw = experts + 2 * inner + 1;
+    const int packedRows = (packedRowsRaw + 7) & ~7;
+    bool ranPackedM1 = false;
+    if (FastllmCudaRuntimeArch() == 75 && rows >= 64 && packedRows <= 1024 && (width % 8) == 0) {
+        static std::mutex s_m1Mu;
+        static std::map<int, std::pair<half *, size_t>> s_m1PackW;
+        const int dev = devices.front();
+        const size_t needWBytes = size_t(packedRows) * width * sizeof(half);
+        half *packedW = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(s_m1Mu);
+            auto &entry = s_m1PackW[dev];
+            if (entry.second < needWBytes || entry.first == nullptr) {
+                if (entry.first) cudaFree(entry.first);
+                entry.first = nullptr;
+                entry.second = 0;
+                if (cudaMalloc(&entry.first, needWBytes) == cudaSuccess) {
+                    entry.second = needWBytes;
+                }
+            }
+            packedW = entry.first;
+        }
+        if (packedW != nullptr) {
+            Data packedOut;
+            if (PrepareOutput(packedOut, FLOAT16, {rows, packedRows}, dev)) {
+                cudaStream_t st = cudaStreamPerThread;
+                const size_t routerBytes = size_t(experts) * width * sizeof(half);
+                const size_t gateUpBytes = size_t(2 * inner) * width * sizeof(half);
+                const size_t gateBytes = size_t(width) * sizeof(half);
+                cudaMemcpyAsync(packedW, router.cudaData, routerBytes, cudaMemcpyDeviceToDevice, st);
+                cudaMemcpyAsync(packedW + size_t(experts) * width, gateUp.cudaData, gateUpBytes, cudaMemcpyDeviceToDevice, st);
+                cudaMemcpyAsync(packedW + size_t(experts + 2 * inner) * width, gate.cudaData, gateBytes, cudaMemcpyDeviceToDevice, st);
+                const float alphaF = 1.0f, betaF = 0.0f;
+                const auto gemmStatus = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    packedRows, rows, width, &alphaF,
+                    packedW, CUDA_R_16F, width,
+                    activation.cudaData, CUDA_R_16F, width,
+                    &betaF, packedOut.cudaData, CUDA_R_16F, packedRows,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (gemmStatus == CUBLAS_STATUS_SUCCESS) {
+                    SharedPackedUnpackSwigluKernel<<<rows, 256, 0, st>>>(
+                        (const half *)packedOut.cudaData, packedRows,
+                        (float *)routerLogits.cudaData, experts,
+                        (half *)hidden.cudaData, inner,
+                        (half *)scalar.cudaData, rows);
+                    Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
+                    const auto downSt = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                        width, rows, inner, &alphaF,
+                        down.cudaData, CUDA_R_16F, inner,
+                        hidden.cudaData, CUDA_R_16F, inner,
+                        &betaF, downOutput.cudaData, CUDA_R_16F, width,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    AssertInFastLLM(downSt == CUBLAS_STATUS_SUCCESS, "Qwen M1 shared expert down GEMM failed.");
+                    ranPackedM1 = true;
+                }
+            }
+        }
     }
-    project(gate, activation, scalar);
-    project(gateUp, activation, projected);
-    SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
-        (half *)projected.cudaData, (half *)hidden.cudaData, inner);
-    // The up projection has been consumed. Reuse its storage when routed
-    // experts will read the converted input after the shared expert.
+    if (!ranPackedM1) {
+        project(router, activation, projected);
+        if ((r & 3) == 0 && (uintptr_t(projected.cudaData) & 7u) == 0u && (uintptr_t(routerLogits.cudaData) & 15u) == 0u) {
+            const int r4 = r >> 2;
+            FastllmHalf2FloatVec4Kernel<<<(r4 + 255) / 256, 256>>>((const uint2 *)projected.cudaData, (float4 *)routerLogits.cudaData, r4);
+        } else {
+            FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
+        }
+        project(gate, activation, scalar);
+        project(gateUp, activation, projected);
+        SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
+            (half *)projected.cudaData, (half *)hidden.cudaData, inner);
+        Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
+        project(down, hidden, downOutput);
+    }
     Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
-    project(down, hidden, downOutput);
     if (terms) return true;
     if (sharedWantHalf) {
         SharedGateToHalf<<<dim3((width/2-1)/256+1, rows), 256>>>(
