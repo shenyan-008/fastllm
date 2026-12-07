@@ -176,6 +176,16 @@ namespace fastllm {
             std::to_string(layer) + ".linear_attn.";
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
+        static const bool subProf = std::getenv("FASTLLM_QWEN4_SUB_PROFILE") != nullptr;
+        const bool doSub = subProf && (threadTpRank <= 0) && sequence >= 512;
+        auto subNow = [&]() {
+            if (doSub) ForceDeviceSync();
+            return std::chrono::steady_clock::now();
+        };
+        auto subMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        static double sGdnProj = 0, sGdnSeq = 0, sGdnGate = 0, sGdnOut = 0, sGdnAr = 0;
+        static int sGdnLayers = 0;
+        const auto gT0 = subNow();
 
         if (convInputCapture != nullptr) {
             AssertInFastLLM(
@@ -294,6 +304,7 @@ namespace fastllm {
         // also fuses the output norm/gate and its optional GGUF head layout,
         // retaining the established rounding boundaries.
         if (fusedDecode || sequentialGdn) {
+            const auto gT1 = subNow();
 #ifdef USE_CUDA
             const qwen4::GdnHeads heads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
             if (fusedDecode) {
@@ -339,6 +350,7 @@ namespace fastllm {
                     this->head_v_dim, 1e-6f, core,
                     recurrentStateOutput);
             }
+            const auto gT2 = subNow();
 #ifdef USE_CUDA
             if ((trimPrefill || Qwen4ReusePrefillWorkspace(sequence)) && !convInputCapture) {
                 ReleasePrefillTemporary(currentConvolved);
@@ -373,9 +385,28 @@ namespace fastllm {
                 outputProjectionInput->CopyFrom(*outputCore);
                 return;
             }
+            const auto gT3 = subNow();
             RunGdnOutputProjection(*outputCore,
                    this->weight[linear + "out_proj.weight"], output);
+            const auto gT4 = subNow();
             ThreadTpAllReduce(output);
+            if (doSub) {
+                const auto gT5 = subNow();
+                sGdnProj += subMs(gT0, gT1);
+                sGdnSeq += subMs(gT1, gT2);
+                sGdnGate += subMs(gT2, gT3);
+                sGdnOut += subMs(gT3, gT4);
+                sGdnAr += subMs(gT4, gT5);
+                sGdnLayers++;
+                if (sGdnLayers == 30) {
+                    printf("[SubProf-GDN30] tok=%d proj+conv=%.1f seq=%.1f gate=%.1f outProj=%.1f allreduce=%.1f sum=%.1fms\n",
+                           sequence, sGdnProj, sGdnSeq, sGdnGate, sGdnOut, sGdnAr,
+                           sGdnProj + sGdnSeq + sGdnGate + sGdnOut + sGdnAr);
+                    fflush(stdout);
+                    sGdnProj = sGdnSeq = sGdnGate = sGdnOut = sGdnAr = 0;
+                    sGdnLayers = 0;
+                }
+            }
             return;
         }
 

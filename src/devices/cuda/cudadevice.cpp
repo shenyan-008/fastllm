@@ -4526,7 +4526,7 @@ namespace fastllm {
             return false;
         }
         int arch = CudaTritonRuntimeArch();
-        if (arch <= 0 || (indexedWeights && arch < 89)) {
+        if (arch <= 0 || (indexedWeights && arch < 89) || (arch < 89 && batch <= 64)) {
             return false;
         }
 
@@ -4545,7 +4545,7 @@ namespace fastllm {
         }
         int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", arch < 80 ? 2 : 3);
         if (experts <= 0 || experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -4646,7 +4646,7 @@ namespace fastllm {
         }
         int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", arch < 80 ? 2 : 3);
         if (experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -11082,6 +11082,14 @@ namespace fastllm {
                     }
                 } else if (batch > 64 && index.dims.size() >= 2 && IsCudaMergeMoeFp8InputType(input.dataType)) {
                     int topk = index.dims[1];
+                    if (input.dataType == DataType::FLOAT16 && gateType == MoeGateSwiglu && swigluLimit == 0.0f &&
+                        (weights[0] == nullptr || sharedScale == 0.0f) && weightsBatch >= 4 && weights[2] != nullptr &&
+                        weights[2]->dataType == DataType::FP8_E4M3 &&
+                        FastllmCudaHalfMergeMOEFP8E4M3Sm75TensorCore(
+                            input, output, index, score, weights, weightsBatch,
+                            batch, topk, input.dims.back(), weights[2]->dims[0] / 2)) {
+                        return;
+                    }
                     if (TryCudaTritonMergeMOEFp8Indexed(input, output, index, score, batch, topk,
                                                         w1, weights, weightsBatch, sharedScale, gateType)) {
                         return;

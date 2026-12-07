@@ -2155,6 +2155,28 @@ __global__ void FastllmCudaBFloat16EmbeddingToFloatKernel(
     int token = (int)(input[blockIdx.x] + 1e-5f);
     weight += (int64_t)token * embSize;
     output += (int64_t)blockIdx.x * embSize;
+    if ((embSize & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(weight) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(output) & 15u) == 0u) {
+        const int vecs = embSize >> 3;
+        const uint4 *wVec = reinterpret_cast<const uint4 *>(weight);
+        float4 *oVec = reinterpret_cast<float4 *>(output);
+        for (int v = threadIdx.x; v < vecs; v += THREAD_PER_BLOCK) {
+            const uint4 raw = wVec[v];
+            auto unpack2 = [](uint32_t pair) -> float2 {
+                const uint32_t f0 = (pair & 0xFFFFu) << 16;
+                const uint32_t f1 = (pair & 0xFFFF0000u);
+                return make_float2(__uint_as_float(f0), __uint_as_float(f1));
+            };
+            const float2 a0 = unpack2(raw.x);
+            const float2 a1 = unpack2(raw.y);
+            const float2 a2 = unpack2(raw.z);
+            const float2 a3 = unpack2(raw.w);
+            oVec[v * 2 + 0] = make_float4(a0.x, a0.y, a1.x, a1.y);
+            oVec[v * 2 + 1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < embSize; i += THREAD_PER_BLOCK) {
         output[i] = __bfloat162float(weight[i]);
     }
@@ -30849,12 +30871,30 @@ __global__ void FastllmChunkGatedDeltaRuleBuildKScaledTransWindowHalf2Kernel(
     kScaledTrans[dst] = __floats2half2_rn(value0, value1);
 }
 
+__global__ void FastllmChunkGatedDeltaRuleCastFp32ToHalf2Kernel(
+    const float2 *src, half2 *dst, size_t totalHalf2) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < totalHalf2) {
+        float2 v = src[idx];
+        dst[idx] = __floats2half2_rn(v.x, v.y);
+    }
+}
+
+__global__ void FastllmChunkGatedDeltaRuleCastFp32ToHalfKernel(
+    const float *src, half *dst, size_t total) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        dst[idx] = __float2half(src[idx]);
+    }
+}
+
 static void FastllmChunkGatedDeltaRuleBatchedMatMul(
     const void *input0, const void *input1, void *output,
     fastllm::DataType dataType,
     int batch, int n, int m, int k,
     long long stride0, long long stride1, long long strideOut,
-    float alpha, float beta) {
+    float alpha, float beta,
+    bool fp32Output = false) {
     auto fastllmCublasHandle = getFastllmCublasHandle();
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
@@ -30867,6 +30907,23 @@ static void FastllmChunkGatedDeltaRuleBatchedMatMul(
                                            &beta,
                                            (float*)output, k, strideOut, batch);
     } else if (dataType == fastllm::DataType::FLOAT16) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        status = cublasGemmStridedBatchedEx(
+            fastllmCublasHandle,
+            CUBLAS_OP_N, CUBLAS_OP_N,
+            k, n, m,
+            &alpha,
+            input1, CUDA_R_16F, k, stride1,
+            input0, CUDA_R_16F, m, stride0,
+            &beta,
+            output, fp32Output ? CUDA_R_32F : CUDA_R_16F, k, strideOut,
+            batch,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#else
+        if (fp32Output) {
+            printf("Error: fp32Output unsupported without Tensor Core GemmEx.\n");
+            throw("unsupported data type");
+        }
         half hAlpha = __float2half(alpha);
         half hBeta = __float2half(beta);
         status = cublasHgemmStridedBatched(fastllmCublasHandle,
@@ -30876,6 +30933,7 @@ static void FastllmChunkGatedDeltaRuleBatchedMatMul(
                                            (const half*)input0, m, stride0,
                                            &hBeta,
                                            (half*)output, k, strideOut, batch);
+#endif
     } else {
         printf("Error: unsupported data type in FastllmChunkGatedDeltaRuleBatchedMatMul.\n");
         throw("unsupported data type");
@@ -32025,9 +32083,15 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
         matchingState || mixedFloatState,
         "CUDA chunk GDN prefill expects matching activations and either a "
         "matching state or float32 state with float16 activations.\n");
-    bool useBatchedGemm = !mixedFloatState &&
+    bool useBatchedGemm =
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
                           (q.dataType == fastllm::DataType::FLOAT32 ||
                            q.dataType == fastllm::DataType::FLOAT16);
+#else
+                          !mixedFloatState &&
+                          (q.dataType == fastllm::DataType::FLOAT32 ||
+                           q.dataType == fastllm::DataType::FLOAT16);
+#endif
     const bool combineQKScale =
         q.dataType == fastllm::DataType::FLOAT32 &&
         k.dataType == fastllm::DataType::FLOAT32 &&
@@ -32092,11 +32156,12 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
         size_t gBytes = combineQKScale ? 0 : aligned(
             (size_t)bhCount * chunkWindowCapacity * chunk_size * sizeof(float));
         size_t lastBytes = aligned((size_t)bhCount * chunkWindowCapacity * sizeof(float));
+        size_t stateHalfBytes = mixedFloatState ? aligned(stateElems * sizeof(half)) : 0;
         // GDN and full attention run sequentially on the same worker stream.
         // The cuBLAS handle has a separate workspace; borrow the attention
         // float arena without changing the chunk window or GEMM arithmetic.
         uint8_t *scratch = (uint8_t *)FastllmBorrowCudaTempBuffer(
-            vBytes + qBytes + kBytes + gBytes + lastBytes, nullptr, nullptr);
+            vBytes + qBytes + kBytes + gBytes + lastBytes + stateHalfBytes, nullptr, nullptr);
         fastllm::AssertInFastLLM(scratch != nullptr,
                                "CUDA chunk GDN workspace allocation failed.\n");
         vNewData = scratch;
@@ -32104,6 +32169,9 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
         kScaledTransData = scratch + vBytes + qBytes;
         if (gBytes) gScaleData = (float *)(scratch + vBytes + qBytes + kBytes);
         gLastExpData = (float *)(scratch + vBytes + qBytes + kBytes + gBytes);
+        half *stateHalfData = stateHalfBytes
+            ? (half *)(scratch + vBytes + qBytes + kBytes + gBytes + lastBytes)
+            : nullptr;
 
         const int threads = 256;
         int stateScaleBlocks = (int)((stateElems + threads - 1) / threads);
@@ -32252,14 +32320,31 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
                         cudaState);
                 }
 
+                const void *stateReadData = stateData;
+                if (mixedFloatState) {
+                    if ((stateElems & 1) == 0 &&
+                        (reinterpret_cast<uintptr_t>(stateData) & 7u) == 0 &&
+                        (reinterpret_cast<uintptr_t>(stateHalfData) & 3u) == 0) {
+                        size_t stateHalf2 = stateElems / 2;
+                        int castBlocks = (int)((stateHalf2 + threads - 1) / threads);
+                        FastllmChunkGatedDeltaRuleCastFp32ToHalf2Kernel<<<castBlocks, threads>>>(
+                            reinterpret_cast<const float2 *>(stateData),
+                            reinterpret_cast<half2 *>(stateHalfData), stateHalf2);
+                    } else {
+                        FastllmChunkGatedDeltaRuleCastFp32ToHalfKernel<<<stateScaleBlocks, threads>>>(
+                            static_cast<const float *>(stateData), stateHalfData, stateElems);
+                    }
+                    stateReadData = stateHalfData;
+                }
+
                 FastllmChunkGatedDeltaRuleBatchedMatMul(
-                    kCumSlice, stateData, vNewSlice, q.dataType,
+                    kCumSlice, stateReadData, vNewSlice, q.dataType,
                     (int)bhCount, chunk_size, kdim, vdim,
                     (long long)chunks * qChunkStride, stateStride,
                     scratchVStride, -1.0f, 1.0f);
 
                 FastllmChunkGatedDeltaRuleBatchedMatMul(
-                    qScaledSlice, stateData, outSlice, q.dataType,
+                    qScaledSlice, stateReadData, outSlice, q.dataType,
                     (int)bhCount, chunk_size, kdim, vdim,
                     scratchQStride, stateStride, outStride,
                     1.0f, 0.0f);
@@ -32302,15 +32387,27 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
                             <<<chunkScaleBlocks, threads>>>(
                                 (half*)gData, gScaleData, gLastExpData,
                                 (int)bhCount, chunks, chunk_size, ci);
-                        FastllmChunkGatedDeltaRuleScaleStateHalf(
-                            (half*)stateData, gLastExpData,
-                            (int)stateStride, stateElems, threads);
+                        if (mixedFloatState) {
+                            FastllmChunkGatedDeltaRuleScaleStateKernel<float>
+                                <<<stateScaleBlocks, threads>>>(
+                                    (float*)stateData, gLastExpData,
+                                    (int)stateStride, stateElems);
+                        } else {
+                            FastllmChunkGatedDeltaRuleScaleStateHalf(
+                                (half*)stateData, gLastExpData,
+                                (int)stateStride, stateElems, threads);
+                        }
                         FastllmChunkGatedDeltaRuleBuildKScaledTransKernel<half>
                             <<<kScaleBlocks, threads>>>(
                                 (half*)kData, gScaleData,
                                 (half*)kScaledTransData, chunks, ci,
                                 chunk_size, kdim, kChunkElems);
                     }
+                } else if (mixedFloatState) {
+                    FastllmChunkGatedDeltaRuleScaleStateKernel<float>
+                        <<<stateScaleBlocks, threads>>>(
+                            (float*)stateData, gLastExpSlice,
+                            (int)stateStride, stateElems);
                 } else {
                     FastllmChunkGatedDeltaRuleScaleStateHalf(
                         (half*)stateData, gLastExpSlice,
@@ -32321,7 +32418,7 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
                     kScaledTransSlice, vNewSlice, stateData, q.dataType,
                     (int)bhCount, kdim, chunk_size, vdim,
                     scratchKStride, scratchVStride, stateStride,
-                    1.0f, 1.0f);
+                    1.0f, 1.0f, mixedFloatState);
             }
         }
     } else {

@@ -1038,17 +1038,19 @@ FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128(const half * __restrict__ A, co
             a1.in = *reinterpret_cast<const uint4 *>(A + (size_t)x * m + i + 8);
             const half2 ah[8] = {a0.out2[0], a0.out2[1], a0.out2[2], a0.out2[3],
                                  a1.out2[0], a1.out2[1], a1.out2[2], a1.out2[3]};
-#pragma unroll
+            #pragma unroll
             for (int r = 0; r < ROWS; r++) {
                 if (r >= nValid) continue;
-                float gsum = 0.0f;
-#pragma unroll
-                for (int wi = 0; wi < 4; wi++) {
-                    half2 p = __hadd2(__hmul2(ah[wi * 2], Bv[r][wi * 2]),
-                                      __hmul2(ah[wi * 2 + 1], Bv[r][wi * 2 + 1]));
-                    gsum += __half2float(p.x) + __half2float(p.y);
-                }
-                acc[x][r] += gsum * sc;
+                half2 s0 = __hmul2(ah[0], Bv[r][0]);
+                s0 = __hfma2(ah[1], Bv[r][1], s0);
+                s0 = __hfma2(ah[2], Bv[r][2], s0);
+                s0 = __hfma2(ah[3], Bv[r][3], s0);
+                half2 s1 = __hmul2(ah[4], Bv[r][4]);
+                s1 = __hfma2(ah[5], Bv[r][5], s1);
+                s1 = __hfma2(ah[6], Bv[r][6], s1);
+                s1 = __hfma2(ah[7], Bv[r][7], s1);
+                half2 sum = __hadd2(s0, s1);
+                acc[x][r] += (__half2float(sum.x) + __half2float(sum.y)) * sc;
             }
         }
     }
@@ -1306,6 +1308,15 @@ void LaunchFastllmGemmFp16FP8E4M3(half *input, uint8_t *weight, half *output, ha
         FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128
             <SMALL_W, 1, SMALL_ROWS> <<< smallGrid, SMALL_W * 32 >>>(
                 input, weight, output, bias, scales, m, k);
+        return;
+    }
+
+    if (n == 4 && useBlock128 && k <= 1024 && FastllmCudaRuntimeArch() == 75) {
+        constexpr int SM75_W = 4;
+        constexpr int SM75_ROWS = 2;
+        const int sm75Grid = (k + SM75_W * SM75_ROWS - 1) / (SM75_W * SM75_ROWS);
+        FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128<SM75_W, 4, SM75_ROWS>
+            <<< sm75Grid, SM75_W * 32 >>>(input, weight, output, bias, scales, m, k);
         return;
     }
 

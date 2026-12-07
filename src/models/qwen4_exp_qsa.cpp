@@ -7,6 +7,16 @@
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-cuda.cuh"
+#include "qwen4_exp_tp.h"
+#if !defined(USE_ROCM)
+bool FastllmCudaQwen4QSASelectTp4(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &compressedKeys,
+        fastllm::Data &indices, int keyLength,
+        int heads, int headDim, int tokenBudget,
+        int compressRatio, int queryStart,
+        void (*barrierFn)(void *), void *barrierCtx);
+#endif
 #endif
 #include <algorithm>
 #include <cmath>
@@ -218,7 +228,8 @@ namespace fastllm {
                                       Data &qsaMask,
                                       Data &qsaIndices,
                                       Data *rawKeyCapture,
-                                      bool fixedCausalWidth) {
+                                      bool fixedCausalWidth,
+                                      bool skipSelection) {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
         AssertInFastLLM(batch == 1 && sequence > 0,
@@ -566,6 +577,10 @@ namespace fastllm {
                                            this->indexerHeadDim})),
                     "Qwen4-Exp QSA compressed device cache is incomplete.");
 
+                if (skipSelection) {
+                    qsaMask = Data();
+                    return;
+                }
                 if (keyLength <= this->indexerBudget) {
                     if (baseMask.dims.empty()) {
                         qsaMask = Data();
@@ -975,8 +990,8 @@ namespace fastllm {
         // so QSA is exactly the caller's ordinary causal/padding mask.  We
         // still ran the projection above because raw index keys must be cached
         // for a later decode step that crosses the budget.
-        if (keyLength <= this->indexerBudget) {
-            if (baseMask.dims.empty()) {
+        if (skipSelection || keyLength <= this->indexerBudget) {
+            if (skipSelection || baseMask.dims.empty()) {
                 qsaMask = Data();
             } else {
                 qsaMask.CopyFrom(baseMask);
@@ -1046,12 +1061,33 @@ namespace fastllm {
             const bool useSparseAttention = sequence == 1 ||
                 (sequence > 1 &&
                  keyLength > sparsePrefillMinContext);
-            Qwen4QSASelect(
-                query, *cacheTensor, keyLength,
-                this->indexerHeads, this->indexerHeadDim,
-                this->indexerBudget,
-                this->indexerCompressRatio, qsaIndices,
-                sequence > 1 ? previousLength : -1);
+            bool tp4Selected = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (useSparseAttention && sequence >= 256 && threadTpRank >= 0 && threadTpOwner &&
+                threadTpOwner->devices.size() == 4 &&
+                completeKeyBlocks > (this->indexerBudget / this->indexerCompressRatio)) {
+                const int outputWidth = this->indexerBudget + this->indexerCompressRatio - 1;
+                qsaIndices.dataType = DataType::INT32;
+                qsaIndices.UpdateUnitSize();
+                qsaIndices.Resize({sequence, outputWidth});
+                qsaIndices.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
+                qsaIndices.Allocate(false);
+                tp4Selected = FastllmCudaQwen4QSASelectTp4(
+                    threadTpRank, threadTpOwner->devices.data(),
+                    query, *cacheTensor, qsaIndices, keyLength,
+                    this->indexerHeads, this->indexerHeadDim,
+                    this->indexerBudget, this->indexerCompressRatio, previousLength,
+                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+            }
+#endif
+            if (!tp4Selected) {
+                Qwen4QSASelect(
+                    query, *cacheTensor, keyLength,
+                    this->indexerHeads, this->indexerHeadDim,
+                    this->indexerBudget,
+                    this->indexerCompressRatio, qsaIndices,
+                    sequence > 1 ? previousLength : -1);
+            }
             if (useSparseAttention) {
                 qsaMask = Data();
             } else {
@@ -1348,10 +1384,21 @@ namespace fastllm {
                                           Data *qsaRawKeyCapture,
                                           int decodeReserveTokens,
                                           const FullAttentionProjections *projections,
-                                          Data *outputProjectionInput) {
+                                          Data *outputProjectionInput,
+                                          bool skipOutput) {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
         const int previousLength = pastKey.dims.empty() ? 0 : pastKey.dims[1];
+        static const bool subProf = std::getenv("FASTLLM_QWEN4_SUB_PROFILE") != nullptr;
+        const bool doSub = subProf && (threadTpRank <= 0) && sequence >= 512 && !skipOutput && stateLayer < this->block_cnt;
+        auto subNow = [&]() {
+            if (doSub) ForceDeviceSync();
+            return std::chrono::steady_clock::now();
+        };
+        auto subMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        static double sQsaMask = 0, sQsaQkv = 0, sQsaAttn = 0, sQsaOut = 0, sQsaAr = 0;
+        static int sQsaLayers = 0;
+        const auto qT0 = subNow();
         Data typedInput;
         Qwen4PrefillTemporaries({&typedInput});
         Qwen4AttentionInput(input, typedInput, this->dataType);
@@ -1367,7 +1414,8 @@ namespace fastllm {
         BuildQSAMask(stateLayer, attention, typedInput,
                      attentionMask, positionIds,
                      previousLength, qsaDeviceCompatibleMask,
-                     state, qsaMask, qsaIndices, qsaRawKeyCapture);
+                     state, qsaMask, qsaIndices, qsaRawKeyCapture, false, skipOutput);
+        const auto qT1 = subNow();
 
         Data qGate, query, key, value, gate;
         Qwen4PrefillTemporaries({&qGate, &query, &key, &value, &gate});
@@ -1489,6 +1537,10 @@ namespace fastllm {
         if (sequence == 1) {
             state.geometricCacheGrowthReadyLayers.insert(stateLayer);
         }
+        if (skipOutput) {
+            return;
+        }
+        const auto qT2 = subNow();
 
         Data context, gatedContext;
         Qwen4PrefillTemporaries({&context, &gatedContext});
@@ -1563,9 +1615,28 @@ namespace fastllm {
             outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);
             return;
         }
+        const auto qT3 = subNow();
         Linear(fusedOutput ? gatedContext : context,
                this->weight[attention + "o_proj.weight"], Data(), output);
+        const auto qT4 = subNow();
         ThreadTpAllReduce(output);
+        if (doSub) {
+            const auto qT5 = subNow();
+            sQsaMask += subMs(qT0, qT1);
+            sQsaQkv += subMs(qT1, qT2);
+            sQsaAttn += subMs(qT2, qT3);
+            sQsaOut += subMs(qT3, qT4);
+            sQsaAr += subMs(qT4, qT5);
+            sQsaLayers++;
+            if (sQsaLayers == 10) {
+                printf("[SubProf-QSA10] tok=%d prev=%d qsaMask=%.1f qkvPrep=%.1f attn=%.1f oProj=%.1f allreduce=%.1f sum=%.1fms\n",
+                       sequence, previousLength, sQsaMask, sQsaQkv, sQsaAttn, sQsaOut, sQsaAr,
+                       sQsaMask + sQsaQkv + sQsaAttn + sQsaOut + sQsaAr);
+                fflush(stdout);
+                sQsaMask = sQsaQkv = sQsaAttn = sQsaOut = sQsaAr = 0;
+                sQsaLayers = 0;
+            }
+        }
     }
 
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,

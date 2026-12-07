@@ -2633,6 +2633,10 @@ bool FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fa
                                                   const int *routeRows, const float *routeScales,
                                                   const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                   int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter);
+bool FastllmCudaHalfMergeMOEFP8E4M3Sm75TensorCore(const fastllm::Data &input, fastllm::Data &output,
+                                                  const fastllm::Data &index, const fastllm::Data &score,
+                                                  fastllm::Data **weights, int weightsBatch,
+                                                  int batch, int topk, int hidden, int inter);
 bool FastllmCudaHalfMergeMOENVFP4Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                         fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
                                         bool scoresOnCuda, int topk, int hidden, int inter);

@@ -17,9 +17,9 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
     if (!normalize || top != 8 || input.dataType != FLOAT32 || weight.dataType != FLOAT16 ||
         input.dataDevice != CUDA || weight.dataDevice != CUDA || input.dims.size() != 2 ||
         weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
-        input.dims[0] < 1 || input.dims[0] > 4 || input.dataDeviceIds.size() != 1 ||
+        input.dims[0] < 1 || input.dims[0] > 8 || input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
-        FastllmCudaRuntimeArch() != 120) return false;
+        FastllmCudaRuntimeArch() < 75) return false;
     auto prepare = [&](Data &out, DataType type) {
         out.dataType = type;
         out.UpdateUnitSize();
@@ -369,6 +369,12 @@ GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunk
     if (qkv.dataType == FLOAT16 && FastllmCudaCanUseTritonChunkGdnPrefill(batch,
             (sequence + chunkSize - 1) / chunkSize, chunkSize, keyDim, valueDim, true))
         return GdnPrefill::MixedChunk;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    static const bool forceChunkGdn = std::getenv("FASTLLM_QWEN4_FORCE_CHUNK_GDN") != nullptr;
+    if (forceChunkGdn && qkv.dataType == FLOAT16 && sequence >= 64 &&
+        SupportsGdnDimensions(keyDim, valueDim))
+        return GdnPrefill::MixedChunk;
+#endif
     if (sequence >= 64 && SupportsGdnDimensions(keyDim, valueDim)) return GdnPrefill::Recurrent;
     return GdnPrefill::Chunk;
 }

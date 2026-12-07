@@ -3047,11 +3047,18 @@ namespace fastllm {
         // TODO: 这里先直接跳过了
         return;
 #endif
+#ifdef USE_CUDA
+        if (this->isFake && this->isModelWeight && this->dataDevice == DataDevice::CUDA &&
+            device == DataDevice::CUDA && this->cudaData != nullptr && !this->multiDeviceData) {
+            return;
+        }
+#endif
         bool alreadyOnTarget = this->dataDevice == device &&
             (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds);
 #ifdef USE_CUDA
         if (alreadyOnTarget && this->dataDevice == DataDevice::CUDA &&
             this->cudaData != nullptr && deviceIds.size() > 0 &&
+            !(this->isFake && this->isModelWeight) &&
             !FastllmCudaGraphIsCapturingFast()) {
             // Pointer-attribute queries are useful for detecting stale view
             // metadata in eager execution, but CUDA forbids them during stream

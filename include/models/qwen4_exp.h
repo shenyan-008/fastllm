@@ -716,7 +716,8 @@ namespace fastllm {
                           RequestState &state,
                           Data &qsaMask, Data &qsaIndices,
                           Data *rawKeyCapture = nullptr,
-                          bool fixedCausalWidth = false);
+                          bool fixedCausalWidth = false,
+                          bool skipSelection = false);
         void MaterializeQsaHostHistory(int layer, int length,
                                        RequestState &state);
         struct FullAttentionProjections { Data *queryGate, *key, *value; };
@@ -786,7 +787,8 @@ namespace fastllm {
                               Data *qsaRawKeyCapture = nullptr,
                               int decodeReserveTokens = 0,
                               const FullAttentionProjections *projections = nullptr,
-                              Data *outputProjectionInput = nullptr);
+                              Data *outputProjectionInput = nullptr,
+                              bool skipOutput = false);
         void RunLinearAttention(int layer, const Data &input, Data &pastConv, Data &pastRecurrent,
                                 Data &output, TargetVerificationCapture *capture = nullptr,
                                 bool saveRecurrentState = false,

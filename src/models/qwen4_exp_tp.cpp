@@ -2,6 +2,13 @@
 #include "qwen4_exp_execution.h"
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_tp.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
+                                     void (*barrierFn)(void *), void *barrierCtx);
+void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
+void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int tpCount,
+                                            const void *cpuPtr, size_t bytes, size_t reserveBytes);
+#endif
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
 #include "qwen4_tp_sampling.h"
@@ -636,6 +643,37 @@ namespace fastllm {
                 }
                 continue;
             }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (name == languagePrefix + "embed_tokens.weight" &&
+                source.dataType != DataType::DATA_GGUF_FORMAT) {
+                const char *pinEmbEnv = std::getenv("FASTLLM_QWEN4_PINNED_EMBED");
+                const char *peerEnv = std::getenv("FASTLLM_QWEN4_NGRAM_PEER_DEVICE");
+                const bool wantPinnedEmb = (pinEmbEnv && pinEmbEnv[0] == '1') ||
+                    ((!pinEmbEnv || pinEmbEnv[0] != '0') && peerEnv && peerEnv[0] != '\0');
+                if (wantPinnedEmb) {
+                    source.ToDevice(DataDevice::CPU);
+                    void *dEmb = FastllmCudaQwen4PinSharedHostBuffer(source.cpuData, source.GetBytes());
+                    if (dEmb != nullptr) {
+                        const double embMiB = double(source.GetBytes()) / (1024.0 * 1024.0);
+                        for (int r = 0; r < count; ++r) {
+                            Data &local = tp.ranks[r]->weight[name];
+                            local = source;
+                            local.cpuData = nullptr;
+                            local.cudaData = dEmb;
+                            local.dataDevice = DataDevice::CUDA;
+                            local.dataDeviceIds = {devices[r]};
+                            local.isFake = true;
+                            local.isModelWeight = true;
+                            local.lockInCPU = false;
+                        }
+                        std::printf("[Qwen4 TP] Shared pinned GPU-direct embed_tokens.weight (%.2f MiB, 0 MiB TP VRAM) ready!\n",
+                                    embMiB);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+            }
+#endif
             const std::vector<int> originalDims = source.dims;
             const int axis = SplitThreadTpWeight(name, source);
             if (source.multiDeviceData) {
@@ -735,6 +773,14 @@ namespace fastllm {
             return;
         }
 #ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            FastllmCudaQwen4Tp4P2PAllReduce(
+                threadTpRank, threadTpOwner->devices.data(), data.cudaData,
+                int(data.Count(0)), int(data.dataType),
+                [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner)) {
+            return;
+        }
         if (!threadTpOwner->hybrid.hostMoe && qwen4::TryLargePeerReduction(
                 data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
 #endif
