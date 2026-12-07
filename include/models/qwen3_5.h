@@ -232,7 +232,7 @@ namespace fastllm {
         static const std::string language_prefix;
         static const std::string visual_prefix;
 
-    protected:
+    public:
         bool IsThreadTensorParallelEnabled() const;
 
         using RankCaches = std::vector<std::vector<std::pair<Data*, Data*>>>;
