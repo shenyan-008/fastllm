@@ -1613,21 +1613,22 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     curLen += copyLen;
                 }
             } else {
+                const size_t dstPitchBytes = packedByteCount(1, static_cast<size_t>(len));
                 for (auto &it : div) {
                     if (mallocType == 0) {
                         cudaSetDevice(rootDevice);
                     }
                     size_t copyLen = static_cast<size_t>(it.second - it.first);
                     size_t dstOffsetBytes = packedByteCount(1, static_cast<size_t>(curLen));
-                    size_t dstRowBytes = packedByteCount(1, copyLen);
+                    size_t copyBytes = packedByteCount(1, copyLen);
                     size_t srcOffsetBytes = packedByteCount(1, static_cast<size_t>(it.first));
                     size_t srcRowBytes = packedByteCount(1, mSize);
-                    recordSplitCopy(dstRowBytes * kSize);
+                    recordSplitCopy(copyBytes * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
-                                                dstRowBytes,
+                                                dstPitchBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
                                                 srcRowBytes,
-                                                dstRowBytes,
+                                                copyBytes,
                                                 kSize, GetCudaMemcpyType(mallocType, sourceWeightType), deviceId, rootDevice);
                     if (state != cudaSuccess) {
                         break;

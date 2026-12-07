@@ -599,6 +599,125 @@ void FastllmCustomPush16BFp16Kernel4(
     }
 }
 
+// 4-GPU 1-CTA Push16B FP32 AllReduce + fused HC SiLU(u/4) & 2*sigmoid(v/4).
+// Input layout: [rows, 264] FP32 (cols 0..255 = lowRank partial, 256..259 = inject partial).
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomPush16BHcActKernel4(
+        const float * __restrict__ input,
+        float * __restrict__ lowRankOut,
+        float * __restrict__ injectOut,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rows, float invGroups, int rank, CustomArPush16BPtrs4 peers) {
+    __shared__ uint32_t sStep;
+    if (threadIdx.x == 0) {
+        sStep = selfFlag->step[0] + 1;
+        selfFlag->step[0] = sStep;
+    }
+    __syncthreads();
+    const uint32_t tag = sStep;
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
+    const int packedCount = rows * 66; // 264 / 4 = 66 float4s per row (max rows=12 -> 792 <= 1024)
+    uint4 myVals[4];
+    for (int idx = threadIdx.x, it = 0; idx < packedCount; idx += 256, ++it) {
+        const uint4 v = reinterpret_cast<const uint4 *>(input)[idx];
+        myVals[it] = v;
+        const size_t off = base + size_t(rank) * kCustomArPush16BSlotBytes + size_t(idx) * 16;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 1) & 3] + off) = v;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 2) & 3] + off) = v;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 3) & 3] + off) = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 4 && threadIdx.x != rank) {
+        CustomArStoreRelease(&allFlags.flag[threadIdx.x]->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][threadIdx.x]) != tag) {}
+    }
+    __syncthreads();
+    const uint4 *p0 = reinterpret_cast<const uint4 *>(localBuf + base + 0 * kCustomArPush16BSlotBytes);
+    const uint4 *p1 = reinterpret_cast<const uint4 *>(localBuf + base + 1 * kCustomArPush16BSlotBytes);
+    const uint4 *p2 = reinterpret_cast<const uint4 *>(localBuf + base + 2 * kCustomArPush16BSlotBytes);
+    const uint4 *p3 = reinterpret_cast<const uint4 *>(localBuf + base + 3 * kCustomArPush16BSlotBytes);
+    for (int idx = threadIdx.x, it = 0; idx < packedCount; idx += 256, ++it) {
+        const uint4 u0 = (rank == 0) ? myVals[it] : __ldcg(p0 + idx);
+        const uint4 u1 = (rank == 1) ? myVals[it] : __ldcg(p1 + idx);
+        const uint4 u2 = (rank == 2) ? myVals[it] : __ldcg(p2 + idx);
+        const uint4 u3 = (rank == 3) ? myVals[it] : __ldcg(p3 + idx);
+        const float4 f0 = *reinterpret_cast<const float4 *>(&u0);
+        const float4 f1 = *reinterpret_cast<const float4 *>(&u1);
+        const float4 f2 = *reinterpret_cast<const float4 *>(&u2);
+        const float4 f3 = *reinterpret_cast<const float4 *>(&u3);
+        const float sx = (f0.x + f1.x + f2.x + f3.x) * invGroups;
+        const float sy = (f0.y + f1.y + f2.y + f3.y) * invGroups;
+        const float sz = (f0.z + f1.z + f2.z + f3.z) * invGroups;
+        const float sw = (f0.w + f1.w + f2.w + f3.w) * invGroups;
+        const int row = idx / 66;
+        const int col4 = (idx - row * 66) * 4;
+        if (col4 < 256) {
+            float4 out;
+            out.x = sx / (1.0f + expf(-sx));
+            out.y = sy / (1.0f + expf(-sy));
+            out.z = sz / (1.0f + expf(-sz));
+            out.w = sw / (1.0f + expf(-sw));
+            *reinterpret_cast<float4 *>(lowRankOut + size_t(row) * 256 + col4) = out;
+        } else if (col4 == 256 && injectOut != nullptr) {
+            float4 out;
+            out.x = 2.0f / (1.0f + expf(-sx));
+            out.y = 2.0f / (1.0f + expf(-sy));
+            out.z = 2.0f / (1.0f + expf(-sz));
+            out.w = 2.0f / (1.0f + expf(-sw));
+            *reinterpret_cast<float4 *>(injectOut + size_t(row) * 4) = out;
+        }
+    }
+}
+
+// 4-GPU 1-CTA Push16B AllGather along channel dim: [rows, localCols] -> [rows, 4 * localCols].
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomPush16BAllGatherKernel4(
+        const uint4 * __restrict__ input, uint4 * __restrict__ output,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rows, int localVecs, int rank, CustomArPush16BPtrs4 peers) {
+    __shared__ uint32_t sStep;
+    if (threadIdx.x == 0) {
+        sStep = selfFlag->step[0] + 1;
+        selfFlag->step[0] = sStep;
+    }
+    __syncthreads();
+    const uint32_t tag = sStep;
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
+    const int packedCount = rows * localVecs; // <= 1024 (16 KiB)
+    uint4 myVals[4];
+    for (int idx = threadIdx.x, it = 0; idx < packedCount; idx += 256, ++it) {
+        const uint4 v = input[idx];
+        myVals[it] = v;
+        const size_t off = base + size_t(rank) * kCustomArPush16BSlotBytes + size_t(idx) * 16;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 1) & 3] + off) = v;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 2) & 3] + off) = v;
+        *reinterpret_cast<uint4 *>(peers.buf[(rank + 3) & 3] + off) = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 4 && threadIdx.x != rank) {
+        CustomArStoreRelease(&allFlags.flag[threadIdx.x]->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][threadIdx.x]) != tag) {}
+    }
+    __syncthreads();
+    const uint4 *p0 = reinterpret_cast<const uint4 *>(localBuf + base + 0 * kCustomArPush16BSlotBytes);
+    const uint4 *p1 = reinterpret_cast<const uint4 *>(localBuf + base + 1 * kCustomArPush16BSlotBytes);
+    const uint4 *p2 = reinterpret_cast<const uint4 *>(localBuf + base + 2 * kCustomArPush16BSlotBytes);
+    const uint4 *p3 = reinterpret_cast<const uint4 *>(localBuf + base + 3 * kCustomArPush16BSlotBytes);
+    for (int idx = threadIdx.x, it = 0; idx < packedCount; idx += 256, ++it) {
+        const int row = idx / localVecs;
+        const int colVec = idx - row * localVecs;
+        uint4 *dstRow = output + size_t(row) * 4 * localVecs;
+        dstRow[0 * localVecs + colVec] = (rank == 0) ? myVals[it] : __ldcg(p0 + idx);
+        dstRow[1 * localVecs + colVec] = (rank == 1) ? myVals[it] : __ldcg(p1 + idx);
+        dstRow[2 * localVecs + colVec] = (rank == 2) ? myVals[it] : __ldcg(p2 + idx);
+        dstRow[3 * localVecs + colVec] = (rank == 3) ? myVals[it] : __ldcg(p3 + idx);
+    }
+}
+
 template <typename T, int Ranks, bool OwnerOnly = false>
 __global__ __launch_bounds__(kCustomArThreads, 1)
 void FastllmCustomAllReduceKernel(CustomArPointers rankData,
@@ -1719,6 +1838,9 @@ struct CustomArState {
     CustomArPush16BPtrs4 push16BPtrs{};
     CustomArPush16BFlagPtrs4 push16BFlags{};
     bool push16BReady = false;
+    CustomArPush16BPtrs4 hcPushPtrs{};
+    CustomArPush16BFlagPtrs4 hcPushFlags{};
+    bool hcPushReady = false;
     CustomArPush16BPtrs4 bcastPtrs{};
     CustomArBcastFlagPtrs4 bcastFlags{};
     bool bcastReady = false;
@@ -1802,6 +1924,8 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
         if (rank < 4) {
             collect(rank, state.push16BPtrs.buf[rank]);
             collect(rank, state.push16BFlags.flag[rank]);
+            collect(rank, state.hcPushPtrs.buf[rank]);
+            collect(rank, state.hcPushFlags.flag[rank]);
             collect(rank, state.bcastPtrs.buf[rank]);
             collect(rank, state.bcastFlags.flag[rank]);
         }
@@ -1809,6 +1933,9 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
     state.push16BPtrs = CustomArPush16BPtrs4{};
     state.push16BFlags = CustomArPush16BFlagPtrs4{};
     state.push16BReady = false;
+    state.hcPushPtrs = CustomArPush16BPtrs4{};
+    state.hcPushFlags = CustomArPush16BFlagPtrs4{};
+    state.hcPushReady = false;
     state.bcastPtrs = CustomArPush16BPtrs4{};
     state.bcastFlags = CustomArBcastFlagPtrs4{};
     state.bcastReady = false;
@@ -4202,6 +4329,32 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
                 if (state.push16BFlags.flag[rank]) { FastllmCudaFree(state.push16BFlags.flag[rank]); state.push16BFlags.flag[rank] = nullptr; }
             }
         }
+        bool hcOk = true;
+        for (int rank = 0; rank < 4 && hcOk; ++rank) {
+            FastllmCudaSetDevice(devices[rank]);
+            void *b = FastllmCudaMalloc(p16BufBytes);
+            void *f = FastllmCudaMalloc(sizeof(CustomArPush16BFlag4));
+            if (!b || !f ||
+                cudaMemset(b, 0, p16BufBytes) != cudaSuccess ||
+                cudaMemset(f, 0, sizeof(CustomArPush16BFlag4)) != cudaSuccess) {
+                cudaGetLastError();
+                if (b) FastllmCudaFree(b);
+                if (f) FastllmCudaFree(f);
+                hcOk = false;
+                break;
+            }
+            state.hcPushPtrs.buf[rank] = static_cast<char *>(b);
+            state.hcPushFlags.flag[rank] = static_cast<CustomArPush16BFlag4 *>(f);
+        }
+        if (hcOk) {
+            state.hcPushReady = true;
+        } else {
+            for (int rank = 0; rank < 4; ++rank) {
+                FastllmCudaSetDevice(devices[rank]);
+                if (state.hcPushPtrs.buf[rank]) { FastllmCudaFree(state.hcPushPtrs.buf[rank]); state.hcPushPtrs.buf[rank] = nullptr; }
+                if (state.hcPushFlags.flag[rank]) { FastllmCudaFree(state.hcPushFlags.flag[rank]); state.hcPushFlags.flag[rank] = nullptr; }
+            }
+        }
         bool bcOk = true;
         const size_t bcBufBytes = kCustomBcastFrameBytes * 3;
         for (int rank = 0; rank < 4 && bcOk; ++rank) {
@@ -4393,7 +4546,71 @@ bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count,
     return true;
 }
 
-// The consumer lives on the first device. Peers publish their BF16 inputs
+bool FastllmCudaCustomPushHcAct4(const void *packedPartial, void *lowRankOut, void *injectOut,
+                                 int rows, int rankDim, int groups, int deviceId) {
+    if (!packedPartial || !lowRankOut || rows <= 0 || rows > 12 || rankDim != 256 || groups != 4) {
+        return false;
+    }
+    if ((((uintptr_t)packedPartial | (uintptr_t)lowRankOut | (uintptr_t)injectOut) & 15u) != 0) {
+        return false;
+    }
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
+        return false;
+    }
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPush16BHcActKernel4<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const float *>(packedPartial),
+        reinterpret_cast<float *>(lowRankOut),
+        reinterpret_cast<float *>(injectOut),
+        state.hcPushPtrs.buf[rank],
+        state.hcPushFlags,
+        state.hcPushFlags.flag[rank],
+        rows, 1.0f / float(groups), rank, state.hcPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaCustomPushAllGather4(const void *localIn, void *fullOut,
+                                     int rows, int localCols, int dataType, int deviceId) {
+    if (!localIn || !fullOut || rows <= 0 || localCols <= 0) return false;
+    const int elemBytes = (dataType == fastllm::DataType::FLOAT16) ? 2
+                        : (dataType == fastllm::DataType::FLOAT32 ? 4 : 0);
+    if (elemBytes == 0) return false;
+    const int rowBytes = localCols * elemBytes;
+    if ((rowBytes & 15) != 0) return false;
+    const int localVecs = rowBytes / 16;
+    if (rows * localVecs > 1024) return false;
+    if ((((uintptr_t)localIn | (uintptr_t)fullOut) & 15u) != 0) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
+        return false;
+    }
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPush16BAllGatherKernel4<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(localIn),
+        reinterpret_cast<uint4 *>(fullOut),
+        state.hcPushPtrs.buf[rank],
+        state.hcPushFlags,
+        state.hcPushFlags.flag[rank],
+        rows, localVecs, rank, state.hcPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
 // and keep them alive through the final barrier without reading other shards.
 bool FastllmCudaCustomReduceOwnerBF16(void *data, int count, int owner, int device) {
     if (count <= 0 || count % 8 || size_t(count) * 2 > CustomArMaxBytes()) return false;

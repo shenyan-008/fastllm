@@ -176,16 +176,32 @@ namespace fastllm {
 #endif
     }
 
+    bool Qwen4ExpModel::ShouldShardHcTp4() const {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!threadTpState || threadTpState->devices.size() != 4 || threadTpState->hybrid.hostMoe)
+            return false;
+        if (hcCount != 4 || (embed_dim % 4) != 0 || ((embed_dim / 4) % 32) != 0)
+            return false;
+        if (FastllmCudaRuntimeArch() != 75)
+            return false;
+        const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC");
+        return !(env && env[0] == '0');
+#else
+        return false;
+#endif
+    }
+
     int Qwen4ExpModel::StreamingThreadTpReplicaLayer(const std::string &name) const {
 #ifdef USE_CUDA
         if (!threadTpState || threadTpRank >= 0 ||
             (!Qwen4StartsWith(name, languagePrefix) && !Qwen4StartsWith(name, "mtp.")))
             return -1;
+        const bool shardHc = ShouldShardHcTp4();
         // These projections are replicated unchanged on every TP rank. Keep
         // norms and lookup tables on the host for PrepareWeights and sharing.
-        if (!Qwen4EndsWith(name, ".input_mix_weight_down.weight") &&
-            !Qwen4EndsWith(name, ".input_mix_weight_up.weight") &&
-            !Qwen4EndsWith(name, ".block_inject_weight.weight") &&
+        if ((shardHc || !Qwen4EndsWith(name, ".input_mix_weight_down.weight")) &&
+            (shardHc || !Qwen4EndsWith(name, ".input_mix_weight_up.weight")) &&
+            (shardHc || !Qwen4EndsWith(name, ".block_inject_weight.weight")) &&
             !Qwen4EndsWith(name, ".mlp.gate.weight") &&
             !Qwen4EndsWith(name, ".ple.key_proj.weight") &&
             !Qwen4EndsWith(name, ".ple.value_proj.weight") && name != "mtp.fc_embedding.weight" &&
@@ -491,6 +507,20 @@ namespace fastllm {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
             }
+        } else if (ShouldShardHcTp4() && source.dataType == DataType::FLOAT16 && source.dims.size() == 2) {
+            if (Qwen4EndsWith(name, ".input_mix_weight_down.weight") &&
+                source.dims[1] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 1;
+            } else if (Qwen4EndsWith(name, ".block_inject_weight.weight") &&
+                       source.dims[1] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 1;
+            } else if (Qwen4EndsWith(name, ".input_mix_weight_up.weight") &&
+                       source.dims[0] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 0;
+            }
         }
         if (axis >= 0) {
             if (source.dims.size() != 2)
@@ -548,11 +578,14 @@ namespace fastllm {
             (num_attention_heads % 2) == 0 && !tp.hybrid.hostMoe &&
             FastllmCudaRuntimeArch() == 75 && !(qsaSplitEnv && qsaSplitEnv[0] == '0');
         this->qsaLayerSplitTp4 = enableQsaLayerSplit;
+        const bool enableHcShard = ShouldShardHcTp4();
+        this->tpShardedHc = enableHcShard;
         for (int rank = 0; rank < count; ++rank) {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
             model->qsaLayerSplitTp4 = enableQsaLayerSplit;
+            model->tpShardedHc = enableHcShard;
             model->weight.dicts = weight.dicts;
             model->InitParams();
             // The loader also reads stop IDs from generation/tokenizer config.
@@ -802,9 +835,9 @@ namespace fastllm {
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
 #endif
-        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank).\n",
+        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, hcShard=%d).\n",
                     count, num_k_heads / count, num_v_heads / count, num_attention_heads / count,
-                    std::max(1, num_key_value_heads / count));
+                    std::max(1, num_key_value_heads / count), enableQsaLayerSplit ? 1 : 0, enableHcShard ? 1 : 0);
         std::fflush(stdout);
 #endif
     }

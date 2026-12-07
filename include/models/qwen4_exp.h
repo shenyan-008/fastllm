@@ -184,6 +184,8 @@ namespace fastllm {
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
         bool qsaLayerSplitTp4 = false;
+        bool tpShardedHc = false;
+        bool ShouldShardHcTp4() const;
         bool allowDeferPrefillAllReduce = false;
         Data *deferredPrefillAllReduceData = nullptr;
         void InitThreadTp();
@@ -676,6 +678,7 @@ namespace fastllm {
             Data &adjustedPositionIds);
 
         void GroupedRMSNorm(const Data &input, Data &normWeight, Data &output);
+        void HcGroupedRMSNorm(const Data &input, Data &normWeight, Data &output);
         void HyperRead(const Data &input, const std::string &prefix,
                        Data &mixedInput, Data *injectionWeights,
                        const Data *blockOutput = nullptr,

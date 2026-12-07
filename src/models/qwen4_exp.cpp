@@ -4,6 +4,11 @@ bool FastllmCudaQwen4Tp4P2PArBeginOverlap(int rank, const int *devices4);
 bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void *data, int count, int dataType,
                                              void (*barrierFn)(void *), void *barrierCtx, int *outSlot);
 void FastllmCudaQwen4Tp4P2PArWaitTile(int rank, int slot);
+bool FastllmCudaQwen4Tp4AllGatherHcWeights(
+        int rank, const int *devices4,
+        const fastllm::Data &wDownLocal, const fastllm::Data &wUpLocal, const fastllm::Data &wInjLocal,
+        fastllm::Data &fullDownOut, fastllm::Data &fullUpOut, fastllm::Data &fullInjOut,
+        void (*barrierFn)(void *), void *barrierCtx);
 #endif
 #include <random>
 #include "utils/qwen38_hybrid.h"
@@ -7505,7 +7510,7 @@ namespace fastllm {
             Qwen4CastLike(projectedEmbeds, projectedHidden);
             RepeatAddTo(projectedHidden, projectedEmbeds, 2, this->hcCount);
             projectedHidden.Reshape({1, sequence, this->hcCount * this->embed_dim});
-            GroupedRMSNorm(projectedHidden,
+            HcGroupedRMSNorm(projectedHidden,
                 this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm);
             HyperMixNormalized(attentionNorm, attentionHyperPrefix, attentionInput, &attentionInjection);
         };
@@ -8088,7 +8093,7 @@ namespace fastllm {
             const std::string attnPrefix = prefix + "attn_hyper_connection.";
             const std::string mlpPrefix = prefix + "mlp_hyper_connection.";
             Data norm, attnInput, attnInjection, attnOutput;
-            GroupedRMSNorm(input, this->weight[attnPrefix + "hc_norm.weight"], norm);
+            HcGroupedRMSNorm(input, this->weight[attnPrefix + "hc_norm.weight"], norm);
             HyperMixNormalized(norm, attnPrefix, attnInput, &attnInjection);
             norm.FreeSpace();
             RunLinearAttention(0, attnInput, pastConv, pastRecurrent, attnOutput);
@@ -10388,7 +10393,7 @@ namespace fastllm {
 
         Data *ProjectionStorage(const std::string &prefix, Data &storage) {
 #ifdef USE_CUDA
-            if (!verificationCapture && qwen4::UseHyperProjectionStorage(*hiddenStates,
+            if (!model.tpShardedHc && !verificationCapture && qwen4::UseHyperProjectionStorage(*hiddenStates,
                     model.weight[prefix + "input_mix_weight_down.weight"],
                     model.weight[prefix + "block_inject_weight.weight"], inputIds.dims[1])) {
                 return &storage;
@@ -10453,9 +10458,27 @@ namespace fastllm {
             Data &normWeight = model.weight[prefix + "hc_norm.weight"];
             if (normWeight.dataDevice != DataDevice::CUDA || normWeight.dataType != DataType::FLOAT32) return false;
             Data downScratch, injectScratch, upScratch;
-            auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
-            auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
-            auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
+            Data fullDownAg, fullUpAg, fullInjAg;
+            Data *down = nullptr, *inject = nullptr, *up = nullptr;
+            if (model.tpShardedHc && model.threadTpRank >= 0 && model.threadTpOwner &&
+                model.threadTpOwner->devices.size() == 4) {
+                if (!FastllmCudaQwen4Tp4AllGatherHcWeights(
+                        model.threadTpRank, model.threadTpOwner->devices.data(),
+                        model.weight[prefix + "input_mix_weight_down.weight"],
+                        model.weight[prefix + "input_mix_weight_up.weight"],
+                        model.weight[prefix + "block_inject_weight.weight"],
+                        fullDownAg, fullUpAg, fullInjAg,
+                        [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, model.threadTpOwner)) {
+                    return false;
+                }
+                down = &fullDownAg;
+                up = &fullUpAg;
+                inject = &fullInjAg;
+            } else {
+                down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
+                inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
+                up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
+            }
             if (!down || !inject || !up) return false;
             const bool consume = (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
                 !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed;
@@ -11260,7 +11283,7 @@ namespace fastllm {
             if (hasCarriedAttentionNorm) {
                 normalizedAttention = &f.carriedAttentionNorm;
             } else {
-                GroupedRMSNorm(
+                HcGroupedRMSNorm(
                     *hiddenStates,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
                     attentionNorm);
@@ -11337,7 +11360,8 @@ namespace fastllm {
         const std::string mlpHyperPrefix =
             layerPrefix + "mlp_hyper_connection.";
         const DataType mlpPrefillType = (dataType == FLOAT16 &&
-            executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
+            executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget &&
+            inputIds.dims[1] > 64)
             ? DataType::FLOAT16 : DataType::FLOAT32;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (layer == this->pleLayer && FastllmCudaRuntimeArch() == 75 &&
