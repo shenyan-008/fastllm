@@ -5944,7 +5944,7 @@ namespace fastllm {
             };
             for (const auto &special : model->specialWeights)
                 if (special.second == "linearColumn" && writers[special.first] == 1 && !mergeWriters.count(special.first) &&
-                    model->moeLinears.count(special.first) && mergeIndex.Find(special.first).empty())
+                    model->moeLinears.count(special.first) && FindWeightMergeRules(mergeIndex, special.first).empty())
                     planHost(special.first, directHostDown);
             for (const auto &group : model->weightMergeRules) {
                 if (group.rules.size() != 1) continue;
@@ -5954,8 +5954,8 @@ namespace fastllm {
                     mergeWriters.at(rule.output) == 1 && !mergeWriters.count(rule.inputs[0]) && !mergeWriters.count(rule.inputs[1]) &&
                     model->moeLinears.count(rule.inputs[0]) && model->moeLinears.count(rule.inputs[1]) &&
                     writers[rule.inputs[0]] == 1 && writers[rule.inputs[1]] == 1 &&
-                    mergeIndex.Find(rule.inputs[0]).size() == 1 && mergeIndex.Find(rule.inputs[1]).size() == 1 &&
-                    mergeIndex.Find(rule.output).empty())
+                    FindWeightMergeRules(mergeIndex, rule.inputs[0]).size() == 1 && FindWeightMergeRules(mergeIndex, rule.inputs[1]).size() == 1 &&
+                    FindWeightMergeRules(mergeIndex, rule.output).empty())
                     planHost(rule.output, directHostGateUps);
             }
         }
