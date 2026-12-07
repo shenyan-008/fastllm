@@ -183,6 +183,8 @@ namespace fastllm {
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        bool allowDeferPrefillAllReduce = false;
+        Data *deferredPrefillAllReduceData = nullptr;
         void InitThreadTp();
         int StreamingThreadTpExpertLayer(const std::string &weightName) const;
         int StreamingThreadTpReplicaLayer(const std::string &weightName) const;

@@ -1,4 +1,10 @@
 #include "qwen_dflash_runtime.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4Tp4P2PArBeginOverlap(int rank, const int *devices4);
+bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void *data, int count, int dataType,
+                                             void (*barrierFn)(void *), void *barrierCtx, int *outSlot);
+void FastllmCudaQwen4Tp4P2PArWaitTile(int rank, int slot);
+#endif
 #include <random>
 #include "utils/qwen38_hybrid.h"
 #include <climits>
@@ -10483,6 +10489,67 @@ namespace fastllm {
                 v.cudaData = static_cast<uint8_t *>(src.cudaData) + size_t(firstRow) * cols * elemBytes;
             };
 
+            const bool doOverlapAr = (model.deferredPrefillAllReduceData == &block &&
+                                      model.threadTpRank >= 0 && model.threadTpOwner != nullptr &&
+                                      model.threadTpOwner->devices.size() == 4 &&
+                                      block.dataType == DataType::FLOAT16 &&
+                                      rows >= 1024 && (width % 512) == 0);
+            if (doOverlapAr) {
+                model.deferredPrefillAllReduceData = nullptr;
+                static const int arTileRows = []() {
+                    const char *e = std::getenv("FASTLLM_QWEN4_AR_HC_TILE_ROWS");
+                    int v = (e && e[0] != '\0') ? atoi(e) : 1024;
+                    return std::max(256, std::min(2048, v));
+                }();
+                std::vector<std::pair<int, int>> tiles;
+                for (int first = 0; first < rows; ) {
+                    const int rem = rows - first;
+                    const int cnt = (rem < arTileRows + 256) ? rem : arTileRows;
+                    tiles.emplace_back(first, cnt);
+                    first += cnt;
+                }
+                const int rank = model.threadTpRank;
+                const int *devs = model.threadTpOwner->devices.data();
+                auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
+                void *barrierCtx = model.threadTpOwner;
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs),
+                                "Qwen4 TP4 AR+HC overlap init failed.");
+                int curSlot = 0;
+                {
+                    void *ptr0 = static_cast<uint8_t *>(block.cudaData) + size_t(tiles[0].first) * width * 2;
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllReduceTileAux(
+                        rank, devs, ptr0, tiles[0].second * width, int(DataType::FLOAT16),
+                        barrierFn, barrierCtx, &curSlot), "Qwen4 TP4 AR+HC tile 0 failed.");
+                }
+                Data tileScales, tileProj;
+                for (size_t t = 0; t < tiles.size(); ++t) {
+                    const int first = tiles[t].first;
+                    const int cnt = tiles[t].second;
+                    FastllmCudaQwen4Tp4P2PArWaitTile(rank, curSlot);
+                    Data inV, blkV, prevInjV, dstV, mixV, injV;
+                    makeRowView(inV, *hiddenStates, first, cnt, fullWidth);
+                    makeRowView(blkV, block, first, cnt, width);
+                    makeRowView(prevInjV, prevInjection, first, cnt, model.hcCount);
+                    makeRowView(dstV, dest, first, cnt, fullWidth);
+                    makeRowView(mixV, mixedOut, first, cnt, width);
+                    makeRowView(injV, injectionOut, first, cnt, model.hcCount);
+                    if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
+                                                model.rms_norm_eps, dstV, tileScales, tileProj) ||
+                        !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
+                                                    *down, *inject, *up, model.hcCount,
+                                                    mixV, injV, mixedType)) {
+                        ErrorInFastLLM("Qwen4 overlapped AR+HC failed mid-sequence.");
+                    }
+                    if (t + 1 < tiles.size()) {
+                        void *ptrN = static_cast<uint8_t *>(block.cudaData) + size_t(tiles[t + 1].first) * width * 2;
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllReduceTileAux(
+                            rank, devs, ptrN, tiles[t + 1].second * width, int(DataType::FLOAT16),
+                            barrierFn, barrierCtx, &curSlot), "Qwen4 TP4 AR+HC next tile failed.");
+                    }
+                }
+                if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                return true;
+            }
             Data tileScales, tileProj;
             for (int first = 0; first < rows; ) {
                 const int rem = rows - first;
@@ -10551,8 +10618,15 @@ namespace fastllm {
     void Qwen4ExpModel::ForwardState::EndLayer(int layer) { work->model.EndForwardLayer(*work, layer); }
     std::vector<int> Qwen4ExpModel::ForwardState::Finish() { return work->model.FinishForward(*work); }
     void Qwen4ExpModel::ForwardState::RunExperts(int layer) {
+        const bool canDefer = (layer + 1 < work->model.block_cnt) &&
+                              (layer + 1 != work->model.pleLayer) &&
+                              work->verificationCapture == nullptr &&
+                              !qwen4MtpDecodeEquivalentTarget &&
+                              work->inputIds.dims.size() >= 2 && work->inputIds.dims[1] >= 1024;
+        work->model.allowDeferPrefillAllReduce = canDefer;
         work->model.RunMoE(layer, work->layerData->mlpInput,
                           work->mlpBlock->output, true, work->prefill);
+        work->model.allowDeferPrefillAllReduce = false;
     }
 
     void Qwen4ExpModel::ForwardState::BeginHybridStep() {
@@ -11154,6 +11228,11 @@ namespace fastllm {
         if (f.mlpBlock) {
             if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
                     attentionHyperPrefix, attentionInput, attentionInjection, attnMixType)) {
+                if (deferredPrefillAllReduceData != nullptr) {
+                    Data *pending = deferredPrefillAllReduceData;
+                    deferredPrefillAllReduceData = nullptr;
+                    ThreadTpAllReduce(*pending);
+                }
                 Data *projSt = f.ProjectionStorage(attentionHyperPrefix, f.carriedAttentionProjection);
                 f.AdvanceHyperResidual(f.mlpBlock->output, f.mlpBlock->injection,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
@@ -11195,6 +11274,11 @@ namespace fastllm {
             dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput);
         }
         const Data *layerPositionIds = &f.positionIds;
+        const bool canDeferAttnAr = (verificationCapture == nullptr &&
+                                     !qwen4MtpDecodeEquivalentTarget &&
+                                     inputIds.dims[1] >= 1024 &&
+                                     !(f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == kvCacheId));
+        allowDeferPrefillAllReduce = canDeferAttnAr;
         if (this->IsLinearAttentionLayer(layer)) {
             RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
                                pastKeyValues[layer].second, attentionOutput,
@@ -11227,6 +11311,7 @@ namespace fastllm {
                                  &verificationCapture->qsaRawKeys[layer],
                              f.decodeReserveTokens);
         }
+        allowDeferPrefillAllReduce = false;
         DumpTensorIfRequested("layer_" + std::to_string(layer) +
                               "_attention", attentionOutput);
         if (f.allowDecodeCudaGraph && !IsLinearAttentionLayer(layer) && layer == kvCacheId &&
@@ -11266,6 +11351,11 @@ namespace fastllm {
             }
 #endif
         } else {
+            if (deferredPrefillAllReduceData != nullptr) {
+                Data *pending = deferredPrefillAllReduceData;
+                deferredPrefillAllReduceData = nullptr;
+                ThreadTpAllReduce(*pending);
+            }
             Data *mlpProjectionStorage =
                 f.ProjectionStorage(
                     mlpHyperPrefix, mlpProjection);
@@ -11297,6 +11387,11 @@ namespace fastllm {
         auto &mlpOutput = f.mlpBlock->output;
         bool carryMlpBlock = false;
         if (layer + 1 == this->block_cnt) {
+            if (deferredPrefillAllReduceData != nullptr) {
+                Data *pending = deferredPrefillAllReduceData;
+                deferredPrefillAllReduceData = nullptr;
+                ThreadTpAllReduce(*pending);
+            }
             const std::string finalHyperPrefix =
                 languagePrefix + "hyper_connection_mixer.";
             f.AdvanceHyperResidual(mlpOutput, mlpInjection,
@@ -11321,6 +11416,11 @@ namespace fastllm {
             } else
 #endif
             {
+                if (deferredPrefillAllReduceData != nullptr) {
+                    Data *pending = deferredPrefillAllReduceData;
+                    deferredPrefillAllReduceData = nullptr;
+                    ThreadTpAllReduce(*pending);
+                }
                 const std::string nextAttentionHyperPrefix =
                     languagePrefix + "layers." +
                     std::to_string(layer + 1) +
@@ -11337,6 +11437,11 @@ namespace fastllm {
                     carriedProjectionStorage != nullptr;
             }
         } else {
+            if (deferredPrefillAllReduceData != nullptr) {
+                Data *pending = deferredPrefillAllReduceData;
+                deferredPrefillAllReduceData = nullptr;
+                ThreadTpAllReduce(*pending);
+            }
             // PLE changes the residual before the next attention norm.
             // At a device boundary, carry only the residual and compute
             // the norm/projection on the receiving device; carrying both

@@ -783,6 +783,23 @@ namespace fastllm {
             return;
         }
 #ifndef USE_ROCM
+        if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
+            threadTpOwner->devices.size() == 4 && !FastllmCudaGraphIsCapturingFast() &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) >= 2097152 &&
+            (data.Count(0) % 2048) == 0 && !Qwen4TensorDumpDirectory()) {
+            static const bool enableOverlap = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_AR_HC_OVERLAP");
+                return !(e && e[0] == '0');
+            }();
+            static const bool int8Ar = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_INT8_AR");
+                return !(e && e[0] == '0');
+            }();
+            if (enableOverlap && int8Ar) {
+                deferredPrefillAllReduceData = &data;
+                return;
+            }
+        }
         if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
             !FastllmCudaGraphIsCapturingFast() &&
             data.dataType == DataType::FLOAT16 && data.Count(0) <= 8192 &&
