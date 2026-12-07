@@ -766,8 +766,7 @@ namespace fastllm {
                                        device)) {
             return;
         }
-        if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
-            !threadTpOwner->hybrid.hostMoe &&
+        if (!threadTpOwner->hybrid.hostMoe &&
             (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
             FastllmCudaGraphIsCapturingFast()) {
             // All ranks capture the same segment concurrently. Bind this

@@ -77,8 +77,7 @@ namespace fastllm {
                                              gpuPrefill && threadTpOwner->bf16PrefillMoeReduce))) ||
              (input.dataType == FLOAT16 && !qwen4IndependentDecode && !qwen4MtpDecodeEquivalentTarget &&
               gpuPrefill && threadTpOwner->bf16PrefillMoeReduce));
-        // The native MTP draft uses its own expert tables and reduction path.
-        const bool fp16Reduction = plan.weights != draftMoePlan.weights &&
+        const bool fp16Reduction =
             !bf16Reduction && reduceOutput && threadTpRank >= 0 &&
             !threadTpOwner->hybrid.hostMoe && dataType == FLOAT16 &&
             (input.dataType == FLOAT32 || input.dataType == FLOAT16);
@@ -321,7 +320,7 @@ namespace fastllm {
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
             if (reduceOutput) ThreadTpAllReduce(output);
-            if (doSub) {
+            if (doSub && plan.weights != draftMoePlan.weights) {
                 const auto mT4 = subNow();
                 sMoeShared += subMs(mT0, mT1);
                 sMoeTopk += subMs(mT1, mT2);
@@ -356,7 +355,7 @@ namespace fastllm {
                 output.Reshape(input.dims);
                 ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
                 if (reduceOutput) ThreadTpAllReduce(output);
-                if (doSub) {
+                if (doSub && plan.weights != draftMoePlan.weights) {
                     const auto mT4 = subNow();
                     sMoeShared += subMs(mT0, mT1);
                     sMoeTopk += subMs(mT1, mT2);
@@ -452,7 +451,7 @@ namespace fastllm {
                 AddTo(output, sharedOutput);
             }
             ThreadTpAllReduce(output);
-            if (doSub) {
+            if (doSub && plan.weights != draftMoePlan.weights) {
                 const auto mT4d = subNow();
                 sMoeShared += subMs(mT0, mT1);
                 sMoeTopk += subMs(mT1, mT2);

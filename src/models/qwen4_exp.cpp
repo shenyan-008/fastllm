@@ -12019,10 +12019,12 @@ namespace fastllm {
         if (nativeDrafts && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 16;
-        constexpr size_t minFreeBytes = 4ULL << 30;
-        const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, qwen4::BatchQsaPackCapacity()});
+        constexpr size_t minFreeBytes = 384ULL << 20;
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
+        const int tpGraphMaxBs = (isTp && threadTpState->devices.size() == 4 && embed_dim > 0)
+            ? std::max(1, 8192 / (verifyRows * embed_dim)) : maxPrecap;
+        const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, tpGraphMaxBs, qwen4::BatchQsaPackCapacity()});
         if (maxBs < 1 || verifyRows > 8) return;
         if (hasDraft) {
             const auto &df = isTp ? threadTpState->ranks.front()->dflash : dflash;
@@ -12117,7 +12119,11 @@ namespace fastllm {
             auto allRanksCaptured = [&](int bs) {
                 if (isTp) {
                     return std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
-                        [&](const auto &rk) { return rk->HasCapturedIndirectGraph(bs, verifyRows); });
+                        [&](const auto &rk) {
+                            return rk->HasCapturedIndirectGraph(bs, verifyRows) &&
+                                (!nativeDrafts || (rk->HasCapturedIndirectGraph(bs, verifyRows, true) &&
+                                    (nativeDrafts == 1 || rk->HasCapturedIndirectGraph(bs, 1, true))));
+                        });
                 }
                 return HasCapturedIndirectGraph(bs, verifyRows) &&
                     (!nativeDrafts || (HasCapturedIndirectGraph(bs, verifyRows, true) &&
@@ -12173,7 +12179,7 @@ namespace fastllm {
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
             const char *graphName = hasDraft ? "DFlash2 verify+draft" : "decode";
-            if (nativeDrafts) graphName = isTp ? "MTP verify" : "MTP verify+draft";
+            if (nativeDrafts) graphName = "MTP verify+draft";
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
                         graphName, capturedCount, maxBs, maxBs, verifyRows, secs);
             std::fflush(stdout);

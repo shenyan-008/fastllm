@@ -4,7 +4,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden,
         bool embedTokens, bool indirectVerify) {
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState ||
-        (threadTpRank >= 0 && (!drafts.empty() || executionMode != ExecutionMode::Gpu)) ||
+        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
