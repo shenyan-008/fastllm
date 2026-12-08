@@ -31,6 +31,10 @@ void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int 
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#ifdef USE_CUDA
+extern bool FastllmCudaQuantizeLinearWeightNVFP4Block16E4M3Packed(const fastllm::Data &input, fastllm::Data &output);
+#endif
+
 namespace fastllm {
     void Qwen4ExpModel::ThreadTpState::ReleaseCache(const Data *key,
                                                     std::unique_ptr<RequestCache> &cache) {
@@ -124,14 +128,31 @@ namespace fastllm {
 #endif
 
 #ifdef USE_CUDA
-    static bool Qwen4UseFp8DenseTp4() {
+    // 0=off, 1=fp8_e4m3_block_128, 2=nvfp4_block_16_e4m3_packed (default on SM75 TP4!)
+    static int Qwen4DenseQuantModeTp4() {
 #if !defined(USE_ROCM)
+        const char *qenv = std::getenv("FASTLLM_QWEN4_DENSE_QUANT");
+        if (qenv && qenv[0] != '\0') {
+            if (std::strcmp(qenv, "off") == 0 || std::strcmp(qenv, "0") == 0) return 0;
+            if (std::strcmp(qenv, "fp8") == 0 || std::strcmp(qenv, "1") == 0) return 1;
+            if (std::strcmp(qenv, "nvfp4") == 0 || std::strcmp(qenv, "2") == 0) return 2;
+        }
         const char *env = std::getenv("FASTLLM_QWEN4_FP8_DENSE");
-        if (env && env[0] != '\0') return env[0] != '0';
-        return FastllmCudaRuntimeArch() == 75;
+        if (env && env[0] != '\0') return env[0] != '0' ? 1 : 0;
+        return FastllmCudaRuntimeArch() == 75 ? 2 : 0;
 #else
-        return false;
+        return 0;
 #endif
+    }
+
+    static bool Qwen4UseFp8DenseTp4() {
+        return Qwen4DenseQuantModeTp4() > 0;
+    }
+
+    static bool Qwen4UseNvfp4ForQsa() {
+        const char *env = std::getenv("FASTLLM_QWEN4_NVFP4_QSA");
+        if (env && env[0] != '\0') return env[0] != '0';
+        return true;
     }
 
     static bool Qwen4ShouldQuantizeDenseWeightFp8(const std::string &name) {
@@ -882,6 +903,9 @@ namespace fastllm {
                 source.FreeSpace();
             }
             if (enableFp8Dense && Qwen4ShouldQuantizeDenseWeightFp8(name)) {
+                const int qMode = Qwen4DenseQuantModeTp4();
+                const bool isQsaProj = name.find("self_attn.") != std::string::npos;
+                const bool useNvfp4 = (qMode == 2) && (!isQsaProj || Qwen4UseNvfp4ForQsa());
                 for (int r = 0; r < count; ++r) {
                     auto it = tp.ranks[r]->weight.weight.find(name);
                     if (it == tp.ranks[r]->weight.weight.end()) continue;
@@ -894,7 +918,10 @@ namespace fastllm {
                     }
                     const size_t origBytes = local.GetBytes();
                     Data q;
-                    if (FastllmCudaQuantizeLinearWeightFP8E4M3Block128(local, q)) {
+                    const bool okQ = useNvfp4
+                        ? ::FastllmCudaQuantizeLinearWeightNVFP4Block16E4M3Packed(local, q)
+                        : FastllmCudaQuantizeLinearWeightFP8E4M3Block128(local, q);
+                    if (okQ) {
                         q.name = local.name;
                         q.weightType = local.weightType;
                         q.isModelWeight = local.isModelWeight;

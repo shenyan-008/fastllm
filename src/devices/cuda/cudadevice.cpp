@@ -5552,7 +5552,9 @@ namespace fastllm {
                 mixLogits.dims.back() <= 0 ? 0 :
                 (int)(mixLogits.Count(0) / mixLogits.dims.back());
             const bool okWeightType = weight.dataType == DataType::FLOAT16 ||
-                (weight.dataType == DataType::FP8_E4M3_BLOCK_128 && rows >= 1 && rows <= 8 &&
+                ((weight.dataType == DataType::FP8_E4M3_BLOCK_128 ||
+                  weight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
+                 rows >= 1 && rows <= 8 &&
                  weight.dims.size() == 2 && (weight.dims[1] % 128) == 0);
             return input.dataType == DataType::FLOAT32 &&
                    mixLogits.dataType == DataType::FLOAT32 &&
@@ -5610,7 +5612,8 @@ namespace fastllm {
         const int rows = input.dims.empty() || input.dims.back() <= 0
             ? 0 : (int)(input.Count(0) / input.dims.back());
         const bool okDownType = downWeight.dataType == DataType::FLOAT16 ||
-            (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+            ((downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 ||
+              downWeight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
              rows >= 1 && rows <= 8 && (downWeight.dims.size() == 2) &&
              (downWeight.dims[1] % 128) == 0 && input.dataType == DataType::FLOAT32);
         if (outputType != DataType::FLOAT32 ||

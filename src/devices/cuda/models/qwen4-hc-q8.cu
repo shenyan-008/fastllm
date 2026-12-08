@@ -777,6 +777,8 @@ void FastllmCudaReleasePackedHcQ8(const fastllm::Data *weight) {
 }
 #endif
 
+extern void FastllmCudaNVFP4Block16E4M3PackedToHalf(const uint8_t *src, void *dst, int rows, int cols);
+
 namespace fastllm::qwen4 {
 bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previousInjection,
                         Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
@@ -934,6 +936,15 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     return nullptr;
 #else
     if (FastllmCudaRuntimeArch() < 70) return nullptr;
+    if (w.dataType == NVFP4_BLOCK_16_E4M3_PACKED && w.dims.size() == 2 &&
+        w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0 &&
+        PrepareOutput(scratch, FLOAT16, w.dims, device)) {
+        ::FastllmCudaNVFP4Block16E4M3PackedToHalf(
+            static_cast<const uint8_t *>(w.cudaData), scratch.cudaData,
+            w.dims[0], w.dims[1]);
+        checkCudaErrors("HC NVFP4 prefill weights", cudaGetLastError());
+        return &scratch;
+    }
     if (w.dataType == FP8_E4M3_BLOCK_128 && w.dims.size() == 2 &&
         w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0 &&
         PrepareOutput(scratch, FLOAT16, w.dims, device)) {

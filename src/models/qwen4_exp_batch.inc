@@ -1331,7 +1331,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
         if (headInput.dataType == FLOAT32 &&
             (weight["lm_head.weight"].dataType == FLOAT16 ||
-             weight["lm_head.weight"].dataType == FP8_E4M3_BLOCK_128)) {
+             weight["lm_head.weight"].dataType == FP8_E4M3_BLOCK_128 ||
+             weight["lm_head.weight"].dataType == NVFP4_BLOCK_16_E4M3_PACKED)) {
             Linear(headInput, weight["lm_head.weight"], Data(), output);
         } else {
             Data projected;
