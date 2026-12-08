@@ -2621,13 +2621,15 @@ bool LaunchRegisteredCustomAr(CustomArState &state, CustomArPointers rankData,
             return !(e && e[0] == '1');
         }();
         if (allowPush16B) {
-            FastllmCustomPush16BFp16Kernel4<<<4, 256, 0, cudaStreamPerThread>>>(
+            const int packedCount = count / 8;
+            const int pushGrid = std::max(1, std::min(4, (packedCount + 255) / 256));
+            FastllmCustomPush16BFp16Kernel4<<<pushGrid, 256, 0, cudaStreamPerThread>>>(
                 reinterpret_cast<const half *>(data),
                 reinterpret_cast<half *>(dest),
                 state.push16BPtrs.buf[rank],
                 state.push16BFlags,
                 state.push16BFlags.flag[rank],
-                count / 8, rank, state.push16BPtrs);
+                packedCount, rank, state.push16BPtrs);
             if (cudaGetLastError() != cudaSuccess) {
                 FastllmCudaSetThreadError();
                 return false;
@@ -4595,13 +4597,15 @@ bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count,
         }
     }
     if (rank < 0) return false;
-    FastllmCustomPush16BFp16Kernel4<<<4, 256, 0, cudaStreamPerThread>>>(
+    const int packedCount = count / 8;
+    const int pushGrid = std::max(1, std::min(4, (packedCount + 255) / 256));
+    FastllmCustomPush16BFp16Kernel4<<<pushGrid, 256, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const half *>(data),
         reinterpret_cast<half *>(dest),
         state.push16BPtrs.buf[rank],
         state.push16BFlags,
         state.push16BFlags.flag[rank],
-        count / 8, rank, state.push16BPtrs);
+        packedCount, rank, state.push16BPtrs);
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

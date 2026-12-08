@@ -10632,28 +10632,58 @@ namespace fastllm {
                         rank, devs, block.cudaData, spHcRows, 0, subRows, width, 0,
                         barrierFn, barrierCtx), "Qwen4 SP-HC RS sub0 failed.");
                 }
-                for (int s = 0; s < numSubs; ++s) {
-                    const int sl = s & 1;
-                    if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, sl);
-                    if (s > 0) {
-                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
-                            rank, devs, mixedOut.cudaData, spHcRows, (s - 1) * subRows, subRows, width, (s - 1) & 1, useInt8Ag),
-                            "Qwen4 SP-HC AG finish failed.");
-                        if (needRs && s + 1 < numSubs) barrierFn(barrierCtx);
-                    }
-                    if (needRs && s + 1 < numSubs) {
+                if (numSubs == 2) {
+                    if (needRs) {
+                        FastllmCudaQwen4Tp4P2PArWaitTile(rank, 0);
                         AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                            rank, devs, block.cudaData, spHcRows, (s + 1) * subRows, subRows, width, (s + 1) & 1,
-                            barrierFn, barrierCtx), "Qwen4 SP-HC RS next failed.");
+                            rank, devs, block.cudaData, spHcRows, subRows, subRows, width, 1,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC RS sub1 failed.");
                     }
-                    runSubHc(s * subRows, subRows);
+                    runSubHc(0, subRows);
                     AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
-                        rank, devs, mixedOut.cudaData, spHcRows, s * subRows, subRows, width, sl,
-                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG begin failed.");
+                        rank, devs, mixedOut.cudaData, spHcRows, 0, subRows, width, 0,
+                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG0 begin failed.");
+                    if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, 1);
+                    runSubHc(subRows, subRows);
+                    // Launch AG1 DMA before AG0 Dequant3 so AG0 Dequant3 overlaps AG1 P2P DMA (disjoint slots 0/1)!
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                        rank, devs, mixedOut.cudaData, spHcRows, subRows, subRows, width, 1,
+                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG1 begin failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, 0, subRows, width, 0, useInt8Ag),
+                        "Qwen4 SP-HC AG0 finish failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, subRows, subRows, width, 1, useInt8Ag),
+                        "Qwen4 SP-HC AG1 finish failed.");
+                } else {
+                    for (int s = 0; s < numSubs; ++s) {
+                        const int sl = s & 1;
+                        if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, sl);
+                        if (needRs && s == 0 && s + 1 < numSubs) {
+                            AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                                rank, devs, block.cudaData, spHcRows, subRows, subRows, width, 1,
+                                barrierFn, barrierCtx), "Qwen4 SP-HC RS sub1 failed.");
+                        }
+                        runSubHc(s * subRows, subRows);
+                        if (s > 0) {
+                            AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                                rank, devs, mixedOut.cudaData, spHcRows, (s - 1) * subRows, subRows, width, (s - 1) & 1, useInt8Ag),
+                                "Qwen4 SP-HC AG finish failed.");
+                            if (needRs && s + 1 < numSubs) {
+                                barrierFn(barrierCtx);
+                                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                                    rank, devs, block.cudaData, spHcRows, (s + 1) * subRows, subRows, width, (s + 1) & 1,
+                                    barrierFn, barrierCtx), "Qwen4 SP-HC RS next failed.");
+                            }
+                        }
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                            rank, devs, mixedOut.cudaData, spHcRows, s * subRows, subRows, width, sl,
+                            needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG begin failed.");
+                    }
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, (numSubs - 1) * subRows, subRows, width, (numSubs - 1) & 1, useInt8Ag),
+                        "Qwen4 SP-HC AG last finish failed.");
                 }
-                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
-                    rank, devs, mixedOut.cudaData, spHcRows, (numSubs - 1) * subRows, subRows, width, (numSubs - 1) & 1, useInt8Ag),
-                    "Qwen4 SP-HC AG last finish failed.");
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
             }

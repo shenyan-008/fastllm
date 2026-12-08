@@ -573,9 +573,9 @@ namespace {
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fl;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fk;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fw[4];
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> fw[4];
             #pragma unroll
-            for (int n = 0; n < 4; ++n) wmma::fill_fragment(fw[n], 0.0f);
+            for (int n = 0; n < 4; ++n) wmma::fill_fragment(fw[n], __float2half(0.0f));
             for (int d = 0; d < dMax; d += 16) {
                 wmma::load_matrix_sync(fl, &sh1.wy.l[wr * 16][d], 72);
                 #pragma unroll
@@ -586,7 +586,7 @@ namespace {
             }
             #pragma unroll
             for (int n = 0; n < 4; ++n)
-                layout.StoreHalf(fw[n], shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, 128);
+                wmma::store_matrix_sync(shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, fw[n], 128, wmma::mem_row_major);
         }
         __syncthreads();
         half *dstW = outW + chunkIdx * (64 * 128);
@@ -616,9 +616,9 @@ namespace {
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fl;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fv;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fu[4];
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> fu[4];
             #pragma unroll
-            for (int n = 0; n < 4; ++n) wmma::fill_fragment(fu[n], 0.0f);
+            for (int n = 0; n < 4; ++n) wmma::fill_fragment(fu[n], __float2half(0.0f));
             for (int d = 0; d < dMax; d += 16) {
                 wmma::load_matrix_sync(fl, &sh1.wy.l[wr * 16][d], 72);
                 #pragma unroll
@@ -629,7 +629,7 @@ namespace {
             }
             #pragma unroll
             for (int n = 0; n < 4; ++n)
-                layout.StoreHalf(fu[n], shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, 128);
+                wmma::store_matrix_sync(shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, fu[n], 128, wmma::mem_row_major);
         }
         __syncthreads();
         half *dstU = outU + chunkIdx * (64 * 128);
@@ -863,6 +863,7 @@ namespace {
         __shared__ __align__(32) half shV[64][16];         //  2,048 B
         __shared__ __align__(32) union {
             float tmp[64][20];                             //  5,120 B
+            half tmpH[64][24];                             //  3,072 B (M11C-1c: FP16 WMMA!)
             half m[64][64];                                //  8,192 B
         } shTmp;
         __shared__ float shExpG[64], shExpDecay[64];       //    512 B (total = 32,256 B <= 32 KiB)
@@ -897,22 +898,22 @@ namespace {
             {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
-                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
-                wmma::fill_fragment(fc, 0.0f);
+                wmma::fragment<wmma::accumulator, 16, 16, 16, half> fc;
+                wmma::fill_fragment(fc, __float2half(0.0f));
                 #pragma unroll
                 for (int d = 0; d < 128; d += 16) {
                     wmma::load_matrix_sync(fa, &shX[rBase][d], 136);
                     wmma::load_matrix_sync(fb, &shS[d][0], 16);
                     wmma::mma_sync(fc, fa, fb, fc);
                 }
-                wmma::store_matrix_sync(&shTmp.tmp[rBase][0], fc, 20, wmma::mem_row_major);
+                wmma::store_matrix_sync(&shTmp.tmpH[rBase][0], fc, 24, wmma::mem_row_major);
             }
             __syncthreads();
 
             const half *uPtr = inU + cid * (64 * 128) + vBase;
             #pragma unroll
             for (int r = r8Base; r < 64; r += 8) {
-                shV[r][c16] = __float2half_rn(__half2float(__ldg(&uPtr[r * 128 + c16])) - shTmp.tmp[r][c16]);
+                shV[r][c16] = __float2half_rn(__half2float(__ldg(&uPtr[r * 128 + c16])) - __half2float(shTmp.tmpH[r][c16]));
             }
             const half *qPtr = inQ + khCid * (64 * 128);
             #pragma unroll
@@ -939,8 +940,8 @@ namespace {
             {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
-                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
-                wmma::fill_fragment(fo, 0.0f);
+                wmma::fragment<wmma::accumulator, 16, 16, 16, half> fo;
+                wmma::fill_fragment(fo, __float2half(0.0f));
                 #pragma unroll
                 for (int d = 0; d < 128; d += 16) {
                     wmma::load_matrix_sync(fa, &shX[rBase][d], 136);
@@ -954,7 +955,7 @@ namespace {
                     wmma::mma_sync(fo, fa, fb, fo);
                 }
                 __syncthreads();
-                wmma::store_matrix_sync(&shTmp.tmp[rBase][0], fo, 20, wmma::mem_row_major);
+                wmma::store_matrix_sync(&shTmp.tmpH[rBase][0], fo, 24, wmma::mem_row_major);
             }
             const half *kPtr = inK + khCid * (64 * 128);
             #pragma unroll
@@ -973,29 +974,32 @@ namespace {
             #pragma unroll
             for (int r = r8Base; r < 64; r += 8) {
                 if (rowBase + r < (size_t)sequence) {
-                    const float val = shTmp.tmp[r][c16];
+                    const half valH = shTmp.tmpH[r][c16];
                     if constexpr (std::is_same_v<OutT, half>) {
-                        output[((rowBase + r) * valueHeads + head) * 128 + vBase + c16] = __float2half_rn(val);
+                        output[((rowBase + r) * valueHeads + head) * 128 + vBase + c16] = valH;
                     } else {
-                        output[((rowBase + r) * valueHeads + head) * 128 + vBase + c16] = val;
+                        output[((rowBase + r) * valueHeads + head) * 128 + vBase + c16] = __half2float(valH);
                     }
                 }
-            }
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                s0.x[e] *= decay;
-                s1.x[e] *= decay;
             }
             {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fk0, fk1;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fv;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, half> ds0, ds1;
+                wmma::fill_fragment(ds0, __float2half(0.0f));
+                wmma::fill_fragment(ds1, __float2half(0.0f));
                 #pragma unroll
                 for (int ks = 0; ks < 64; ks += 16) {
                     wmma::load_matrix_sync(fk0, &shX[ks][mBase], 136);
                     wmma::load_matrix_sync(fk1, &shX[ks][mBase + 16], 136);
                     wmma::load_matrix_sync(fv, &shV[ks][0], 16);
-                    wmma::mma_sync(s0, fk0, fv, s0);
-                    wmma::mma_sync(s1, fk1, fv, s1);
+                    wmma::mma_sync(ds0, fk0, fv, ds0);
+                    wmma::mma_sync(ds1, fk1, fv, ds1);
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    s0.x[e] = fmaf(s0.x[e], decay, __half2float(ds0.x[e]));
+                    s1.x[e] = fmaf(s1.x[e], decay, __half2float(ds1.x[e]));
                 }
             }
             __syncthreads();

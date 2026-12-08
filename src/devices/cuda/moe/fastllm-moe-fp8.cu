@@ -8264,7 +8264,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
 }
 
 template <int SharedMode> // 0=none, 1=FP16 shared, 2=FP32 shared
-__global__ void Sm75MoeReduce8AddSharedKernel(
+__global__ __launch_bounds__(256, 4) void Sm75MoeReduce8AddSharedKernel(
         const half * __restrict__ sortedOut, // [totalTasks, 256]
         const int32_t * __restrict__ invSortedTasks,
         const void * __restrict__ sharedPtr,
@@ -8276,29 +8276,38 @@ __global__ void Sm75MoeReduce8AddSharedKernel(
         const int c8 = (idx & 31) << 3;
         float acc[8] = {};
         const int32_t *invRow = invSortedTasks + size_t(tok) * topk;
-        for (int k = 0; k < topk; ++k) {
-            const int sIdx = invRow[k];
-            if (sIdx >= 0) {
-                uint4 v = Sm75LdCsU4(sortedOut + size_t(sIdx) * 256 + c8);
-                const half2 *h = reinterpret_cast<const half2 *>(&v);
+        auto addVec = [&](uint4 v) {
+            const half2 *h = reinterpret_cast<const half2 *>(&v);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 f = __half22float2(h[j]);
-                    acc[2 * j] += f.x;
-                    acc[2 * j + 1] += f.y;
-                }
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h[j]);
+                acc[2 * j] += f.x;
+                acc[2 * j + 1] += f.y;
+            }
+        };
+        if (topk == 8) {
+            const int4 id0 = __ldg(reinterpret_cast<const int4 *>(invRow));
+            const int4 id1 = __ldg(reinterpret_cast<const int4 *>(invRow + 4));
+            const int ids[8] = {id0.x, id0.y, id0.z, id0.w, id1.x, id1.y, id1.z, id1.w};
+            uint4 v0 = (ids[0] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[0]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v1 = (ids[1] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[1]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v2 = (ids[2] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[2]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v3 = (ids[3] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[3]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            addVec(v0); addVec(v1); addVec(v2); addVec(v3);
+            uint4 v4 = (ids[4] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[4]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v5 = (ids[5] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[5]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v6 = (ids[6] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[6]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            uint4 v7 = (ids[7] >= 0) ? Sm75LdCsU4(sortedOut + size_t(ids[7]) * 256 + c8) : make_uint4(0, 0, 0, 0);
+            addVec(v4); addVec(v5); addVec(v6); addVec(v7);
+        } else {
+            for (int k = 0; k < topk; ++k) {
+                const int sIdx = invRow[k];
+                if (sIdx >= 0) addVec(Sm75LdCsU4(sortedOut + size_t(sIdx) * 256 + c8));
             }
         }
         const size_t outOff = size_t(tok) * hidden + colBase + c8;
         if constexpr (SharedMode == 1) {
-            uint4 sv = *reinterpret_cast<const uint4 *>(reinterpret_cast<const half *>(sharedPtr) + outOff);
-            const half2 *sh = reinterpret_cast<const half2 *>(&sv);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 f = __half22float2(sh[j]);
-                acc[2 * j] += f.x;
-                acc[2 * j + 1] += f.y;
-            }
+            addVec(__ldg(reinterpret_cast<const uint4 *>(reinterpret_cast<const half *>(sharedPtr) + outOff)));
         } else if constexpr (SharedMode == 2) {
             const float *sf = reinterpret_cast<const float *>(sharedPtr) + outOff;
 #pragma unroll

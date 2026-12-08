@@ -1277,7 +1277,7 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
         half kv[16][264];                              //  8,448 B
         float outStage[16][64];                        //  4,096 B
     } shBuf;
-    __shared__ __align__(32) float shQkPart[4][16][16];//  4,096 B
+    __shared__ __align__(32) half shQkPart[4][16][16]; //  2,048 B (M11C-1c: FP16 WMMA!)
     __shared__ __align__(32) half shP[16][16];         //    512 B
     __shared__ float shAlpha[16];                      //     64 B (reused for shRowSum in epilogue)
     __shared__ uint64_t shPageBaseK[4];                //     32 B
@@ -1328,7 +1328,8 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
                            : address.Offset(true, kvHead, shTok[r], valueStride);
     };
 
-    // Load Q[16, 256] once into shQ[q*4 + h][col].
+    // Load Q[16, 256] once into shQ[q*4 + h][col], pre-scaled by scale so QK FP16 WMMA stays in [-20, 20].
+    const half2 hScale = __float2half2_rn(scale);
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const int i = tid + s * 128;      // 0..511
@@ -1336,11 +1337,16 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
         const int c = (i & 31) << 3;      // 0, 8, ..., 248
         const int q = r >> 2;             // 0..3
         const int h = r & 3;              // 0..3
-        *reinterpret_cast<uint4 *>(&shQ[r][c]) =
-            (q < activeQ)
+        union { uint4 u4; half2 h2[4]; } qv;
+        qv.u4 = (q < activeQ)
                 ? *reinterpret_cast<const uint4 *>(
                       query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c)
                 : make_uint4(0, 0, 0, 0);
+        qv.h2[0] = __hmul2(qv.h2[0], hScale);
+        qv.h2[1] = __hmul2(qv.h2[1], hScale);
+        qv.h2[2] = __hmul2(qv.h2[2], hScale);
+        qv.h2[3] = __hmul2(qv.h2[3], hScale);
+        *reinterpret_cast<uint4 *>(&shQ[r][c]) = qv.u4;
     }
 
     auto loadTileMeta = [&](int pBase) {
@@ -1411,12 +1417,12 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR3][kvC]) = kReg3;
         __syncthreads();
 
-        // QK WMMA: 4 warps split K=256 into 4x64 (4 WMMAs per warp).
+        // QK WMMA: 4 warps split K=256 into 4x64 (full-rate 130 TFLOP/s SM75 FP16 accum!).
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> qc;
-            wmma::fill_fragment(qc, 0.0f);
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> qc;
+            wmma::fill_fragment(qc, __float2half(0.0f));
             const int kBase = warp * 64;
             #pragma unroll
             for (int d = 0; d < 64; d += 16) {
@@ -1446,10 +1452,10 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
             shP[rA][myCol16] = __float2half_rn(0.0f);
             shP[rB][myCol16] = __float2half_rn(0.0f);
         } else {
-            const float s0 = active ? ((shQkPart[0][rA][myCol16] + shQkPart[1][rA][myCol16] +
-                                        shQkPart[2][rA][myCol16] + shQkPart[3][rA][myCol16]) * scaleLog2) : -1.0e38f;
-            const float s1 = active ? ((shQkPart[0][rB][myCol16] + shQkPart[1][rB][myCol16] +
-                                        shQkPart[2][rB][myCol16] + shQkPart[3][rB][myCol16]) * scaleLog2) : -1.0e38f;
+            const float s0 = active ? ((__half2float(shQkPart[0][rA][myCol16]) + __half2float(shQkPart[1][rA][myCol16]) +
+                                        __half2float(shQkPart[2][rA][myCol16]) + __half2float(shQkPart[3][rA][myCol16])) * LOG2E) : -1.0e38f;
+            const float s1 = active ? ((__half2float(shQkPart[0][rB][myCol16]) + __half2float(shQkPart[1][rB][myCol16]) +
+                                        __half2float(shQkPart[2][rB][myCol16]) + __half2float(shQkPart[3][rB][myCol16])) * LOG2E) : -1.0e38f;
             float tMax0 = s0, tMax1 = s1;
             #pragma unroll
             for (int d = 8; d > 0; d >>= 1) {
@@ -1495,20 +1501,28 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
             if (km3) kRaw3 = loadRawKV(key, offKFor(kvR3) + kvC);
         }
 
-        // PV WMMA: 4 warps split D=256 into 4x64 (4 WMMAs per warp).
+        // PV WMMA: 4 warps split D=256 into 4x64 (full-rate 130 TFLOP/s FP16 tile MMA -> FP32 online accO!).
         {
             const float a0 = shAlpha[accR0];
             const float a1 = shAlpha[accR1];
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> pv;
             wmma::load_matrix_sync(pa, &shP[0][0], 16);
             const int dBase = warp * 64;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                accO[j].x[0] *= a0; accO[j].x[1] *= a0; accO[j].x[4] *= a0; accO[j].x[5] *= a0;
-                accO[j].x[2] *= a1; accO[j].x[3] *= a1; accO[j].x[6] *= a1; accO[j].x[7] *= a1;
+                wmma::fill_fragment(pv, __float2half(0.0f));
                 wmma::load_matrix_sync(vb, &shBuf.kv[0][dBase + j * 16], 264);
-                wmma::mma_sync(accO[j], pa, vb, accO[j]);
+                wmma::mma_sync(pv, pa, vb, pv);
+                accO[j].x[0] = fmaf(accO[j].x[0], a0, __half2float(pv.x[0]));
+                accO[j].x[1] = fmaf(accO[j].x[1], a0, __half2float(pv.x[1]));
+                accO[j].x[4] = fmaf(accO[j].x[4], a0, __half2float(pv.x[4]));
+                accO[j].x[5] = fmaf(accO[j].x[5], a0, __half2float(pv.x[5]));
+                accO[j].x[2] = fmaf(accO[j].x[2], a1, __half2float(pv.x[2]));
+                accO[j].x[3] = fmaf(accO[j].x[3], a1, __half2float(pv.x[3]));
+                accO[j].x[6] = fmaf(accO[j].x[6], a1, __half2float(pv.x[6]));
+                accO[j].x[7] = fmaf(accO[j].x[7], a1, __half2float(pv.x[7]));
             }
         }
         if (nextPBase < numActivePages) {
@@ -1581,7 +1595,7 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
     __shared__ __align__(32) half shQ[2][16][264];        // 16,896 B
     __shared__ __align__(32) union {
         half kv[16][264];                                 //  8,448 B
-        float qkPart[2][4][16][16];                       //  8,192 B
+        half qkPart[2][4][16][16];                        //  4,096 B (M11C-1c: FP16 WMMA!)
         float outStage[2][16][64];                        //  8,192 B
     } shBuf;
     __shared__ __align__(32) half shP[2][16][16];         //  1,024 B
@@ -1634,7 +1648,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
                            : address.Offset(true, kvHead, shTok[r], valueStride);
     };
 
-    // Load Q[2][16][256] once into shQ[hg][q*4 + h4][col].
+    // Load Q[2][16][256] once into shQ[hg][q*4 + h4][col], pre-scaled by scale for FP16 WMMA.
+    const half2 hScale = __float2half2_rn(scale);
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const int i = tid + s * 256;      // 0..1023
@@ -1644,11 +1659,16 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
         const int r = row32 & 15;         // 0..15
         const int q = r >> 2;             // 0..3
         const int h = qHg * 4 + (r & 3);  // 0..7
-        *reinterpret_cast<uint4 *>(&shQ[qHg][r][c]) =
-            (q < activeQ)
+        union { uint4 u4; half2 h2[4]; } qv;
+        qv.u4 = (q < activeQ)
                 ? *reinterpret_cast<const uint4 *>(
                       query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c)
                 : make_uint4(0, 0, 0, 0);
+        qv.h2[0] = __hmul2(qv.h2[0], hScale);
+        qv.h2[1] = __hmul2(qv.h2[1], hScale);
+        qv.h2[2] = __hmul2(qv.h2[2], hScale);
+        qv.h2[3] = __hmul2(qv.h2[3], hScale);
+        *reinterpret_cast<uint4 *>(&shQ[qHg][r][c]) = qv.u4;
     }
 
     auto loadTileMeta = [&](int pBase) {
@@ -1714,9 +1734,9 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = kReg1;
         __syncthreads();
 
-        // QK WMMA: 2 head-groups x 4 warps each split K=256 into 4x64, sharing shBuf.kv!
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> qc;
-        wmma::fill_fragment(qc, 0.0f);
+        // QK WMMA: 2 head-groups x 4 warps each split K=256 into 4x64 (full-rate 130 TFLOP/s FP16 accum!).
+        wmma::fragment<wmma::accumulator, 16, 16, 16, half> qc;
+        wmma::fill_fragment(qc, __float2half(0.0f));
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
@@ -1749,10 +1769,10 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
             shP[hg][rA][myCol16] = __float2half_rn(0.0f);
             shP[hg][rB][myCol16] = __float2half_rn(0.0f);
         } else {
-            const float s0 = active ? ((shBuf.qkPart[hg][0][rA][myCol16] + shBuf.qkPart[hg][1][rA][myCol16] +
-                                        shBuf.qkPart[hg][2][rA][myCol16] + shBuf.qkPart[hg][3][rA][myCol16]) * scaleLog2) : -1.0e38f;
-            const float s1 = active ? ((shBuf.qkPart[hg][0][rB][myCol16] + shBuf.qkPart[hg][1][rB][myCol16] +
-                                        shBuf.qkPart[hg][2][rB][myCol16] + shBuf.qkPart[hg][3][rB][myCol16]) * scaleLog2) : -1.0e38f;
+            const float s0 = active ? ((__half2float(shBuf.qkPart[hg][0][rA][myCol16]) + __half2float(shBuf.qkPart[hg][1][rA][myCol16]) +
+                                        __half2float(shBuf.qkPart[hg][2][rA][myCol16]) + __half2float(shBuf.qkPart[hg][3][rA][myCol16])) * LOG2E) : -1.0e38f;
+            const float s1 = active ? ((__half2float(shBuf.qkPart[hg][0][rB][myCol16]) + __half2float(shBuf.qkPart[hg][1][rB][myCol16]) +
+                                        __half2float(shBuf.qkPart[hg][2][rB][myCol16]) + __half2float(shBuf.qkPart[hg][3][rB][myCol16])) * LOG2E) : -1.0e38f;
             float tMax0 = s0, tMax1 = s1;
             #pragma unroll
             for (int d = 8; d > 0; d >>= 1) {
@@ -1798,20 +1818,28 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
             if (km1) kRaw1 = loadRawKV(key, offKFor(kvR1) + kvC);
         }
 
-        // PV WMMA: 2 head-groups x 4 warps split D=256 into 4x64, sharing shBuf.kv!
+        // PV WMMA: 2 head-groups x 4 warps split D=256 into 4x64 (full-rate 130 TFLOP/s FP16 tile MMA -> FP32 accO!).
         {
             const float a0 = shAlpha[hg][accR0];
             const float a1 = shAlpha[hg][accR1];
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> pv;
             wmma::load_matrix_sync(pa, &shP[hg][0][0], 16);
             const int dBase = subW * 64;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                accO[j].x[0] *= a0; accO[j].x[1] *= a0; accO[j].x[4] *= a0; accO[j].x[5] *= a0;
-                accO[j].x[2] *= a1; accO[j].x[3] *= a1; accO[j].x[6] *= a1; accO[j].x[7] *= a1;
+                wmma::fill_fragment(pv, __float2half(0.0f));
                 wmma::load_matrix_sync(vb, &shBuf.kv[0][dBase + j * 16], 264);
-                wmma::mma_sync(accO[j], pa, vb, accO[j]);
+                wmma::mma_sync(pv, pa, vb, pv);
+                accO[j].x[0] = fmaf(accO[j].x[0], a0, __half2float(pv.x[0]));
+                accO[j].x[1] = fmaf(accO[j].x[1], a0, __half2float(pv.x[1]));
+                accO[j].x[4] = fmaf(accO[j].x[4], a0, __half2float(pv.x[4]));
+                accO[j].x[5] = fmaf(accO[j].x[5], a0, __half2float(pv.x[5]));
+                accO[j].x[2] = fmaf(accO[j].x[2], a1, __half2float(pv.x[2]));
+                accO[j].x[3] = fmaf(accO[j].x[3], a1, __half2float(pv.x[3]));
+                accO[j].x[6] = fmaf(accO[j].x[6], a1, __half2float(pv.x[6]));
+                accO[j].x[7] = fmaf(accO[j].x[7], a1, __half2float(pv.x[7]));
             }
         }
         if (nextPBase < numActivePages) {
