@@ -6262,21 +6262,24 @@ static void FastllmCudaPrintPoolSummaryOnFailureLocked(int id, size_t requestSiz
                                                      std::vector<CudaMemoryBuffer> *smallBuffersPtr) {
     static std::atomic<int> printed{0};
     if (printed.fetch_add(1, std::memory_order_relaxed) >= 8) return;
-    size_t bigBusy = 0, bigFree = 0, bigFreeMax = 0, smallBusy = 0, smallFree = 0;
-    int bigBusyN = 0, bigFreeN = 0;
+    size_t bigBusy = 0, bigFree = 0, bigFreeMax = 0, bigFreePinned = 0, smallBusy = 0, smallFree = 0;
+    int bigBusyN = 0, bigFreeN = 0, bigFreePinnedN = 0;
     if (bigBuffersPtr != nullptr) {
         for (auto &b : *bigBuffersPtr) {
             if (b.busy) { bigBusy += b.size; bigBusyN++; }
-            else { bigFree += b.size; bigFreeN++; bigFreeMax = std::max(bigFreeMax, b.size); }
+            else {
+                bigFree += b.size; bigFreeN++; bigFreeMax = std::max(bigFreeMax, b.size);
+                if (b.graphPins > 0) { bigFreePinned += b.size; bigFreePinnedN++; }
+            }
         }
     }
     if (smallBuffersPtr != nullptr) {
         for (auto &b : *smallBuffersPtr) (b.busy ? smallBusy : smallFree) += b.size;
     }
-    printf("[CUDA-POOL-OOM] device %d request %.2f MB: big busy %.2f MB (%d) free %.2f MB (%d, largest %.2f MB), "
+    printf("[CUDA-POOL-OOM] device %d request %.2f MB: big busy %.2f MB (%d) free %.2f MB (%d, pinned %.2f MB/%d, largest %.2f MB), "
            "small busy %.2f MB free %.2f MB.\n",
            id, requestSize / 1048576.0, bigBusy / 1048576.0, bigBusyN, bigFree / 1048576.0, bigFreeN,
-           bigFreeMax / 1048576.0, smallBusy / 1048576.0, smallFree / 1048576.0);
+           bigFreePinned / 1048576.0, bigFreePinnedN, bigFreeMax / 1048576.0, smallBusy / 1048576.0, smallFree / 1048576.0);
     if (FastllmCudaPoolTraceEnabled()) {
         struct Group { size_t bytes = 0; int count = 0; std::set<int> tids; FastllmCudaPoolTraceSite site; const char *kind = ""; };
         std::map<std::string, Group> groups;
@@ -6463,6 +6466,38 @@ bool FastllmCudaGraphMemoryPoolActive() {
 
 bool FastllmCudaGraphMemoryPoolBegin() {
     FastllmCudaClearGraphError();
+    // M12C-8e: Reclaim oversized (>=24 MiB) unpinned idle prefill bigBuffers BEFORE
+    // entering graph capture so capturePoolOnly can NEVER permanently pin 32-64 MiB
+    // prefill blocks for tiny 1-4 MiB decode graph tensors!
+    if (!FastllmCudaGraphIsCapturingFast()) {
+        const int prevDev = FastllmCudaGetDevice();
+        for (auto &view : FastllmSnapshotCudaMemPoolViews()) {
+            if (FastllmCudaPoolFrozen(view.device)) continue;
+            std::lock_guard<std::mutex> lock(*view.lock);
+            auto &bigBuffers = *view.bigBuffers;
+            std::vector<CudaMemoryBuffer> kept;
+            kept.reserve(bigBuffers.size());
+            bool switched = false;
+            for (auto &buf : bigBuffers) {
+                if (!buf.busy && buf.graphPins == 0 && buf.size >= (24ULL << 20) &&
+                    FastllmCudaBufferReadyForReuseLocked(buf, false, true) &&
+                    !FastllmCudaGraphPoolPointerProtectedLocked(buf.data)) {
+                    if (!switched) {
+                        cudaSetDevice(view.device);
+                        switched = true;
+                    }
+                    FastllmCudaDestroyReuseEventLocked(buf);
+                    FastllmCudaCheckedFree(buf.data);
+                } else {
+                    kept.push_back(buf);
+                }
+            }
+            if (kept.size() != bigBuffers.size()) {
+                bigBuffers.swap(kept);
+            }
+        }
+        if (prevDev >= 0) cudaSetDevice(prevDev);
+    }
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) !=
             FASTLLM_CUDA_GRAPH_POOL_IDLE) {
@@ -6694,15 +6729,21 @@ static void *FastllmCudaMallocImpl(
     const bool frozen = FastllmCudaPoolFrozen(id);
     const bool sharingScratch = fastllmCudaGraphScratchGroup &&
         (capturePoolOnly || fastllmCudaGraphWorkspaceReserving);
-    const bool useAnyFittingPooledBuffer = capturePoolOnly || sharingScratch || frozen;
+    // M12C-8e: Never match oversized unpinned prefill buffers (>2x size) during
+    // pre-capture graph workspace reservation (sharingScratch && !capturePoolOnly),
+    // otherwise a 2 MiB decode graph tensor permanently pins 64 MiB prefill buffers!
+    const bool useAnyFittingPooledBuffer = capturePoolOnly || frozen;
     std::lock_guard<std::mutex> lock(*view.lock);
 retryPoolAllocation:
     if (size > 1024 * 1024) {
         auto &bigBuffers = *view.bigBuffers;
         int selId = -1;
         for (int i = 0; i < bigBuffers.size(); i++) {
+            const bool sizeFits = (sharingScratch && !capturePoolOnly && bigBuffers[i].graphPins == 0)
+                ? (bigBuffers[i].size >= size && bigBuffers[i].size <= size * 2)
+                : FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size);
             if (!bigBuffers[i].busy &&
-                FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size) &&
+                sizeFits &&
                 FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
                 FastllmCudaGraphPoolPointerReusableLocked(
                     bigBuffers[i].data, captureIdentity) &&
