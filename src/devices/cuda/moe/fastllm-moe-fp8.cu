@@ -6862,21 +6862,30 @@ __global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWar
     const uint8_t *wUp   = weights[expert] + static_cast<size_t>(p + k) * 2048;
     float gAcc = 0.0f, uAcc = 0.0f;
 
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
+    };
     auto accumBlock = [&](uint2 gb, uint2 ub, int off, float sg, float su) {
         const float4 a0 = __ldg(reinterpret_cast<const float4 *>(inRow + off));
         const float4 a1 = __ldg(reinterpret_cast<const float4 *>(inRow + off + 4));
-        const float2 g0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x & 0xFFFFu)));
-        const float2 g1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x >> 16)));
-        const float2 g2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.y & 0xFFFFu)));
-        const float2 g3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.y >> 16)));
-        const float2 u0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.x & 0xFFFFu)));
-        const float2 u1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.x >> 16)));
-        const float2 u2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y & 0xFFFFu)));
-        const float2 u3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y >> 16)));
-        gAcc = fmaf((fmaf(a0.x, g0.x, fmaf(a0.y, g0.y, fmaf(a0.z, g1.x, a0.w * g1.y))) +
-                     fmaf(a1.x, g2.x, fmaf(a1.y, g2.y, fmaf(a1.z, g3.x, a1.w * g3.y)))), sg, gAcc);
-        uAcc = fmaf((fmaf(a0.x, u0.x, fmaf(a0.y, u0.y, fmaf(a0.z, u1.x, a0.w * u1.y))) +
-                     fmaf(a1.x, u2.x, fmaf(a1.y, u2.y, fmaf(a1.z, u3.x, a1.w * u3.y)))), su, uAcc);
+        const half2 h0 = __floats2half2_rn(a0.x, a0.y);
+        const half2 h1 = __floats2half2_rn(a0.z, a0.w);
+        const half2 h2 = __floats2half2_rn(a1.x, a1.y);
+        const half2 h3 = __floats2half2_rn(a1.z, a1.w);
+        half2 gs = __hmul2(fp8H2(gb.x, 0), h0);
+        gs = __hfma2(fp8H2(gb.x, 1), h1, gs);
+        gs = __hfma2(fp8H2(gb.y, 0), h2, gs);
+        gs = __hfma2(fp8H2(gb.y, 1), h3, gs);
+        half2 us = __hmul2(fp8H2(ub.x, 0), h0);
+        us = __hfma2(fp8H2(ub.x, 1), h1, us);
+        us = __hfma2(fp8H2(ub.y, 0), h2, us);
+        us = __hfma2(fp8H2(ub.y, 1), h3, us);
+        const float2 gf = __half22float2(gs);
+        const float2 uf = __half22float2(us);
+        gAcc = fmaf(gf.x + gf.y, sg, gAcc);
+        uAcc = fmaf(uf.x + uf.y, su, uAcc);
     };
 
 #pragma unroll 2
@@ -6898,7 +6907,7 @@ __global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWar
     if (hl == 0) {
         const float gate = gAcc * 256.0f;
         const float up   = uAcc * 256.0f;
-        C[static_cast<size_t>(task) * k + p] = (gate / (1.0f + expf(-gate))) * up;
+        C[static_cast<size_t>(task) * k + p] = (gate / (1.0f + __expf(-gate))) * up;
     }
 }
 
@@ -7147,18 +7156,23 @@ __global__ __launch_bounds__(128, 8) void FastllmSm75SmallBatchTop8DownReduceAdd
     };
     const uint2 wb0 = ldW(0), wb1 = ldW(1), wb2 = ldW(2), wb3 = ldW(3);
     const uint2 wb4 = ldW(4), wb5 = ldW(5), wb6 = ldW(6), wb7 = ldW(7);
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
+    };
     const float *aBase = A + static_cast<size_t>(taskBase) * 128 + off;
     auto dot8 = [&](uint2 wb, int s) -> float {
         if (!sW[s]) return 0.0f;
         const float *ap = aBase + s * 128;
         const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
         const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-        const float2 w0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.x & 0xFFFFu)));
-        const float2 w1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.x >> 16)));
-        const float2 w2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.y & 0xFFFFu)));
-        const float2 w3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.y >> 16)));
-        return ((a0.x * w0.x + a0.y * w0.y + a0.z * w1.x + a0.w * w1.y) +
-                (a1.x * w2.x + a1.y * w2.y + a1.z * w3.x + a1.w * w3.y)) * sSc[s];
+        half2 acc2 = __hmul2(fp8H2(wb.x, 0), __floats2half2_rn(a0.x, a0.y));
+        acc2 = __hfma2(fp8H2(wb.x, 1), __floats2half2_rn(a0.z, a0.w), acc2);
+        acc2 = __hfma2(fp8H2(wb.y, 0), __floats2half2_rn(a1.x, a1.y), acc2);
+        acc2 = __hfma2(fp8H2(wb.y, 1), __floats2half2_rn(a1.z, a1.w), acc2);
+        const float2 sf = __half22float2(acc2);
+        return (sf.x + sf.y) * sSc[s];
     };
     float total = dot8(wb0, 0) + dot8(wb1, 1) + dot8(wb2, 2) + dot8(wb3, 3) +
                   dot8(wb4, 4) + dot8(wb5, 5) + dot8(wb6, 6) + dot8(wb7, 7);

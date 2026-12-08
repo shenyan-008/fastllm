@@ -442,13 +442,10 @@ namespace {
             const int numBlocks = columns >> 7;
             const int perRow = columns + numBlocks * (int)sizeof(float);
             const uint8_t *baseB = static_cast<const uint8_t *>(weightBase) + size_t(row) * perRow;
-            auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
-                const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
-                const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
-                const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
-                const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
-                lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
-                hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
+            auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+                const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+                const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+                return *reinterpret_cast<const half2 *>(&h);
             };
 #pragma unroll 2
             for (int blk = 0; blk < numBlocks; ++blk) {
@@ -457,21 +454,19 @@ namespace {
                 const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
                 const uint32_t bb0 = __ldg(wp);
                 const uint32_t bb1 = __ldg(wp + 1);
-                float2 f01, f23, f45, f67;
-                decode4(bb0, f01, f23);
-                decode4(bb1, f45, f67);
+                const half2 w0 = fp8H2(bb0, 0), w1 = fp8H2(bb0, 1);
+                const half2 w2 = fp8H2(bb1, 0), w3 = fp8H2(bb1, 1);
                 const int col = (blk << 7) + (hl << 3);
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
                     const uint4 av = __ldg(reinterpret_cast<const uint4 *>(input + size_t(r) * columns + col));
                     const half2 *ah = reinterpret_cast<const half2 *>(&av);
-                    const float2 a01 = __half22float2(ah[0]);
-                    const float2 a23 = __half22float2(ah[1]);
-                    const float2 a45 = __half22float2(ah[2]);
-                    const float2 a67 = __half22float2(ah[3]);
-                    const float d0 = fmaf(a01.x, f01.x, fmaf(a01.y, f01.y, fmaf(a23.x, f23.x, a23.y * f23.y)));
-                    const float d1 = fmaf(a45.x, f45.x, fmaf(a45.y, f45.y, fmaf(a67.x, f67.x, a67.y * f67.y)));
-                    acc[r] = fmaf(d0 + d1, blkScale, acc[r]);
+                    half2 s = __hmul2(w0, ah[0]);
+                    s = __hfma2(w1, ah[1], s);
+                    s = __hfma2(w2, ah[2], s);
+                    s = __hfma2(w3, ah[3], s);
+                    const float2 sf = __half22float2(s);
+                    acc[r] = fmaf(sf.x + sf.y, blkScale, acc[r]);
                 }
             }
 #pragma unroll
@@ -2397,8 +2392,8 @@ void FastllmSm75Router256GemvNoAtomic1Kernel(
     if (tid == 0) logits[e] = acc + sW0;
 }
 
-// M11C-1: Single-kernel fused n=1 SM75 Router256 GEMV (256 CTAs x 128T = 4 warps Split-K/expert = 18.3 warps/SM, 1 wave!) + last-CTA Top-8 Softmax
-__global__ __launch_bounds__(128, 8)
+// M12A: Single-kernel fused n=1 SM75 Router256 GEMV (256 CTAs x 32T = 1 warp/expert, 0 SMEM/barriers on 255 CTAs!) + last-CTA Top-8 Softmax.
+__global__ __launch_bounds__(32, 16)
 void FastllmSm75Router256GemvFused1Kernel(
         const float * __restrict__ input,
         const half * __restrict__ weight,
@@ -2407,40 +2402,34 @@ void FastllmSm75Router256GemvFused1Kernel(
         int32_t * __restrict__ outIndex,
         float * __restrict__ outScore,
         int m, float routeScale) {
-    __shared__ float sWarpSums[4];
-    __shared__ int sIsLast;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int lane = threadIdx.x;
     const int e = blockIdx.x;
     const half *wPtr = weight + size_t(e) * m;
     float acc = 0.0f;
 #pragma unroll 2
-    for (int col = tid * 8; col < m; col += 128 * 8) {
+    for (int col = lane * 8; col < m; col += 32 * 8) {
         const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wPtr + col));
         const half2 *h = reinterpret_cast<const half2 *>(&wv);
+        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(input + col));
+        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(input + col + 4));
         const float2 f0 = __half22float2(h[0]);
         const float2 f1 = __half22float2(h[1]);
         const float2 f2 = __half22float2(h[2]);
         const float2 f3 = __half22float2(h[3]);
-        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(input + col));
-        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(input + col + 4));
         acc = fmaf(a0.x, f0.x, fmaf(a0.y, f0.y, fmaf(a0.z, f1.x, fmaf(a0.w, f1.y, acc))));
         acc = fmaf(a1.x, f2.x, fmaf(a1.y, f2.y, fmaf(a1.z, f3.x, fmaf(a1.w, f3.y, acc))));
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, d);
-    if (lane == 0) sWarpSums[warp] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        logits[e] = (sWarpSums[0] + sWarpSums[1]) + (sWarpSums[2] + sWarpSums[3]);
+    int isLast = 0;
+    if (lane == 0) {
+        logits[e] = acc;
         __threadfence();
-        sIsLast = (atomicAdd(arriveCounter, 1) == 255) ? 1 : 0;
+        isLast = (atomicAdd(arriveCounter, 1) == 255) ? 1 : 0;
+        if (isLast) *arriveCounter = 0;
     }
-    __syncthreads();
-    if (!sIsLast) return;
-    if (tid == 0) *arriveCounter = 0;
-    if (warp != 0) return;
+    isLast = __shfl_sync(0xffffffffu, isLast, 0);
+    if (!isLast) return;
 
     constexpr int EXPERTS = 256;
     constexpr int TOPK = 8;
@@ -2485,7 +2474,7 @@ void FastllmSm75Router256GemvFused1Kernel(
         if (lane == step) { myTopVal = wV; myTopId = wI; }
     }
     const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
-    const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
+    const float value = (lane < TOPK && isfinite(myTopVal)) ? __expf(myTopVal - maxKey) : 0.0f;
     float sum = value;
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
@@ -2808,11 +2797,11 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         }
         const size_t sm75Smem = size_t(n) * m * sizeof(float);
         if (n == 1) {
-            FastllmSm75Router256GemvNoAtomic1Kernel<<<256, 64, 0, cudaStreamPerThread>>>(
+            FastllmSm75Router256GemvFused1Kernel<<<256, 32, 0, cudaStreamPerThread>>>(
                 static_cast<const float *>(input), static_cast<const half *>(weight),
-                sc.partials, m);
-            FastllmSm75Router256Top8ReduceKernel<<<1, 32, 0, cudaStreamPerThread>>>(
-                sc.partials, static_cast<int32_t *>(outIndex), static_cast<float *>(outScore), routeScale);
+                sc.partials, sc.counters,
+                static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
+                m, routeScale);
             return cudaGetLastError() == cudaSuccess;
         }
         FastllmSm75Router256GemvKernel<4><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
@@ -5224,6 +5213,12 @@ void FastllmSm75SharedGateUpSwigluSplitK2Fp8Kernel(
     float gAcc[ROWS], uAcc[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) { gAcc[r] = 0.0f; uAcc[r] = 0.0f; }
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
+    };
+#pragma unroll 2
     for (int blk = warp; blk < numBlocks; blk += 2) {
         const uint8_t *gBlk = wG + size_t(blk) * (128 + sizeof(float));
         const uint8_t *uBlk = wU + size_t(blk) * (128 + sizeof(float));
@@ -5231,26 +5226,18 @@ void FastllmSm75SharedGateUpSwigluSplitK2Fp8Kernel(
         const float uScale = __ldg(reinterpret_cast<const float *>(uBlk + 128));
         const uint32_t bg = __ldg(reinterpret_cast<const uint32_t *>(gBlk + (lane << 2)));
         const uint32_t bu = __ldg(reinterpret_cast<const uint32_t *>(uBlk + (lane << 2)));
-        const float2 g01 = __half22float2(make_half2(
-            __short_as_half((short)((((bg >> 0)  & 0x80) << 8) | (((bg >> 0)  & 0x7F) << 7))),
-            __short_as_half((short)((((bg >> 8)  & 0x80) << 8) | (((bg >> 8)  & 0x7F) << 7)))));
-        const float2 g23 = __half22float2(make_half2(
-            __short_as_half((short)((((bg >> 16) & 0x80) << 8) | (((bg >> 16) & 0x7F) << 7))),
-            __short_as_half((short)((((bg >> 24) & 0x80) << 8) | (((bg >> 24) & 0x7F) << 7)))));
-        const float2 u01 = __half22float2(make_half2(
-            __short_as_half((short)((((bu >> 0)  & 0x80) << 8) | (((bu >> 0)  & 0x7F) << 7))),
-            __short_as_half((short)((((bu >> 8)  & 0x80) << 8) | (((bu >> 8)  & 0x7F) << 7)))));
-        const float2 u23 = __half22float2(make_half2(
-            __short_as_half((short)((((bu >> 16) & 0x80) << 8) | (((bu >> 16) & 0x7F) << 7))),
-            __short_as_half((short)((((bu >> 24) & 0x80) << 8) | (((bu >> 24) & 0x7F) << 7)))));
+        const half2 g01 = fp8H2(bg, 0), g23 = fp8H2(bg, 1);
+        const half2 u01 = fp8H2(bu, 0), u23 = fp8H2(bu, 1);
         const int col = (blk << 7) + (lane << 2);
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
             const float4 a = __ldg(reinterpret_cast<const float4 *>(x + size_t(r) * hidden + col));
-            const float dg = fmaf(a.x, g01.x, fmaf(a.y, g01.y, fmaf(a.z, g23.x, a.w * g23.y)));
-            const float du = fmaf(a.x, u01.x, fmaf(a.y, u01.y, fmaf(a.z, u23.x, a.w * u23.y)));
-            gAcc[r] = fmaf(dg, gScale, gAcc[r]);
-            uAcc[r] = fmaf(du, uScale, uAcc[r]);
+            const half2 a0 = __floats2half2_rn(a.x, a.y), a1 = __floats2half2_rn(a.z, a.w);
+            const half2 gs = __hfma2(g23, a1, __hmul2(g01, a0));
+            const half2 us = __hfma2(u23, a1, __hmul2(u01, a0));
+            const float2 gf = __half22float2(gs), uf = __half22float2(us);
+            gAcc[r] = fmaf(gf.x + gf.y, gScale, gAcc[r]);
+            uAcc[r] = fmaf(uf.x + uf.y, uScale, uAcc[r]);
         }
     }
 #pragma unroll
@@ -5266,11 +5253,11 @@ void FastllmSm75SharedGateUpSwigluSplitK2Fp8Kernel(
     if (tid < ROWS) {
         const float g = (sG[0][tid] + sG[1][tid]) * 256.0f;
         const float u = (sU[0][tid] + sU[1][tid]) * 256.0f;
-        hiddenOut[size_t(tid) * inter + ch] = (g / (1.0f + expf(-g))) * u;
+        hiddenOut[size_t(tid) * inter + ch] = (g / (1.0f + __expf(-g))) * u;
     }
 }
 
-// M11B: FP8_E4M3_BLOCK_128 Shared Down+Sigmoid for inter=128 (exactly 1 FP8 block/row, 8 half-warps/CTA, STACK:0).
+// M12A: FP8_E4M3_BLOCK_128 Shared Down+Sigmoid with PRMT + half2 __hfma2 (inter=128, 8 half-warps/CTA, STACK:0).
 template <int ROWS>
 __global__ __launch_bounds__(128, 8)
 void FastllmSm75SharedDownSigmoidHalfWarp128Fp8Kernel(
@@ -5285,25 +5272,24 @@ void FastllmSm75SharedDownSigmoidHalfWarp128Fp8Kernel(
     const float blkScale = __ldg(reinterpret_cast<const float *>(blkData + 128)) * 256.0f;
     const uint32_t bb0 = __ldg(reinterpret_cast<const uint32_t *>(blkData + hl * 8));
     const uint32_t bb1 = __ldg(reinterpret_cast<const uint32_t *>(blkData + hl * 8 + 4));
-    const float2 w0 = __half22float2(make_half2(
-        __short_as_half((short)((((bb0 >> 0)  & 0x80) << 8) | (((bb0 >> 0)  & 0x7F) << 7))),
-        __short_as_half((short)((((bb0 >> 8)  & 0x80) << 8) | (((bb0 >> 8)  & 0x7F) << 7)))));
-    const float2 w1 = __half22float2(make_half2(
-        __short_as_half((short)((((bb0 >> 16) & 0x80) << 8) | (((bb0 >> 16) & 0x7F) << 7))),
-        __short_as_half((short)((((bb0 >> 24) & 0x80) << 8) | (((bb0 >> 24) & 0x7F) << 7)))));
-    const float2 w2 = __half22float2(make_half2(
-        __short_as_half((short)((((bb1 >> 0)  & 0x80) << 8) | (((bb1 >> 0)  & 0x7F) << 7))),
-        __short_as_half((short)((((bb1 >> 8)  & 0x80) << 8) | (((bb1 >> 8)  & 0x7F) << 7)))));
-    const float2 w3 = __half22float2(make_half2(
-        __short_as_half((short)((((bb1 >> 16) & 0x80) << 8) | (((bb1 >> 16) & 0x7F) << 7))),
-        __short_as_half((short)((((bb1 >> 24) & 0x80) << 8) | (((bb1 >> 24) & 0x7F) << 7)))));
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
+    };
+    const half2 w0 = fp8H2(bb0, 0), w1 = fp8H2(bb0, 1);
+    const half2 w2 = fp8H2(bb1, 0), w3 = fp8H2(bb1, 1);
     const int c = hl * 8;
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         const float4 a0 = __ldg(reinterpret_cast<const float4 *>(hIn + size_t(r) * 128 + c));
         const float4 a1 = __ldg(reinterpret_cast<const float4 *>(hIn + size_t(r) * 128 + c + 4));
-        float acc = fmaf(a0.x, w0.x, fmaf(a0.y, w0.y, fmaf(a0.z, w1.x, fmaf(a0.w, w1.y, 0.0f))));
-        acc = fmaf(a1.x, w2.x, fmaf(a1.y, w2.y, fmaf(a1.z, w3.x, fmaf(a1.w, w3.y, acc))));
+        half2 s = __hmul2(w0, __floats2half2_rn(a0.x, a0.y));
+        s = __hfma2(w1, __floats2half2_rn(a0.z, a0.w), s);
+        s = __hfma2(w2, __floats2half2_rn(a1.x, a1.y), s);
+        s = __hfma2(w3, __floats2half2_rn(a1.z, a1.w), s);
+        const float2 sf = __half22float2(s);
+        float acc = sf.x + sf.y;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
         if (hl == 0) out[size_t(r) * hidden + col] = (acc * blkScale) * __ldg(gateSig + r);
@@ -6378,66 +6364,45 @@ void FastllmSm75HyperMixFp8Block128Kernel(
     float s0[ROWS], s1[ROWS], s2[ROWS], s3[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) { s0[r] = 0.0f; s1[r] = 0.0f; s2[r] = 0.0f; s3[r] = 0.0f; }
-    auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
-        const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
-        const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
-        const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
-        const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
-        lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
-        hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
     };
-    auto dot8 = [&](uint32_t bLo, uint32_t bHi, const float4 &a0, const float4 &a1) -> float {
-        float2 f01, f23, f45, f67;
-        decode4(bLo, f01, f23);
-        decode4(bHi, f45, f67);
-        return fmaf(a0.x, f01.x, fmaf(a0.y, f01.y, fmaf(a0.z, f23.x, a0.w * f23.y))) +
-               fmaf(a1.x, f45.x, fmaf(a1.y, f45.y, fmaf(a1.z, f67.x, a1.w * f67.y)));
+    auto dot8H2 = [&](uint32_t bLo, uint32_t bHi, const half2 a[4]) -> float {
+        half2 s = __hmul2(fp8H2(bLo, 0), a[0]);
+        s = __hfma2(fp8H2(bLo, 1), a[1], s);
+        s = __hfma2(fp8H2(bHi, 0), a[2], s);
+        s = __hfma2(fp8H2(bHi, 1), a[3], s);
+        const float2 sf = __half22float2(s);
+        return sf.x + sf.y;
     };
     const int laneByteOff = hl << 3;
     if constexpr (ROWS == 1) {
         if (numBlocks == 2) {
             constexpr size_t BSTRIDE = 128 + sizeof(float);
             const float *lrRow = lowRank + size_t(rowBase) * rank;
-            // Issue all blk=0 and blk=1 loads upfront for full HBM latency hiding on SM75.
-            const float sc0_0 = __ldg(reinterpret_cast<const float *>(w0 + 128));
-            const float sc1_0 = __ldg(reinterpret_cast<const float *>(w1 + 128));
-            const float sc2_0 = __ldg(reinterpret_cast<const float *>(w2 + 128));
-            const float sc3_0 = __ldg(reinterpret_cast<const float *>(w3 + 128));
-            const uint32_t b0_0a = __ldg(reinterpret_cast<const uint32_t *>(w0 + laneByteOff));
-            const uint32_t b0_0b = __ldg(reinterpret_cast<const uint32_t *>(w0 + laneByteOff + 4));
-            const uint32_t b1_0a = __ldg(reinterpret_cast<const uint32_t *>(w1 + laneByteOff));
-            const uint32_t b1_0b = __ldg(reinterpret_cast<const uint32_t *>(w1 + laneByteOff + 4));
-            const uint32_t b2_0a = __ldg(reinterpret_cast<const uint32_t *>(w2 + laneByteOff));
-            const uint32_t b2_0b = __ldg(reinterpret_cast<const uint32_t *>(w2 + laneByteOff + 4));
-            const uint32_t b3_0a = __ldg(reinterpret_cast<const uint32_t *>(w3 + laneByteOff));
-            const uint32_t b3_0b = __ldg(reinterpret_cast<const uint32_t *>(w3 + laneByteOff + 4));
-
-            const float sc0_1 = __ldg(reinterpret_cast<const float *>(w0 + BSTRIDE + 128));
-            const float sc1_1 = __ldg(reinterpret_cast<const float *>(w1 + BSTRIDE + 128));
-            const float sc2_1 = __ldg(reinterpret_cast<const float *>(w2 + BSTRIDE + 128));
-            const float sc3_1 = __ldg(reinterpret_cast<const float *>(w3 + BSTRIDE + 128));
-            const uint32_t b0_1a = __ldg(reinterpret_cast<const uint32_t *>(w0 + BSTRIDE + laneByteOff));
-            const uint32_t b0_1b = __ldg(reinterpret_cast<const uint32_t *>(w0 + BSTRIDE + laneByteOff + 4));
-            const uint32_t b1_1a = __ldg(reinterpret_cast<const uint32_t *>(w1 + BSTRIDE + laneByteOff));
-            const uint32_t b1_1b = __ldg(reinterpret_cast<const uint32_t *>(w1 + BSTRIDE + laneByteOff + 4));
-            const uint32_t b2_1a = __ldg(reinterpret_cast<const uint32_t *>(w2 + BSTRIDE + laneByteOff));
-            const uint32_t b2_1b = __ldg(reinterpret_cast<const uint32_t *>(w2 + BSTRIDE + laneByteOff + 4));
-            const uint32_t b3_1a = __ldg(reinterpret_cast<const uint32_t *>(w3 + BSTRIDE + laneByteOff));
-            const uint32_t b3_1b = __ldg(reinterpret_cast<const uint32_t *>(w3 + BSTRIDE + laneByteOff + 4));
-
             const float4 a0a = __ldg(reinterpret_cast<const float4 *>(lrRow + laneByteOff));
             const float4 a0b = __ldg(reinterpret_cast<const float4 *>(lrRow + laneByteOff + 4));
-            s0[0] = dot8(b0_0a, b0_0b, a0a, a0b) * sc0_0;
-            s1[0] = dot8(b1_0a, b1_0b, a0a, a0b) * sc1_0;
-            s2[0] = dot8(b2_0a, b2_0b, a0a, a0b) * sc2_0;
-            s3[0] = dot8(b3_0a, b3_0b, a0a, a0b) * sc3_0;
-
             const float4 a1a = __ldg(reinterpret_cast<const float4 *>(lrRow + 128 + laneByteOff));
             const float4 a1b = __ldg(reinterpret_cast<const float4 *>(lrRow + 128 + laneByteOff + 4));
-            s0[0] = fmaf(dot8(b0_1a, b0_1b, a1a, a1b), sc0_1, s0[0]);
-            s1[0] = fmaf(dot8(b1_1a, b1_1b, a1a, a1b), sc1_1, s1[0]);
-            s2[0] = fmaf(dot8(b2_1a, b2_1b, a1a, a1b), sc2_1, s2[0]);
-            s3[0] = fmaf(dot8(b3_1a, b3_1b, a1a, a1b), sc3_1, s3[0]);
+            const half2 hA0[4] = { __floats2half2_rn(a0a.x, a0a.y), __floats2half2_rn(a0a.z, a0a.w),
+                                   __floats2half2_rn(a0b.x, a0b.y), __floats2half2_rn(a0b.z, a0b.w) };
+            const half2 hA1[4] = { __floats2half2_rn(a1a.x, a1a.y), __floats2half2_rn(a1a.z, a1a.w),
+                                   __floats2half2_rn(a1b.x, a1b.y), __floats2half2_rn(a1b.z, a1b.w) };
+            auto evalGroup = [&](const uint8_t *w) -> float {
+                const float sc0 = __ldg(reinterpret_cast<const float *>(w + 128));
+                const float sc1 = __ldg(reinterpret_cast<const float *>(w + BSTRIDE + 128));
+                const uint32_t *p0 = reinterpret_cast<const uint32_t *>(w + laneByteOff);
+                const uint32_t *p1 = reinterpret_cast<const uint32_t *>(w + BSTRIDE + laneByteOff);
+                const uint32_t b0a = __ldg(p0), b0b = __ldg(p0 + 1);
+                const uint32_t b1a = __ldg(p1), b1b = __ldg(p1 + 1);
+                return fmaf(dot8H2(b1a, b1b, hA1), sc1, dot8H2(b0a, b0b, hA0) * sc0);
+            };
+            s0[0] = evalGroup(w0);
+            s1[0] = evalGroup(w1);
+            s2[0] = evalGroup(w2);
+            s3[0] = evalGroup(w3);
         } else {
             for (int blk = 0; blk < numBlocks; ++blk) {
                 const size_t blkOff = size_t(blk) * (128 + sizeof(float));
@@ -6457,10 +6422,12 @@ void FastllmSm75HyperMixFp8Block128Kernel(
                 const float *ap = lowRank + size_t(rowBase) * rank + col;
                 const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
                 const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-                s0[0] = fmaf(dot8(b0a, b0b, a0, a1), sc0, s0[0]);
-                s1[0] = fmaf(dot8(b1a, b1b, a0, a1), sc1, s1[0]);
-                s2[0] = fmaf(dot8(b2a, b2b, a0, a1), sc2, s2[0]);
-                s3[0] = fmaf(dot8(b3a, b3b, a0, a1), sc3, s3[0]);
+                const half2 hA[4] = { __floats2half2_rn(a0.x, a0.y), __floats2half2_rn(a0.z, a0.w),
+                                      __floats2half2_rn(a1.x, a1.y), __floats2half2_rn(a1.z, a1.w) };
+                s0[0] = fmaf(dot8H2(b0a, b0b, hA), sc0, s0[0]);
+                s1[0] = fmaf(dot8H2(b1a, b1b, hA), sc1, s1[0]);
+                s2[0] = fmaf(dot8H2(b2a, b2b, hA), sc2, s2[0]);
+                s3[0] = fmaf(dot8H2(b3a, b3b, hA), sc3, s3[0]);
             }
         }
     } else {
@@ -6484,10 +6451,12 @@ void FastllmSm75HyperMixFp8Block128Kernel(
                 const float *ap = lowRank + size_t(rowBase + r) * rank + col;
                 const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
                 const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-                s0[r] = fmaf(dot8(b0a, b0b, a0, a1), sc0, s0[r]);
-                s1[r] = fmaf(dot8(b1a, b1b, a0, a1), sc1, s1[r]);
-                s2[r] = fmaf(dot8(b2a, b2b, a0, a1), sc2, s2[r]);
-                s3[r] = fmaf(dot8(b3a, b3b, a0, a1), sc3, s3[r]);
+                const half2 hA[4] = { __floats2half2_rn(a0.x, a0.y), __floats2half2_rn(a0.z, a0.w),
+                                      __floats2half2_rn(a1.x, a1.y), __floats2half2_rn(a1.z, a1.w) };
+                s0[r] = fmaf(dot8H2(b0a, b0b, hA), sc0, s0[r]);
+                s1[r] = fmaf(dot8H2(b1a, b1b, hA), sc1, s1[r]);
+                s2[r] = fmaf(dot8H2(b2a, b2b, hA), sc2, s2[r]);
+                s3[r] = fmaf(dot8H2(b3a, b3b, hA), sc3, s3[r]);
             }
         }
     }
@@ -6502,15 +6471,15 @@ void FastllmSm75HyperMixFp8Block128Kernel(
             v3 += __shfl_xor_sync(0xffffffffu, v3, off);
         }
         if (hl == 0) {
-            const float g0 = 1.0f / (1.0f + expf(-(v0 * 256.0f)));
-            const float g1 = 1.0f / (1.0f + expf(-(v1 * 256.0f)));
-            const float g2 = 1.0f / (1.0f + expf(-(v2 * 256.0f)));
-            const float g3 = 1.0f / (1.0f + expf(-(v3 * 256.0f)));
+            const float g0 = 1.0f / (1.0f + __expf(-(v0 * 256.0f)));
+            const float g1 = 1.0f / (1.0f + __expf(-(v1 * 256.0f)));
+            const float g2 = 1.0f / (1.0f + __expf(-(v2 * 256.0f)));
+            const float g3 = 1.0f / (1.0f + __expf(-(v3 * 256.0f)));
             const float *nRow = normalized + size_t(rowBase + r) * (4 * channels);
-            float mixed = nRow[ch] * g0;
-            mixed = fmaf(nRow[channels + ch], g1, mixed);
-            mixed = fmaf(nRow[2 * channels + ch], g2, mixed);
-            mixed = fmaf(nRow[3 * channels + ch], g3, mixed);
+            float mixed = __ldg(nRow + ch) * g0;
+            mixed = fmaf(__ldg(nRow + channels + ch), g1, mixed);
+            mixed = fmaf(__ldg(nRow + 2 * channels + ch), g2, mixed);
+            mixed = fmaf(__ldg(nRow + 3 * channels + ch), g3, mixed);
             const float outVal = mixed * 0.25f;
             OutT *oRow = output + size_t(rowBase + r) * channels;
             if constexpr (std::is_same_v<OutT, half>) oRow[ch] = __float2half_rn(outVal);
@@ -6519,18 +6488,17 @@ void FastllmSm75HyperMixFp8Block128Kernel(
     }
 }
 
-// M11C-1: SM75 128T/CTA (8 half-warps = 1 single wave for 260 CTAs on 56 SMs!) FP8_E4M3_BLOCK_128 HC Down + FP16 Inject fused projection (STACK:0).
-template <int ROWS>
+// M12A: SM75 128T/CTA native half2 __hfma2 FP8_E4M3_BLOCK_128 HC Down + FP16 Inject fused projection (supports half & float A, STACK:0).
+template <int ROWS, typename InT>
 __global__ __launch_bounds__(128, ROWS <= 2 ? 8 : 4)
 void FastllmSm75HyperProjectFp8Block128Kernel(
-        const float * __restrict__ A,
+        const InT * __restrict__ A,
         const uint8_t * __restrict__ downWeight,
         const half * __restrict__ injectionWeight,
         float * __restrict__ activated,
         float * __restrict__ injection,
         int m, int downRows, int injectionRows, int groups) {
     const int combinedRow = blockIdx.x;
-    // Schedule heavier FP16 injection rows FIRST so they never sit at the tail of the wave.
     const bool isInjection = combinedRow < injectionRows;
     const int row = isInjection ? combinedRow : (combinedRow - injectionRows);
     if (row >= (isInjection ? injectionRows : downRows)) return;
@@ -6545,13 +6513,10 @@ void FastllmSm75HyperProjectFp8Block128Kernel(
         const int numBlocks = m >> 7;
         const int perRow = m + numBlocks * (int)sizeof(float);
         const uint8_t *baseB = downWeight + size_t(row) * perRow;
-        auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
-            const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
-            const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
-            const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
-            const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
-            lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
-            hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
+        auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+            const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+            const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+            return *reinterpret_cast<const half2 *>(&h);
         };
 #pragma unroll 2
         for (int blk = hw; blk < numBlocks; blk += 8) {
@@ -6560,18 +6525,30 @@ void FastllmSm75HyperProjectFp8Block128Kernel(
             const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
             const uint32_t bb0 = __ldg(wp);
             const uint32_t bb1 = __ldg(wp + 1);
-            float2 f01, f23, f45, f67;
-            decode4(bb0, f01, f23);
-            decode4(bb1, f45, f67);
+            const half2 w0 = fp8H2(bb0, 0), w1 = fp8H2(bb0, 1);
+            const half2 w2 = fp8H2(bb1, 0), w3 = fp8H2(bb1, 1);
             const int col = (blk << 7) + (hl << 3);
 #pragma unroll
             for (int r = 0; r < ROWS; ++r) {
-                const float *ap = A + size_t(rowBase + r) * m + col;
-                const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
-                const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-                const float d0 = fmaf(a0.x, f01.x, fmaf(a0.y, f01.y, fmaf(a0.z, f23.x, a0.w * f23.y)));
-                const float d1 = fmaf(a1.x, f45.x, fmaf(a1.y, f45.y, fmaf(a1.z, f67.x, a1.w * f67.y)));
-                acc[r] = fmaf(d0 + d1, blkScale, acc[r]);
+                half2 s;
+                if constexpr (std::is_same_v<InT, half>) {
+                    const uint4 av = __ldg(reinterpret_cast<const uint4 *>(A + size_t(rowBase + r) * m + col));
+                    const half2 *ah = reinterpret_cast<const half2 *>(&av);
+                    s = __hmul2(w0, ah[0]);
+                    s = __hfma2(w1, ah[1], s);
+                    s = __hfma2(w2, ah[2], s);
+                    s = __hfma2(w3, ah[3], s);
+                } else {
+                    const float *ap = A + size_t(rowBase + r) * m + col;
+                    const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
+                    const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
+                    s = __hmul2(w0, __floats2half2_rn(a0.x, a0.y));
+                    s = __hfma2(w1, __floats2half2_rn(a0.z, a0.w), s);
+                    s = __hfma2(w2, __floats2half2_rn(a1.x, a1.y), s);
+                    s = __hfma2(w3, __floats2half2_rn(a1.z, a1.w), s);
+                }
+                const float2 sf = __half22float2(s);
+                acc[r] = fmaf(sf.x + sf.y, blkScale, acc[r]);
             }
         }
     } else {
@@ -6580,15 +6557,26 @@ void FastllmSm75HyperProjectFp8Block128Kernel(
         for (int i = tid * 8; i < m; i += 128 * 8) {
             const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(baseW + i));
             const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
-            const float2 b0 = __half22float2(h2[0]), b1 = __half22float2(h2[1]),
-                         b2 = __half22float2(h2[2]), b3 = __half22float2(h2[3]);
 #pragma unroll
             for (int r = 0; r < ROWS; ++r) {
-                const float *ap = A + size_t(rowBase + r) * m + i;
-                const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
-                const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-                acc[r] = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a0.z, b1.x, fmaf(a0.w, b1.y, acc[r]))));
-                acc[r] = fmaf(a1.x, b2.x, fmaf(a1.y, b2.y, fmaf(a1.z, b3.x, fmaf(a1.w, b3.y, acc[r]))));
+                if constexpr (std::is_same_v<InT, half>) {
+                    const uint4 av = __ldg(reinterpret_cast<const uint4 *>(A + size_t(rowBase + r) * m + i));
+                    const half2 *ah = reinterpret_cast<const half2 *>(&av);
+                    half2 s = __hmul2(h2[0], ah[0]);
+                    s = __hfma2(h2[1], ah[1], s);
+                    s = __hfma2(h2[2], ah[2], s);
+                    s = __hfma2(h2[3], ah[3], s);
+                    const float2 sf = __half22float2(s);
+                    acc[r] += sf.x + sf.y;
+                } else {
+                    const float2 b0 = __half22float2(h2[0]), b1 = __half22float2(h2[1]),
+                                 b2 = __half22float2(h2[2]), b3 = __half22float2(h2[3]);
+                    const float *ap = A + size_t(rowBase + r) * m + i;
+                    const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
+                    const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
+                    acc[r] = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a0.z, b1.x, fmaf(a0.w, b1.y, acc[r]))));
+                    acc[r] = fmaf(a1.x, b2.x, fmaf(a1.y, b2.y, fmaf(a1.z, b3.x, fmaf(a1.w, b3.y, acc[r]))));
+                }
             }
         }
     }
@@ -6611,7 +6599,7 @@ void FastllmSm75HyperProjectFp8Block128Kernel(
             for (int off = 4; off > 0; off >>= 1) total += __shfl_down_sync(0x000000ffu, total, off);
             if (tid == 0) {
                 const float scaled = total * scaleMul;
-                const float gate = 1.0f / (1.0f + expf(-scaled));
+                const float gate = 1.0f / (1.0f + __expf(-scaled));
                 if (isInjection) {
                     injection[size_t(rowBase + r) * injectionRows + row] = gate * 2.0f;
                 } else {
@@ -7119,34 +7107,40 @@ static bool Qwen4HyperProjectReference(
         return false;
     }
     if (isFp8Down) {
-        if (FastllmCudaRuntimeArch() != 75 || input.dataType != fastllm::DataType::FLOAT32 ||
+        if (FastllmCudaRuntimeArch() != 75 ||
+            (input.dataType != fastllm::DataType::FLOAT32 && input.dataType != fastllm::DataType::FLOAT16) ||
             activated.dataType != fastllm::DataType::FLOAT32 || n < 1 || n > 8 || (m & 127) != 0 ||
             ((uintptr_t(input.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15u) != 0u) {
             return false;
         }
         const int gx = downRows + injectionRows;
-        switch (n) {
-            case 1: FastllmSm75HyperProjectFp8Block128Kernel<1><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
-                (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
-                (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
-                (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
-            case 2: FastllmSm75HyperProjectFp8Block128Kernel<2><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
-                (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
-                (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
-                (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
-            case 3: FastllmSm75HyperProjectFp8Block128Kernel<3><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
-                (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
-                (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
-                (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
-            case 4: FastllmSm75HyperProjectFp8Block128Kernel<4><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
-                (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
-                (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
-                (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
-            default: FastllmSm75HyperProjectFp8Block128Kernel<1><<<dim3(gx, n), 128, 0, cudaStreamPerThread>>>(
-                (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
-                (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
-                (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
-        }
+        auto launchHp = [&](auto inTag) {
+            using InT = decltype(inTag);
+            switch (n) {
+                case 1: FastllmSm75HyperProjectFp8Block128Kernel<1, InT><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
+                    (const InT *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                    (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                    (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
+                case 2: FastllmSm75HyperProjectFp8Block128Kernel<2, InT><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
+                    (const InT *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                    (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                    (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
+                case 3: FastllmSm75HyperProjectFp8Block128Kernel<3, InT><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
+                    (const InT *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                    (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                    (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
+                case 4: FastllmSm75HyperProjectFp8Block128Kernel<4, InT><<<dim3(gx, 1), 128, 0, cudaStreamPerThread>>>(
+                    (const InT *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                    (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                    (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
+                default: FastllmSm75HyperProjectFp8Block128Kernel<1, InT><<<dim3(gx, n), 128, 0, cudaStreamPerThread>>>(
+                    (const InT *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                    (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                    (float *)injection.cudaData, m, downRows, injectionRows, groups); break;
+            }
+        };
+        if (input.dataType == fastllm::DataType::FLOAT16) launchHp(half{});
+        else launchHp(float{});
         return cudaGetLastError() == cudaSuccess;
     }
 

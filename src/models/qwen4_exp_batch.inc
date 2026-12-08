@@ -1241,6 +1241,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 captureDraftRows(layer, attentionInput);
         }
         hasCarriedRead = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool canDeferDecodeAr = graph && flatWholeGraph && threadTpRank >= 0 && threadTpOwner &&
+            threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
+            rows >= 1 && rows <= 4 && !Qwen4TensorDumpDirectory();
+        allowDeferPrefillAllReduce = canDeferDecodeAr;
+        deferredPrefillAllReduceData = nullptr;
+#endif
         if (IsLinearAttentionLayer(layer)) {
 #ifdef USE_CUDA
             RunBatchGdn(layer, attentionInput, attentionRows, independentDecode, attentionOutput,
@@ -1260,7 +1267,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             RunBatchQsa(layer, attentionInput, attentionRows, pagedMeta, attentionOutput);
 #endif
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        allowDeferPrefillAllReduce = false;
+#endif
         HyperRead(residual,mlp,mlpInput,&mlpInjection,&attentionOutput,&injection,&next);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (deferredPrefillAllReduceData != nullptr) {
+            Data *pendingAr = deferredPrefillAllReduceData;
+            deferredPrefillAllReduceData = nullptr;
+            ThreadTpAllReduce(*pendingAr);
+        }
+#endif
 #ifdef USE_CUDA
         if (graph) graph->Route(*this, targetMoePlans[layer], graph->layers[layer]);
 #endif
@@ -1279,7 +1296,18 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         // admission, dynamic routing and NUMA small-batch dispatch see all rows.
 #ifdef USE_CUDA
         if (graph && flatWholeGraph) {
+#if !defined(USE_ROCM)
+            const bool canDeferMoeAr = threadTpRank >= 0 && threadTpOwner &&
+                threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
+                rows >= 1 && rows <= 4 && !Qwen4TensorDumpDirectory() &&
+                layer + 1 != pleLayer && !(layer + 1 == endLayer && endLayer < block_cnt);
+            allowDeferPrefillAllReduce = canDeferMoeAr;
+            deferredPrefillAllReduceData = nullptr;
+#endif
             RunMoE(targetMoePlans[layer], mlpInput, mlpOutput);
+#if !defined(USE_ROCM)
+            allowDeferPrefillAllReduce = false;
+#endif
         } else if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], graph->layers[layer],
             frames.front()->work->requestState->batchState->experts[layer]); else
 #endif
@@ -1290,6 +1318,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (graph) {
             graph->Join(graph->layers[layer]);
             if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
+#if !defined(USE_ROCM)
+                if (deferredPrefillAllReduceData != nullptr) {
+                    Data *pendingAr = deferredPrefillAllReduceData;
+                    deferredPrefillAllReduceData = nullptr;
+                    ThreadTpAllReduce(*pendingAr);
+                }
+#endif
                 HyperCombine(next, mlpOutput, mlpInjection, graph->layers[layer].residual);
                 return;
             }
@@ -1299,6 +1334,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             HyperRead(next,prefix,graph->layers[layer].readInput,
                 layer+1==block_cnt?nullptr:&graph->layers[layer].readInjection,
                 &mlpOutput,&mlpInjection,&graph->layers[layer].residual,layer+1==block_cnt?FLOAT32:dataType);
+#if !defined(USE_ROCM)
+            if (deferredPrefillAllReduceData != nullptr) {
+                Data *pendingAr = deferredPrefillAllReduceData;
+                deferredPrefillAllReduceData = nullptr;
+                ThreadTpAllReduce(*pendingAr);
+            }
+#endif
             return;
         }
 #endif

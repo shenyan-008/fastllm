@@ -28,7 +28,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
         count == 0 || count > INT_MAX / std::max(width,rank+groups) ||
         (halfNormalized && (!DenseOn(*halfNormalized,devices) || halfNormalized->dataType != FLOAT16 ||
                             halfNormalized->dims != normalized.dims))) return false;
-    if (fp8DownUp && count <= 8 && !scales && !halfNormalized && groups == 4 &&
+    if (fp8DownUp && count <= 8 && !scales && groups == 4 &&
         (width % 128) == 0 && (rank % 128) == 0 && normalized.dataType == FLOAT32) {
         auto dims = normalized.dims;
         dims.back() = groups;
@@ -39,7 +39,8 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
         auto lrDims = normalized.dims;
         lrDims.back() = rank;
         if (!PrepareOutput(lowRank, FLOAT32, lrDims, FastllmCudaGetDevice())) return false;
-        AssertInFastLLM(Qwen4HyperProjectReference(normalized, down, inject, lowRank, injection, groups),
+        const Data &projIn = (halfNormalized && halfNormalized->dataType == FLOAT16) ? *halfNormalized : normalized;
+        AssertInFastLLM(Qwen4HyperProjectReference(projIn, down, inject, lowRank, injection, groups),
                         "Qwen HC FP8B128 decode projection failed");
         AssertInFastLLM(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
                         "Qwen HC FP8B128 decode mix failed");

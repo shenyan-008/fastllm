@@ -197,6 +197,19 @@ namespace fastllm {
         }
 #endif
         bool fusedRoutedMain = false;
+        Data sharedGateUp, sharedHidden, sharedGate;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool earlySharedFork = !prepared && !projectedShared &&
+            FastllmCudaGraphIsCapturingFast() && flattened.dims[0] <= 8;
+        if (earlySharedFork) {
+            FastllmCudaGraphMarkParallelFork(deviceLayer);
+            RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput);
+            FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
+            FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
+        }
+#else
+        constexpr bool earlySharedFork = false;
+#endif
         if (prepared) {
             prepared->result.Reset();
         } else if (!projectedShared) {
@@ -231,14 +244,13 @@ namespace fastllm {
 #endif
         }
 #ifdef USE_CUDA
-        FastllmCudaGraphMarkParallelFork(deviceLayer);
-#endif
-        Data sharedGateUp, sharedHidden, sharedGate;
-        if (prepared) sharedGraph();
-        else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput);
-#ifdef USE_CUDA
-        FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
-        FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
+        if (!earlySharedFork) {
+            FastllmCudaGraphMarkParallelFork(deviceLayer);
+            if (prepared) sharedGraph();
+            else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput);
+            FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
+            FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
+        }
         if (threadTpRank >= 0 && moeWeights.size() >= 4 && moeWeights[2] && moeWeights[3] &&
             moeWeights[2]->dims == std::vector<int>({0, input.dims.back()}) &&
             moeWeights[3]->dims == std::vector<int>({input.dims.back(), 0})) {

@@ -1577,7 +1577,7 @@ __global__ void FastllmGemvHalfFP8E4M3Block128KernelWarpMultiRow(
     }
 }
 
-// M11C-1: SM75 8-half-warps/CTA (16 lanes x 8B = 128B/block) 100%-FP32-accum FP16 x FP8_E4M3_BLOCK_128 GEMV (0 SMEM, STACK:0).
+// M12A: SM75 8-half-warps/CTA native half2 __hfma2 FP16 x FP8_E4M3_BLOCK_128 GEMV (FP32 block-scale accum, 0 SMEM, STACK:0).
 template <int ROWS>
 __global__ __launch_bounds__(128, 8)
 void FastllmSm75GemvHalfFp8Block128WarpKernel(
@@ -1591,37 +1591,31 @@ void FastllmSm75GemvHalfFp8Block128WarpKernel(
     float acc[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
-        const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
-        const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
-        const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
-        const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
-        lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
-        hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
     };
 #pragma unroll 2
     for (int blk = 0; blk < numBlocks; ++blk) {
         const uint8_t *blkData = baseB + size_t(blk) * (128 + sizeof(float));
         const float blkScale = __ldg(reinterpret_cast<const float *>(blkData + 128));
-        // 132B block stride is always 4B-aligned; two u32 loads coalesce across 16 lanes into 4 x 32B sectors = 128B.
         const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
         const uint32_t bb0 = __ldg(wp);
         const uint32_t bb1 = __ldg(wp + 1);
-        float2 f01, f23, f45, f67;
-        decode4(bb0, f01, f23);
-        decode4(bb1, f45, f67);
+        const half2 w0 = fp8H2(bb0, 0), w1 = fp8H2(bb0, 1);
+        const half2 w2 = fp8H2(bb1, 0), w3 = fp8H2(bb1, 1);
         const int col = (blk << 7) + (hl << 3);
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
             const uint4 av = __ldg(reinterpret_cast<const uint4 *>(A + size_t(r) * m + col));
             const half2 *ah = reinterpret_cast<const half2 *>(&av);
-            const float2 a01 = __half22float2(ah[0]);
-            const float2 a23 = __half22float2(ah[1]);
-            const float2 a45 = __half22float2(ah[2]);
-            const float2 a67 = __half22float2(ah[3]);
-            const float d0 = fmaf(a01.x, f01.x, fmaf(a01.y, f01.y, fmaf(a23.x, f23.x, a23.y * f23.y)));
-            const float d1 = fmaf(a45.x, f45.x, fmaf(a45.y, f45.y, fmaf(a67.x, f67.x, a67.y * f67.y)));
-            acc[r] = fmaf(d0 + d1, blkScale, acc[r]);
+            half2 s = __hmul2(w0, ah[0]);
+            s = __hfma2(w1, ah[1], s);
+            s = __hfma2(w2, ah[2], s);
+            s = __hfma2(w3, ah[3], s);
+            const float2 sf = __half22float2(s);
+            acc[r] = fmaf(sf.x + sf.y, blkScale, acc[r]);
         }
     }
     const float bVal = bias ? __half2float(__ldg(bias + row)) : 0.0f;

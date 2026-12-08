@@ -6,6 +6,7 @@
 bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
                                      void (*barrierFn)(void *), void *barrierCtx);
 bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmCudaCustomPush16BReady4(int deviceId);
 void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
 void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int tpCount,
                                             const void *cpuPtr, size_t bytes, size_t reserveBytes);
@@ -974,6 +975,14 @@ namespace fastllm {
             threadTpOwner->devices.size() == 2 &&
             FastllmTryTP2HostAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                        device)) {
+            return;
+        }
+        if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
+            threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) >= 2048 &&
+            data.Count(0) <= 8192 && (data.Count(0) % 2048) == 0 &&
+            !Qwen4TensorDumpDirectory() && FastllmCudaCustomPush16BReady4(device)) {
+            deferredPrefillAllReduceData = &data;
             return;
         }
         if (!threadTpOwner->hybrid.hostMoe &&

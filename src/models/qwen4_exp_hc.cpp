@@ -6,6 +6,11 @@
 #include "qwen4_exp_tp.h"
 bool FastllmCudaCustomPushHcAct4(const void *packedPartial, void *lowRankOut, void *injectOut,
                                  int rows, int rankDim, int groups, int deviceId);
+bool FastllmCudaCustomPush16BCombineRmsNorm4(
+        const void *blockIn, const void *hyperInput, const void *injection,
+        const void *normWeight, void *residualOut, void *normalizedOut,
+        void *normalizedHalfOut, int rows, int groups, int groupChannels,
+        float eps, int shardRank, int deviceId);
 bool FastllmCudaCustomPushAllGather4(const void *localIn, void *fullOut,
                                      int rows, int localCols, int dataType, int deviceId);
 bool FastllmCudaQwen4ShardedHyperNorm(
@@ -284,6 +289,42 @@ namespace fastllm {
             Data &output, Data &normalized,
             Data *normalizedStorage, bool shardedHc) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (deferredPrefillAllReduceData == &blockOutput && threadTpRank >= 0 && threadTpOwner &&
+            threadTpOwner->devices.size() == 4 && hyperInput.dataDevice == DataDevice::CUDA) {
+            deferredPrefillAllReduceData = nullptr;
+            allowDeferPrefillAllReduce = false;
+            const int device = threadTpOwner->devices[threadTpRank];
+            FastllmCudaSetDevice(device);
+            normWeight.ToDevice(DataDevice::CUDA, std::vector<int>{device});
+            const int rows = (!hyperInput.dims.empty() && hyperInput.dims.back() > 0)
+                ? int(hyperInput.Count(0) / hyperInput.dims.back()) : 0;
+            const bool canFuse = hyperInput.dataType == DataType::FLOAT32 &&
+                blockOutput.dataType == DataType::FLOAT16 &&
+                injectionWeights.dataType == DataType::FLOAT32 &&
+                normWeight.dataType == DataType::FLOAT32 &&
+                this->hcCount == 4 && this->embed_dim == 2048 && rows >= 1 && rows <= 4;
+            if (canFuse) {
+                const bool useShard = shardedHc && tpShardedHc;
+                auto normDims = hyperInput.dims;
+                if (useShard) normDims.back() = this->hcCount * (this->embed_dim / 4);
+                bool prepOk = qwen4::PrepareOutput(output, DataType::FLOAT32, hyperInput.dims, device) &&
+                    qwen4::PrepareOutput(normalized, DataType::FLOAT32, normDims, device);
+                void *halfPtr = nullptr;
+                if (prepOk && normalizedStorage && !useShard) {
+                    prepOk = qwen4::PrepareOutput(*normalizedStorage, DataType::FLOAT16, hyperInput.dims, device);
+                    halfPtr = prepOk ? normalizedStorage->cudaData : nullptr;
+                }
+                if (prepOk && FastllmCudaCustomPush16BCombineRmsNorm4(
+                        blockOutput.cudaData, hyperInput.cudaData, injectionWeights.cudaData,
+                        normWeight.cudaData, output.cudaData, normalized.cudaData, halfPtr,
+                        rows, this->hcCount, this->embed_dim, this->rms_norm_eps,
+                        useShard ? threadTpRank : -1, device)) {
+                    return;
+                }
+            }
+            // Fallback: complete the deferred AllReduce before running unfused HyperCombineRMSNorm.
+            ThreadTpAllReduce(const_cast<Data &>(blockOutput));
+        }
         if (shardedHc && tpShardedHc && threadTpRank >= 0 && threadTpOwner && hyperInput.dataDevice == DataDevice::CUDA) {
             const int device = threadTpOwner->devices[threadTpRank];
             FastllmCudaSetDevice(device);
