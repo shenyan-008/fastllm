@@ -5722,6 +5722,7 @@ __global__ void FastllmHalf2FloatVec4Kernel(const uint2 * __restrict__ src, floa
     }
 }
 
+template <bool FuseGateScale = false>
 __global__ void SharedPackedUnpackSwigluKernel(
         const half * __restrict__ packedOut, int packedStride,
         float * __restrict__ routerLogits, int experts,
@@ -5734,17 +5735,130 @@ __global__ void SharedPackedUnpackSwigluKernel(
     for (int col = tid; col < experts; col += blockDim.x) {
         routerLogits[size_t(row) * experts + col] = __half2float(rowSrc[col]);
     }
+    const half rawGate = rowSrc[experts + 2 * inner];
+    const float gateScale = FuseGateScale ? (1.0f / (1.0f + __expf(-__half2float(rawGate)))) : 1.0f;
     const half *gatePtr = rowSrc + experts;
     const half *upPtr = gatePtr + inner;
     for (int col = tid; col < inner; col += blockDim.x) {
         const float x = __half2float(gatePtr[col]);
-        hidden[size_t(row) * inner + col] =
-            __float2half_rz((x / (1.0f + __expf(-x))) * __half2float(upPtr[col]));
+        const float val = (x / (1.0f + __expf(-x))) * __half2float(upPtr[col]);
+        hidden[size_t(row) * inner + col] = __float2half_rz(FuseGateScale ? (val * gateScale) : val);
     }
-    if (tid == 0) {
-        scalarOut[row] = rowSrc[experts + 2 * inner];
+    if (!FuseGateScale && tid == 0) {
+        scalarOut[row] = rawGate;
     }
 }
+
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+// M12C-7 Knife N4: Fused SM75 Tensor Core GDN in_proj_b (8 cols) + in_proj_a (8 cols) kernel.
+// Replaces 2x 1-warp cutlass::Kernel2 calls (reading [rows, K] twice!) with 1 high-occupancy pass.
+__global__ __launch_bounds__(128, 4) void FastllmSm75GdnProjBA8Kernel(
+        const half * __restrict__ A,
+        const half * __restrict__ Wb,
+        const half * __restrict__ Wa,
+        half * __restrict__ outB,
+        half * __restrict__ outA,
+        int rows, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int mBase = blockIdx.x * 32;
+    if (mBase >= rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int warpM = warp >> 1; // 0..1 (16 rows each)
+    const int warpN = warp & 1;  // 0..1 (0=beta, 1=alpha)
+
+    __shared__ __align__(16) half sA[2][32][32];
+    __shared__ __align__(16) half sB[2][16][32];
+
+    const int ldRowA = tid >> 2; // 0..31
+    const int ldColA = tid & 3;  // 0..3 (8 halfs = 16B)
+    const int ldSwizA = ldColA ^ (ldRowA & 3);
+    const int globalRowA = mBase + ldRowA;
+    const bool validRowA = (globalRowA < rows);
+    const half *aRowPtr = validRowA ? (A + size_t(globalRowA) * K) : nullptr;
+
+    const bool loadB = (tid < 64);
+    const int ldRowB = tid >> 2; // 0..15
+    const int ldColB = tid & 3;
+    const int ldSwizB = ldColB ^ (ldRowB & 3);
+    const half *bRowPtr = loadB
+        ? ((ldRowB < 8) ? (Wb + size_t(ldRowB) * K) : (Wa + size_t(ldRowB - 8) * K))
+        : nullptr;
+
+    const int rA = lane & 15;
+    const int cABit = lane >> 4;
+    const int rB = lane & 7;
+    const int cBBit = (lane >> 3) & 1;
+
+    *reinterpret_cast<uint4 *>(&sA[0][ldRowA][ldSwizA * 8]) =
+        validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + ldColA * 8)) : make_uint4(0, 0, 0, 0);
+    if (loadB) {
+        *reinterpret_cast<uint4 *>(&sB[0][ldRowB][ldSwizB * 8]) =
+            __ldg(reinterpret_cast<const uint4 *>(bRowPtr + ldColB * 8));
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    int stage = 0;
+    const int kSteps = K >> 5;
+    for (int ks = 0; ks < kSteps; ++ks) {
+        const bool hasNext = (ks + 1 < kSteps);
+        const int kNext = (ks + 1) << 5;
+        uint4 aP, bP;
+        if (hasNext) {
+            aP = validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + kNext + ldColA * 8))
+                           : make_uint4(0, 0, 0, 0);
+            if (loadB) {
+                bP = __ldg(reinterpret_cast<const uint4 *>(bRowPtr + kNext + ldColB * 8));
+            }
+        }
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            unsigned a0, a1, a2, a3, b0, b1;
+            const int rowA = warpM * 16 + rA;
+            const int chunkA = (kh * 2 + cABit) ^ (rowA & 3);
+            const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][rowA][chunkA * 8]));
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+
+            const int rowB = warpN * 8 + rB;
+            const int chunkB = (kh * 2 + cBBit) ^ (rowB & 3);
+            const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][rowB][chunkB * 8]));
+            asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b0), "=r"(b1) : "r"(addrB));
+
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
+                : "r"(a0), "r"(a1), "r"(b0),
+                  "r"(a2), "r"(a3), "r"(b1));
+        }
+        if (hasNext) {
+            const int nxt = stage ^ 1;
+            *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA][ldSwizA * 8]) = aP;
+            if (loadB) {
+                *reinterpret_cast<uint4 *>(&sB[nxt][ldRowB][ldSwizB * 8]) = bP;
+            }
+            __syncthreads();
+            stage = nxt;
+        }
+    }
+
+    const int r0 = mBase + warpM * 16 + (lane >> 2);
+    const int r1 = r0 + 8;
+    const int col = 2 * (lane & 3);
+    half *dst = (warpN == 0) ? outB : outA;
+    if (r0 < rows) {
+        *reinterpret_cast<half2 *>(dst + size_t(r0) * 8 + col) = __floats2half2_rn(acc0, acc1);
+    }
+    if (r1 < rows) {
+        *reinterpret_cast<half2 *>(dst + size_t(r1) * 8 + col) = __floats2half2_rn(acc2, acc3);
+    }
+#endif
+}
+#endif
 } // namespace
 #endif
 
@@ -5794,21 +5908,80 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         (input.dataType != FLOAT32 && input.dataType != FLOAT16) || !DenseOn(input, devices) || FastllmCudaGraphIsCapturing()) return false;
     const int rows = input.dims[0], width = input.dims[1];
     if (gateUp.dataType == FP8_E4M3_BLOCK_128 || down.dataType == FP8_E4M3_BLOCK_128) {
+        struct SeDeqEntry {
+            const void *src = nullptr;
+            int rows = 0, cols = 0;
+            void *buf = nullptr;
+            size_t bytes = 0;
+        };
+        static std::mutex s_seDeqMu;
+        static std::map<int, std::pair<SeDeqEntry, SeDeqEntry>> s_seDeqMap;
+        const int dev = devices.front();
         Data gateUpScr, downScr;
         const Data *guPtr = &gateUp;
         const Data *dnPtr = &down;
-        if (gateUp.dataType == FP8_E4M3_BLOCK_128) {
-            if (gateUp.dims.size() != 2 || (gateUp.dims[1] % 128) != 0 || !DenseOn(gateUp, devices) ||
-                !PrepareOutput(gateUpScr, FLOAT16, gateUp.dims, devices.front())) return false;
+        auto borrowOrDeq = [&](const Data &w, bool isDown, Data &view) -> bool {
+            if (w.dims.size() != 2 || (w.dims[1] % 128) != 0 || !DenseOn(w, devices)) return false;
+            const size_t needBytes = size_t(w.dims[0]) * size_t(w.dims[1]) * sizeof(half);
+            void *cachedPtr = nullptr;
+            bool hit = false;
+            {
+                std::lock_guard<std::mutex> lock(s_seDeqMu);
+                auto &pairEntry = s_seDeqMap[dev];
+                SeDeqEntry &e = isDown ? pairEntry.second : pairEntry.first;
+                if (e.buf != nullptr && e.bytes >= needBytes &&
+                    e.src == w.cudaData && e.rows == w.dims[0] && e.cols == w.dims[1]) {
+                    cachedPtr = e.buf;
+                    hit = true;
+                } else {
+                    if (e.bytes < needBytes || e.buf == nullptr) {
+                        if (e.buf) cudaFree(e.buf);
+                        e.buf = nullptr;
+                        e.bytes = 0;
+                        e.src = nullptr;
+                        if (cudaMalloc(&e.buf, needBytes) == cudaSuccess) {
+                            e.bytes = needBytes;
+                        }
+                    }
+                    if (e.buf != nullptr) {
+                        e.src = w.cudaData;
+                        e.rows = w.dims[0];
+                        e.cols = w.dims[1];
+                        cachedPtr = e.buf;
+                    }
+                }
+            }
+            if (cachedPtr != nullptr) {
+                if (!hit) {
+                    FastllmCudaFP8E4M3Block128ToHalfScaled(
+                        static_cast<const uint8_t *>(w.cudaData), cachedPtr, w.dims[0], w.dims[1]);
+                }
+                view.isFake = false;
+                view.cudaDataBorrowed = true;
+                view.multiDeviceData = false;
+                view.dataDevice = DataDevice::CUDA;
+                view.dataDeviceIds = {dev};
+                view.dataType = DataType::FLOAT16;
+                view.UpdateUnitSize();
+                view.dims = w.dims;
+                view.strides = {size_t(w.dims[1]), 1};
+                view.expansionDims.clear();
+                view.expansionSize = size_t(w.dims[0]) * size_t(w.dims[1]);
+                view.expansionBytes = needBytes;
+                view.cudaData = cachedPtr;
+                return true;
+            }
+            if (!PrepareOutput(view, FLOAT16, w.dims, dev)) return false;
             FastllmCudaFP8E4M3Block128ToHalfScaled(
-                static_cast<const uint8_t *>(gateUp.cudaData), gateUpScr.cudaData, gateUp.dims[0], gateUp.dims[1]);
+                static_cast<const uint8_t *>(w.cudaData), view.cudaData, w.dims[0], w.dims[1]);
+            return true;
+        };
+        if (gateUp.dataType == FP8_E4M3_BLOCK_128) {
+            if (!borrowOrDeq(gateUp, false, gateUpScr)) return false;
             guPtr = &gateUpScr;
         }
         if (down.dataType == FP8_E4M3_BLOCK_128) {
-            if (down.dims.size() != 2 || (down.dims[1] % 128) != 0 || !DenseOn(down, devices) ||
-                !PrepareOutput(downScr, FLOAT16, down.dims, devices.front())) return false;
-            FastllmCudaFP8E4M3Block128ToHalfScaled(
-                static_cast<const uint8_t *>(down.cudaData), downScr.cudaData, down.dims[0], down.dims[1]);
+            if (!borrowOrDeq(down, true, downScr)) return false;
             dnPtr = &downScr;
         }
         return TryRouterSharedPrefill(input, router, *guPtr, *dnPtr, gate, routerLogits, sharedOutput, halfInput, terms);
@@ -5848,9 +6021,12 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
     Data &activationBuf = halfInput ? *halfInput : localActivation;
     if (!inputIsHalf) allocate(activationBuf, FLOAT16, width);
     const Data &activation = inputIsHalf ? input : activationBuf;
-    allocate(projected, FLOAT16, std::max({2 * inner, experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
+    const bool canFuseSharedGate = (!terms && sharedWantHalf);
+    if (!canFuseSharedGate) {
+        allocate(projected, FLOAT16, std::max({2 * inner, experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
+        allocate(scalar, FLOAT16, 1);
+    }
     allocate(hidden, FLOAT16, inner);
-    allocate(scalar, FLOAT16, 1);
     // Use the same contraction and rounding points as the independent FP32 Linear calls.
     auto handle = getFastllmCublasHandle();
     const half alpha = __float2half_rn(1.f), beta = __float2half_rn(0.f);
@@ -5872,10 +6048,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         }
     }
     // M10B-2 M1: Pack {router, gateUp, gate} into a reusable per-device scratch weight buffer (0 permanent KV cost)
-    // and execute 1 FP32-acc cublasGemmEx instead of 3 separate FP16-acc GEMMs (killing 2x 16MiB input reads + N=1 GEMM).
+    // and execute 1 FP16-acc cublasGemmEx instead of 3 separate GEMMs (killing 2x 16MiB input reads + N=1 GEMM).
+    // M12C-7 N5: When !terms && sharedWantHalf, fold sigmoid(gate) into hidden BEFORE W_down and write
+    // W_down directly into sharedOutput, eliminating SharedGateToHalfVec8 (-8.02 ms/ch) and 16 MiB projected!
     const int packedRowsRaw = experts + 2 * inner + 1;
     const int packedRows = (packedRowsRaw + 7) & ~7;
     bool ranPackedM1 = false;
+    bool fusedSharedGateDone = false;
     if (FastllmCudaRuntimeArch() == 75 && rows >= 64 && packedRows <= 1024 && (width % 8) == 0) {
         static std::mutex s_m1Mu;
         static std::map<int, std::pair<half *, size_t>> s_m1PackW;
@@ -5913,25 +6092,46 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                     &betaH, packedOut.cudaData, CUDA_R_16F, packedRows,
                     CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 if (gemmStatus == CUBLAS_STATUS_SUCCESS) {
-                    SharedPackedUnpackSwigluKernel<<<rows, 256, 0, st>>>(
-                        (const half *)packedOut.cudaData, packedRows,
-                        (float *)routerLogits.cudaData, experts,
-                        (half *)hidden.cudaData, inner,
-                        (half *)scalar.cudaData, rows);
-                    Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
-                    const auto downSt = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                        width, rows, inner, &alphaH,
-                        down.cudaData, CUDA_R_16F, inner,
-                        hidden.cudaData, CUDA_R_16F, inner,
-                        &betaH, downOutput.cudaData, CUDA_R_16F, width,
-                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                    AssertInFastLLM(downSt == CUBLAS_STATUS_SUCCESS, "Qwen M1 shared expert down GEMM failed.");
+                    if (canFuseSharedGate) {
+                        SharedPackedUnpackSwigluKernel<true><<<rows, 256, 0, st>>>(
+                            (const half *)packedOut.cudaData, packedRows,
+                            (float *)routerLogits.cudaData, experts,
+                            (half *)hidden.cudaData, inner,
+                            nullptr, rows);
+                        const auto downSt = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                            width, rows, inner, &alphaH,
+                            down.cudaData, CUDA_R_16F, inner,
+                            hidden.cudaData, CUDA_R_16F, inner,
+                            &betaH, sharedOutput.cudaData, CUDA_R_16F, width,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        AssertInFastLLM(downSt == CUBLAS_STATUS_SUCCESS, "Qwen M1 shared expert down GEMM failed.");
+                        fusedSharedGateDone = true;
+                    } else {
+                        SharedPackedUnpackSwigluKernel<false><<<rows, 256, 0, st>>>(
+                            (const half *)packedOut.cudaData, packedRows,
+                            (float *)routerLogits.cudaData, experts,
+                            (half *)hidden.cudaData, inner,
+                            (half *)scalar.cudaData, rows);
+                        Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
+                        const auto downSt = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                            width, rows, inner, &alphaH,
+                            down.cudaData, CUDA_R_16F, inner,
+                            hidden.cudaData, CUDA_R_16F, inner,
+                            &betaH, downOutput.cudaData, CUDA_R_16F, width,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        AssertInFastLLM(downSt == CUBLAS_STATUS_SUCCESS, "Qwen M1 shared expert down GEMM failed.");
+                    }
                     ranPackedM1 = true;
                 }
             }
         }
     }
+    if (fusedSharedGateDone) return true;
     if (!ranPackedM1) {
+        if (canFuseSharedGate) {
+            allocate(projected, FLOAT16, std::max({2 * inner, experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
+            allocate(scalar, FLOAT16, 1);
+        }
         project(router, activation, projected);
         if ((r & 3) == 0 && (uintptr_t(projected.cudaData) & 7u) == 0u && (uintptr_t(routerLogits.cudaData) & 15u) == 0u) {
             const int r4 = r >> 2;
@@ -5964,6 +6164,23 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
 #endif
 }
 #endif
+
+bool FastllmCudaSm75GdnProjBA8(const void *A, const void *Wb, const void *Wa,
+                               void *outB, void *outA, int rows, int K) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (rows < 32 || K <= 0 || (K & 31) != 0 || FastllmCudaRuntimeArch() != 75) return false;
+    if (((uintptr_t(A) | uintptr_t(Wb) | uintptr_t(Wa) | uintptr_t(outB) | uintptr_t(outA)) & 15u) != 0u) {
+        return false;
+    }
+    const dim3 grid((rows + 31) / 32);
+    FastllmSm75GdnProjBA8Kernel<<<grid, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(A), static_cast<const half *>(Wb), static_cast<const half *>(Wa),
+        static_cast<half *>(outB), static_cast<half *>(outA), rows, K);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    return false;
+#endif
+}
 
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP16EnsureBiasOnDevice(weight, bias, k);

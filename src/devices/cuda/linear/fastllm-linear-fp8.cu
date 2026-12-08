@@ -3923,48 +3923,121 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
 
     if (n >= 32 && !FastllmCudaGraphIsCapturingFast()) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
-
-        size_t wsBytes = 0;
-        bool ownScratch = false;
-        half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
-        size_t bytesPerRow = (size_t)m * sizeof(half);
-        int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
-
-        const size_t fp8BlockBytes = 128 + sizeof(float);
-        const int blocksPerRow = m / 128;
-
         __half h_alpha = __float2half_rn(1.0f);
         __half h_beta = __float2half_rn(0.0);
         cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
         cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
-        for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
-            int kc = std::min(maxRowsPerChunk, k - kOff);
-            FastllmCudaFP8E4M3Block128ToHalfScaled(
-                (const uint8_t *)weight.cudaData + (size_t)kOff * blocksPerRow * fp8BlockBytes,
-                cudaFp16Weight, kc, m);
-
-            status = cublasGemmEx(fastllmCublasHandle,
-                                    CUBLAS_OP_T, CUBLAS_OP_N,
-                                    kc, n, m,
-                                    &h_alpha, cudaFp16Weight, AType,
-                                    m, cudaInput, BType,
-                                    m, &h_beta,
-                                    cudaOutput + kOff, CType,
-                                    k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                printf("Error: cublas error.\n");
-                throw("cublas error");
-                exit(0);
+        // M12C-8: 4-slot per-device FP16 dequant ring cache eliminating duplicate H0/H1 FP8 dequants
+        // for GDN (qkv/z/out) and QSA (q/k/v/o) weights (~130 redundant kernel launches/8K chunk!).
+        const size_t fullNeedBytes = (size_t)k * (size_t)m * sizeof(half);
+        bool ranCachedFull = false;
+        if (n >= 256 && (m % 128) == 0 && weight.cudaData != nullptr && fullNeedBytes <= (16ULL << 20)) {
+            struct Fp8HalfRingSlot {
+                const void *src = nullptr;
+                int k = 0, m = 0;
+                half *buf = nullptr;
+                size_t bytes = 0;
+            };
+            struct Fp8HalfRing {
+                Fp8HalfRingSlot slots[4];
+                int nextEvict = 0;
+            };
+            static std::mutex s_fp8HalfRingMu;
+            static std::map<int, Fp8HalfRing> s_fp8HalfRingMap;
+            const int dev = FastllmCudaGetDevice();
+            half *cachedPtr = nullptr;
+            bool cacheHit = false;
+            {
+                std::lock_guard<std::mutex> lock(s_fp8HalfRingMu);
+                Fp8HalfRing &ring = s_fp8HalfRingMap[dev];
+                for (int si = 0; si < 4; ++si) {
+                    if (ring.slots[si].buf != nullptr && ring.slots[si].bytes >= fullNeedBytes &&
+                        ring.slots[si].src == weight.cudaData && ring.slots[si].k == k && ring.slots[si].m == m) {
+                        cachedPtr = ring.slots[si].buf;
+                        cacheHit = true;
+                        break;
+                    }
+                }
+                if (!cacheHit) {
+                    int ev = ring.nextEvict;
+                    ring.nextEvict = (ring.nextEvict + 1) & 3;
+                    Fp8HalfRingSlot &s = ring.slots[ev];
+                    if (s.bytes < fullNeedBytes || s.buf == nullptr) {
+                        if (s.buf) cudaFree(s.buf);
+                        s.buf = nullptr;
+                        s.bytes = 0;
+                        s.src = nullptr;
+                        if (cudaMalloc(&s.buf, fullNeedBytes) == cudaSuccess) {
+                            s.bytes = fullNeedBytes;
+                        }
+                    }
+                    if (s.buf != nullptr) {
+                        s.src = weight.cudaData;
+                        s.k = k;
+                        s.m = m;
+                        cachedPtr = s.buf;
+                    }
+                }
             }
+            if (cachedPtr != nullptr) {
+                if (!cacheHit) {
+                    FastllmCudaFP8E4M3Block128ToHalfScaled(
+                        (const uint8_t *)weight.cudaData, cachedPtr, k, m);
+                }
+                status = cublasGemmEx(fastllmCublasHandle,
+                                      CUBLAS_OP_T, CUBLAS_OP_N,
+                                      k, n, m,
+                                      &h_alpha, cachedPtr, AType,
+                                      m, cudaInput, BType,
+                                      m, &h_beta,
+                                      cudaOutput, CType,
+                                      k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+                if (status != CUBLAS_STATUS_SUCCESS) {
+                    printf("Error: cublas error.\n");
+                    throw("cublas error");
+                    exit(0);
+                }
+                ranCachedFull = true;
+            }
+        }
+        if (!ranCachedFull) {
+            size_t wsBytes = 0;
+            bool ownScratch = false;
+            half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch(fullNeedBytes, &wsBytes, &ownScratch);
+            size_t bytesPerRow = (size_t)m * sizeof(half);
+            int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+            const size_t fp8BlockBytes = 128 + sizeof(float);
+            const int blocksPerRow = m / 128;
+
+            for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+                int kc = std::min(maxRowsPerChunk, k - kOff);
+                FastllmCudaFP8E4M3Block128ToHalfScaled(
+                    (const uint8_t *)weight.cudaData + (size_t)kOff * blocksPerRow * fp8BlockBytes,
+                    cudaFp16Weight, kc, m);
+
+                status = cublasGemmEx(fastllmCublasHandle,
+                                        CUBLAS_OP_T, CUBLAS_OP_N,
+                                        kc, n, m,
+                                        &h_alpha, cudaFp16Weight, AType,
+                                        m, cudaInput, BType,
+                                        m, &h_beta,
+                                        cudaOutput + kOff, CType,
+                                        k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+
+                if (status != CUBLAS_STATUS_SUCCESS) {
+                    printf("Error: cublas error.\n");
+                    throw("cublas error");
+                    exit(0);
+                }
+            }
+            FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
         }
         if (bias.dims.size() > 0) {
             half *cudaBiasDataHalf = (half*)weight.extraCudaHalfData[0];
             FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasDataHalf, k);
         }
-
-        FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
     } else {
         bool exactRows = n > 1 &&
             n < fastllm::FastllmCudaGetLinearExactBatchThreshold();

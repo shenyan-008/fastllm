@@ -459,6 +459,25 @@ namespace {
             int br, bc; getTri(tIdx, br, bc);
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fq;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fk;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> fm;
+            wmma::fill_fragment(fm, __float2half(0.0f));
+            #pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                wmma::load_matrix_sync(fq, &sh1.qm.q[br * 16][d], 136);
+                wmma::load_matrix_sync(fk, &shK[bc * 16][d], 136);
+                wmma::mma_sync(fm, fq, fk, fm);
+            }
+            const int r0 = br * 16 + (lane >> 2), r1 = r0 + 8;
+            const int c0 = bc * 16 + (lane & 3) * 2, c1 = c0 + 8;
+            auto putM = [&](int row, int col, half hv) {
+                sh1.qm.m[row][col] = __float2half_rn(row >= col ? __half2float(hv) * __expf(shG[row] - shG[col]) : 0.0f);
+            };
+            putM(r0, c0 + 0, fm.x[0]); putM(r0, c0 + 1, fm.x[1]);
+            putM(r1, c0 + 0, fm.x[2]); putM(r1, c0 + 1, fm.x[3]);
+            putM(r0, c1 + 0, fm.x[4]); putM(r0, c1 + 1, fm.x[5]);
+            putM(r1, c1 + 0, fm.x[6]); putM(r1, c1 + 1, fm.x[7]);
+#else
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> fm;
             wmma::fill_fragment(fm, 0.0f);
             #pragma unroll
@@ -471,6 +490,7 @@ namespace {
                 const int row = br * 16 + r, col = bc * 16 + c;
                 sh1.qm.m[row][col] = __float2half_rn(row >= col ? value * __expf(shG[row] - shG[col]) : 0.0f);
             });
+#endif
         }
         __syncthreads();
         half *dstM = outM + chunkIdx * 4096;
@@ -488,6 +508,28 @@ namespace {
             int br, bc; getTri(tIdx, br, bc);
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> fc;
+            wmma::fill_fragment(fc, __float2half(0.0f));
+            #pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                wmma::load_matrix_sync(fa, &shK[br * 16][d], 136);
+                wmma::load_matrix_sync(fb, &shK[bc * 16][d], 136);
+                wmma::mma_sync(fc, fa, fb, fc);
+            }
+            const int lr0 = lane >> 2, lr1 = lr0 + 8;
+            const int lc0 = (lane & 3) * 2, lc1 = lc0 + 8;
+            auto putA = [&](int r, int c, half hv) {
+                const int row = br * 16 + r, col = bc * 16 + c;
+                const float a = row > col ? shBeta[row] * __expf(shG[row] - shG[col]) * __half2float(hv) : 0.0f;
+                if (br == bc) sh1.wy.a[row][col] = a;
+                else sh1.wy.l[bc * 16 + r][br * 16 + c] = __float2half_rn(a);
+            };
+            putA(lr0, lc0 + 0, fc.x[0]); putA(lr0, lc0 + 1, fc.x[1]);
+            putA(lr1, lc0 + 0, fc.x[2]); putA(lr1, lc0 + 1, fc.x[3]);
+            putA(lr0, lc1 + 0, fc.x[4]); putA(lr0, lc1 + 1, fc.x[5]);
+            putA(lr1, lc1 + 0, fc.x[6]); putA(lr1, lc1 + 1, fc.x[7]);
+#else
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
             wmma::fill_fragment(fc, 0.0f);
             #pragma unroll
@@ -502,6 +544,7 @@ namespace {
                 if (br == bc) sh1.wy.a[row][col] = a;
                 else sh1.wy.l[bc * 16 + r][br * 16 + c] = __float2half_rn(a);
             });
+#endif
         }
         __syncthreads();
 
@@ -5063,6 +5106,7 @@ namespace {
         constexpr int KD = 32;
         constexpr int STR = KD + 8;
 
+        // Coalesced scores writes: blockIdx.x = K-tiles, blockIdx.y = Q-tiles (verified faster than swapped!).
         const int firstRow = blockIdx.y * BQ;
         const int firstKey = blockIdx.x * BK;
         if (queryStart >= 0 && firstKey >= (queryStart + min(rows, firstRow + BQ)) / compressRatio)
@@ -7454,11 +7498,23 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
     const float *kPayload = Qwen4IndexPayload(compressedKeys);
     if (((uintptr_t(qBase) | uintptr_t(kPayload)) & 15u) != 0u) return false;
     const int scoreStride = (completeBlocks + 7) & ~7;
-    const int maxHalfElems = (16 << 20) / int(sizeof(half));
-    const int rawTile = std::max(64, maxHalfElems / std::max(1, scoreStride));
-    const int alignedTile = std::max(64, rawTile & ~63);
-    const int tileRows = std::min(myRows, alignedTile);
+    static const int scoreBufMb = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_QSA_SCORE_MB");
+        int v = (e && e[0] != '\0') ? atoi(e) : 48;
+        return (v >= 8 && v <= 128) ? v : 48;
+    }();
+    int maxHalfElems = (scoreBufMb << 20) / int(sizeof(half));
+    int rawTile = std::max(64, maxHalfElems / std::max(1, scoreStride));
+    int alignedTile = std::max(64, rawTile & ~63);
+    int tileRows = std::min(myRows, alignedTile);
     half *scoresH = (half *)FastllmCudaMalloc(size_t(tileRows) * scoreStride * sizeof(half));
+    if (!scoresH && scoreBufMb > 16) {
+        maxHalfElems = (16 << 20) / int(sizeof(half));
+        rawTile = std::max(64, maxHalfElems / std::max(1, scoreStride));
+        alignedTile = std::max(64, rawTile & ~63);
+        tileRows = std::min(myRows, alignedTile);
+        scoresH = (half *)FastllmCudaMalloc(size_t(tileRows) * scoreStride * sizeof(half));
+    }
     if (!scoresH) return false;
 
     const auto pages = Qwen4IndexMapping(compressedKeys);
@@ -7475,11 +7531,13 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
             ok = (cudaGetLastError() == cudaSuccess);
             continue;
         }
-        const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 63) / 64);
+        const int kTiles = (activeBlocks - 1) / 64 + 1;
+        const int qTiles = (curRows + 63) / 64;
         static const bool useQsaScoreFp16 = []() {
             const char *e = std::getenv("FASTLLM_QWEN4_QSA_SCORE_FP16");
             return !(e && e[0] == '0');
         }();
+        const dim3 grid(kTiles, qTiles);
         if (useQsaScoreFp16) {
             Qwen4QSAScorePrefillSm75Bq64HalfF16AccKernel<<<grid, 256, 0, stream>>>(
                 qBase + size_t(localFirst) * heads * headDim, kPayload, pages, scoresH,

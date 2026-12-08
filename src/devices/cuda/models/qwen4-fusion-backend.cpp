@@ -8,6 +8,7 @@
 
 #ifndef USE_ROCM
 bool FastllmCudaQwen4FusedRouter256Top8(const void *, const void *, void *, void *, int, int, float);
+bool FastllmCudaSm75GdnProjBA8(const void *, const void *, const void *, void *, void *, int, int);
 #endif
 
 namespace fastllm::qwen4 {
@@ -242,6 +243,30 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
         return;
     }
     auto projectGates = [&] {
+#ifndef USE_ROCM
+        if (pass == GdnProjectionPass::Forward && !FastllmCudaGraphIsCapturing() &&
+            FastllmCudaRuntimeArch() == 75 && input.dataType == FLOAT16 &&
+            betaWeight.dataType == FLOAT16 && alphaWeight.dataType == FLOAT16 &&
+            input.dataDeviceIds.size() == 1 && input.dataDeviceIds.front() == FastllmCudaGetDevice() &&
+            DenseOn(input, input.dataDeviceIds) && DenseOn(betaWeight, input.dataDeviceIds) &&
+            DenseOn(alphaWeight, input.dataDeviceIds) &&
+            betaWeight.dims.size() == 2 && alphaWeight.dims.size() == 2 &&
+            betaWeight.dims[0] == 8 && alphaWeight.dims[0] == 8) {
+            const int width = input.dims.back();
+            const uint64_t totalRows = (width > 0) ? (input.Count(0) / uint64_t(width)) : 0;
+            if (width > 0 && (width & 31) == 0 && betaWeight.dims[1] == width && alphaWeight.dims[1] == width &&
+                totalRows >= 64 && totalRows <= uint64_t(INT_MAX)) {
+                auto outDims = input.dims;
+                outDims.back() = 8;
+                if (PrepareOutput(beta, FLOAT16, outDims, input.dataDeviceIds.front()) &&
+                    PrepareOutput(alpha, FLOAT16, outDims, input.dataDeviceIds.front()) &&
+                    FastllmCudaSm75GdnProjBA8(input.cudaData, betaWeight.cudaData, alphaWeight.cudaData,
+                                              beta.cudaData, alpha.cudaData, int(totalRows), width)) {
+                    return;
+                }
+            }
+        }
+#endif
         const Data *weights[] = {&betaWeight, &alphaWeight};
         Data *outputs[] = {&beta, &alpha};
         if (!TryMultiLinear(input, weights, outputs, 2, true)) {

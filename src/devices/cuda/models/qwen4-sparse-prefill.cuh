@@ -1,3 +1,14 @@
+// M12C-8: Hardware MUFU.EX2 instruction replacing slow software IEEE exp2f (--ftz=false).
+__device__ __forceinline__ float qwen4FastExp2(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
 // Indexed FP16 attention. A tile shares one KV head among up to 16 query
 // heads. Device KV is read in place; host-backed prefill reads a shared staging
 // buffer without changing the selected tokens or FP16 arithmetic boundaries.
@@ -641,8 +652,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
             #pragma unroll
             for (int rr = 0; rr < 4; ++rr) {
                 newMax[rr] = fmaxf(rowMax[rr], tMax[rr]);
-                alpha[rr] = (rowMax[rr] <= -1.0e30f) ? 0.0f : exp2f(rowMax[rr] - newMax[rr]);
-                p4[rr] = active ? exp2f(s4[rr] - newMax[rr]) : 0.0f;
+                alpha[rr] = (rowMax[rr] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[rr] - newMax[rr]);
+                p4[rr] = active ? qwen4FastExp2(s4[rr] - newMax[rr]) : 0.0f;
             }
             float tSum[4] = {p4[0], p4[1], p4[2], p4[3]};
             #pragma unroll
@@ -957,8 +968,8 @@ __global__ __launch_bounds__(128, 2) void Qwen4SparseFlashPage4Sm75G4(
             #pragma unroll
             for (int rr = 0; rr < 4; ++rr) {
                 newMax[rr] = fmaxf(rowMax[rr], tMax[rr]);
-                alpha[rr] = (rowMax[rr] <= -1.0e30f) ? 0.0f : exp2f(rowMax[rr] - newMax[rr]);
-                p4[rr] = active ? exp2f(s4[rr] - newMax[rr]) : 0.0f;
+                alpha[rr] = (rowMax[rr] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[rr] - newMax[rr]);
+                p4[rr] = active ? qwen4FastExp2(s4[rr] - newMax[rr]) : 0.0f;
             }
             float tSum[4] = {p4[0], p4[1], p4[2], p4[3]};
             #pragma unroll
@@ -1202,9 +1213,9 @@ __device__ __forceinline__ void Qwen4BitonicSortPageMasks(
     }
 }
 
-// Phase 1b (ANY context length 30K -> 1M+): O(Bq*K) constant-SMEM sorted hash dedup planner for Bq=4.
-// M12B: Sorts compacted pages in ascending KV page order via in-SMEM bitonic sort (0 extra SMEM)!
-__global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
+// Phase 1b (ANY context length 30K -> 1M+): O(Bq*K) constant-SMEM hash dedup planner for Bq=4.
+// M12C-7 N6: Packs 16-bit page masks (4 queries x 4 tokens) into uint32_t pairs -> 24.6 KiB SMEM = 2 CTAs/SM!
+__global__ __launch_bounds__(128, 2) void Qwen4SparsePage4PlanHashBq4(
         const int32_t * __restrict__ indices,
         int32_t * __restrict__ planPages,
         uint32_t * __restrict__ planMasks,
@@ -1212,8 +1223,8 @@ __global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
         int rows, int width, int length, int maxPlanPages) {
     constexpr int HT_SIZE = 4096;
     constexpr uint32_t HT_MASK = HT_SIZE - 1;
-    __shared__ int32_t shKeys[HT_SIZE];    // 16,384 B
-    __shared__ uint32_t shMasks[HT_SIZE];  // 16,384 B
+    __shared__ int32_t shKeys[HT_SIZE];          // 16,384 B
+    __shared__ uint32_t shMasks[HT_SIZE >> 1];   //  8,192 B (2x 16-bit masks per uint32_t)
     __shared__ int shWarpCount[4];
     __shared__ int shWarpOff[4];
     __shared__ int shTotal;
@@ -1226,26 +1237,31 @@ __global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
     #pragma unroll 4
     for (int i = tid; i < HT_SIZE; i += 128) {
         shKeys[i] = -1;
+    }
+    #pragma unroll 4
+    for (int i = tid; i < (HT_SIZE >> 1); i += 128) {
         shMasks[i] = 0u;
     }
     __syncthreads();
 
     const int row = g * 4 + warp;
     bool failed = false;
-    auto addMask = [&](int page, uint32_t mask) {
+    auto addMask = [&](int page, uint32_t mask16) {
         uint32_t slot = (uint32_t(page) * 2654435761u) & HT_MASK;
         for (int probe = 0; probe < HT_SIZE; ++probe) {
             int32_t cur = shKeys[slot];
             if (cur == page) {
-                const uint32_t prev = atomicOr(&shMasks[slot], mask);
-                if (prev & mask) failed = true;
+                const uint32_t shifted = mask16 << ((slot & 1u) << 4);
+                const uint32_t prev = atomicOr(&shMasks[slot >> 1], shifted);
+                if (prev & shifted) failed = true;
                 return;
             }
             if (cur == -1) {
                 const int32_t old = atomicCAS(&shKeys[slot], -1, page);
                 if (old == -1 || old == page) {
-                    const uint32_t prev = atomicOr(&shMasks[slot], mask);
-                    if (prev & mask) failed = true;
+                    const uint32_t shifted = mask16 << ((slot & 1u) << 4);
+                    const uint32_t prev = atomicOr(&shMasks[slot >> 1], shifted);
+                    if (prev & shifted) failed = true;
                     return;
                 }
             }
@@ -1257,7 +1273,7 @@ __global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
     if (row < rows) {
         const int32_t *rowIdx = indices + uint64_t(row) * width;
         const int vec4 = width >> 2;
-        const uint32_t fullMask = 0x01010101u << warp;
+        const uint32_t fullMask16 = 0x1111u << warp;
         for (int j = lane; j < vec4; j += 32) {
             const int b = j << 2;
             const int t0 = rowIdx[b + 0];
@@ -1265,18 +1281,18 @@ __global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
             const int t2 = rowIdx[b + 2];
             const int t3 = rowIdx[b + 3];
             if (t0 >= 0 && (t0 & 3) == 0 && t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 && t3 < length) {
-                addMask(t0 >> 2, fullMask);
+                addMask(t0 >> 2, fullMask16);
             } else {
-                if (t0 >= 0 && t0 < length) addMask(t0 >> 2, 1u << ((t0 & 3) * 8 + warp));
-                if (t1 >= 0 && t1 < length) addMask(t1 >> 2, 1u << ((t1 & 3) * 8 + warp));
-                if (t2 >= 0 && t2 < length) addMask(t2 >> 2, 1u << ((t2 & 3) * 8 + warp));
-                if (t3 >= 0 && t3 < length) addMask(t3 >> 2, 1u << ((t3 & 3) * 8 + warp));
+                if (t0 >= 0 && t0 < length) addMask(t0 >> 2, 1u << (((t0 & 3) << 2) + warp));
+                if (t1 >= 0 && t1 < length) addMask(t1 >> 2, 1u << (((t1 & 3) << 2) + warp));
+                if (t2 >= 0 && t2 < length) addMask(t2 >> 2, 1u << (((t2 & 3) << 2) + warp));
+                if (t3 >= 0 && t3 < length) addMask(t3 >> 2, 1u << (((t3 & 3) << 2) + warp));
             }
         }
         const int tail = (vec4 << 2) + lane;
         if (tail < width) {
             const int t = rowIdx[tail];
-            if (t >= 0 && t < length) addMask(t >> 2, 1u << ((t & 3) * 8 + warp));
+            if (t >= 0 && t < length) addMask(t >> 2, 1u << (((t & 3) << 2) + warp));
         }
     }
     if (tid == 0) shTotal = 0;
@@ -1306,8 +1322,10 @@ __global__ __launch_bounds__(128) void Qwen4SparsePage4PlanHashBq4(
         if (valid) {
             const int dst = shWarpOff[warp] + __popc(ballot & lanePrefixMask);
             if (dst < maxPlanPages) {
+                const uint32_t m16 = (shMasks[idx >> 1] >> ((idx & 1) << 4)) & 0xffffu;
                 outPages[dst] = p;
-                outMasks[dst] = shMasks[idx];
+                outMasks[dst] = (m16 & 0x000fu) | ((m16 & 0x00f0u) << 4) |
+                                ((m16 & 0x0f00u) << 8) | ((m16 & 0xf000u) << 12);
             }
         }
     }
@@ -1638,10 +1656,10 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
             }
             const float newMax0 = fmaxf(rowMax[0], tMax0);
             const float newMax1 = fmaxf(rowMax[1], tMax1);
-            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : exp2f(rowMax[0] - newMax0);
-            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : exp2f(rowMax[1] - newMax1);
-            const float p0 = active ? exp2f(s0 - newMax0) : 0.0f;
-            const float p1 = active ? exp2f(s1 - newMax1) : 0.0f;
+            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[0] - newMax0);
+            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[1] - newMax1);
+            const float p0 = active ? qwen4FastExp2(s0 - newMax0) : 0.0f;
+            const float p1 = active ? qwen4FastExp2(s1 - newMax1) : 0.0f;
             float tSum0 = p0, tSum1 = p1;
             #pragma unroll
             for (int d = 8; d > 0; d >>= 1) {
@@ -1714,8 +1732,8 @@ __global__ __launch_bounds__(128, 3) void Qwen4SparseFlashPage4Sm75G4Bq4(
     }
     __syncthreads();
 
-    const float inv0 = shAlpha[accR0] > 0.0f ? (1.0f / shAlpha[accR0]) : 0.0f;
-    const float inv1 = shAlpha[accR1] > 0.0f ? (1.0f / shAlpha[accR1]) : 0.0f;
+    const float inv0 = shAlpha[accR0] > 0.0f ? __frcp_rn(shAlpha[accR0]) : 0.0f;
+    const float inv1 = shAlpha[accR1] > 0.0f ? __frcp_rn(shAlpha[accR1]) : 0.0f;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         accO[j].x[0] *= inv0; accO[j].x[1] *= inv0; accO[j].x[4] *= inv0; accO[j].x[5] *= inv0;
@@ -1923,6 +1941,13 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = kReg1;
         __syncthreads();
 
+        // M12C-5 Knife F: Issue raw V loads BEFORE QK WMMA so V HBM latency overlaps BOTH QK WMMA and Softmax!
+        RawKV vRaw0{}, vRaw1{};
+        const uint8_t vm0 = shTokMask[kvR0], vm1 = shTokMask[kvR1];
+        if (vm0) vRaw0 = loadRawKV(value, offVFor(kvR0) + kvC);
+        if (vm1) vRaw1 = loadRawKV(value, offVFor(kvR1) + kvC);
+        const uint8_t colMask = shTokMask[myCol16];
+
         // QK WMMA: 2 head-groups x 4 warps each split K=256 into 4x64 (full-rate 130 TFLOP/s FP16 accum!).
         wmma::fragment<wmma::accumulator, 16, 16, 16, half> qc;
         wmma::fill_fragment(qc, __float2half(0.0f));
@@ -1937,13 +1962,6 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
                 wmma::mma_sync(qc, qa, kb, qc);
             }
         }
-
-        // Issue raw V loads BEFORE barrier so HBM latency overlaps qkPart store + Softmax!
-        RawKV vRaw0{}, vRaw1{};
-        const uint8_t vm0 = shTokMask[kvR0], vm1 = shTokMask[kvR1];
-        if (vm0) vRaw0 = loadRawKV(value, offVFor(kvR0) + kvC);
-        if (vm1) vRaw1 = loadRawKV(value, offVFor(kvR1) + kvC);
-        const uint8_t colMask = shTokMask[myCol16];
         __syncthreads(); // shBuf.kv is now dead; safe to alias shBuf.qkPart
 
         wmma::store_matrix_sync(&shBuf.qkPart[hg][subW][0][0], qc, 16, wmma::mem_row_major);
@@ -1970,10 +1988,10 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq4(
             }
             const float newMax0 = fmaxf(rowMax[0], tMax0);
             const float newMax1 = fmaxf(rowMax[1], tMax1);
-            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : exp2f(rowMax[0] - newMax0);
-            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : exp2f(rowMax[1] - newMax1);
-            const float p0 = active ? exp2f(s0 - newMax0) : 0.0f;
-            const float p1 = active ? exp2f(s1 - newMax1) : 0.0f;
+            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[0] - newMax0);
+            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[1] - newMax1);
+            const float p0 = active ? qwen4FastExp2(s0 - newMax0) : 0.0f;
+            const float p1 = active ? qwen4FastExp2(s1 - newMax1) : 0.0f;
             float tSum0 = p0, tSum1 = p1;
             #pragma unroll
             for (int d = 8; d > 0; d >>= 1) {
@@ -2305,10 +2323,10 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G4Bq4Bn32(
             }
             const float newMax0 = fmaxf(rowMax[0], tMax0);
             const float newMax1 = fmaxf(rowMax[1], tMax1);
-            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : exp2f(rowMax[0] - newMax0);
-            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : exp2f(rowMax[1] - newMax1);
-            const float p0 = active ? exp2f(s0 - newMax0) : 0.0f;
-            const float p1 = active ? exp2f(s1 - newMax1) : 0.0f;
+            const float a0 = (rowMax[0] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[0] - newMax0);
+            const float a1 = (rowMax[1] <= -1.0e30f) ? 0.0f : qwen4FastExp2(rowMax[1] - newMax1);
+            const float p0 = active ? qwen4FastExp2(s0 - newMax0) : 0.0f;
+            const float p1 = active ? qwen4FastExp2(s1 - newMax1) : 0.0f;
             float tSum0 = p0, tSum1 = p1;
             #pragma unroll
             for (int d = 16; d > 0; d >>= 1) {
@@ -2386,8 +2404,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G4Bq4Bn32(
     }
     __syncthreads();
 
-    const float inv0 = shAlpha[accR0] > 0.0f ? (1.0f / shAlpha[accR0]) : 0.0f;
-    const float inv1 = shAlpha[accR1] > 0.0f ? (1.0f / shAlpha[accR1]) : 0.0f;
+    const float inv0 = shAlpha[accR0] > 0.0f ? __frcp_rn(shAlpha[accR0]) : 0.0f;
+    const float inv1 = shAlpha[accR1] > 0.0f ? __frcp_rn(shAlpha[accR1]) : 0.0f;
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         accO[j].x[0] *= inv0; accO[j].x[1] *= inv0; accO[j].x[4] *= inv0; accO[j].x[5] *= inv0;
