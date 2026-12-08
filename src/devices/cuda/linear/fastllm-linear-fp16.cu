@@ -4892,6 +4892,114 @@ __global__ void FastllmSm75SharedDownSigmoidKernel(
         if (lane == 0) out[size_t(r) * hidden + col] = acc[r] * gateSig[r];
     }
 }
+
+// M10C: 129-CTA x 64-thread split-K=2 in-CTA Shared GateUp+SwiGLU (all 56 SMs active, 100% __ldg).
+template <int ROWS>
+__global__ __launch_bounds__(64, 16)
+void FastllmSm75SharedGateUpSwigluSplitK2Kernel(
+        const float * __restrict__ x, const half * __restrict__ gateUpW,
+        const half * __restrict__ gateW, float * __restrict__ hiddenOut,
+        float * __restrict__ gateOut, int hidden, int inter) {
+    const int ch = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float sG[2][ROWS], sU[2][ROWS];
+    if (ch == inter) {
+        float acc[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+        for (int c = tid * 8; c < hidden; c += 512) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(gateW + c));
+            const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+            const float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]),
+                         w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const float4 a0 = __ldg(reinterpret_cast<const float4 *>(x + size_t(r) * hidden + c));
+                const float4 a1 = __ldg(reinterpret_cast<const float4 *>(x + size_t(r) * hidden + c + 4));
+                acc[r] = fmaf(a0.x, w0.x, fmaf(a0.y, w0.y, fmaf(a0.z, w1.x, fmaf(a0.w, w1.y, acc[r]))));
+                acc[r] = fmaf(a1.x, w2.x, fmaf(a1.y, w2.y, fmaf(a1.z, w3.x, fmaf(a1.w, w3.y, acc[r]))));
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+            if (lane == 0) sG[warp][r] = acc[r];
+        }
+        __syncthreads();
+        if (tid < ROWS) gateOut[tid] = 1.0f / (1.0f + expf(-(sG[0][tid] + sG[1][tid])));
+        return;
+    }
+    const half *wG = gateUpW + size_t(ch) * hidden;
+    const half *wU = gateUpW + size_t(ch + inter) * hidden;
+    float gAcc[ROWS], uAcc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) { gAcc[r] = 0.0f; uAcc[r] = 0.0f; }
+    for (int c = tid * 8; c < hidden; c += 512) {
+        const uint4 wg = __ldg(reinterpret_cast<const uint4 *>(wG + c));
+        const uint4 wu = __ldg(reinterpret_cast<const uint4 *>(wU + c));
+        const half2 *hg = reinterpret_cast<const half2 *>(&wg);
+        const half2 *hu = reinterpret_cast<const half2 *>(&wu);
+        const float2 g0 = __half22float2(hg[0]), g1 = __half22float2(hg[1]),
+                     g2 = __half22float2(hg[2]), g3 = __half22float2(hg[3]);
+        const float2 u0 = __half22float2(hu[0]), u1 = __half22float2(hu[1]),
+                     u2 = __half22float2(hu[2]), u3 = __half22float2(hu[3]);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float4 a0 = __ldg(reinterpret_cast<const float4 *>(x + size_t(r) * hidden + c));
+            const float4 a1 = __ldg(reinterpret_cast<const float4 *>(x + size_t(r) * hidden + c + 4));
+            gAcc[r] = fmaf(a0.x, g0.x, fmaf(a0.y, g0.y, fmaf(a0.z, g1.x, fmaf(a0.w, g1.y, gAcc[r]))));
+            gAcc[r] = fmaf(a1.x, g2.x, fmaf(a1.y, g2.y, fmaf(a1.z, g3.x, fmaf(a1.w, g3.y, gAcc[r]))));
+            uAcc[r] = fmaf(a0.x, u0.x, fmaf(a0.y, u0.y, fmaf(a0.z, u1.x, fmaf(a0.w, u1.y, uAcc[r]))));
+            uAcc[r] = fmaf(a1.x, u2.x, fmaf(a1.y, u2.y, fmaf(a1.z, u3.x, fmaf(a1.w, u3.y, uAcc[r]))));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            gAcc[r] += __shfl_down_sync(0xffffffffu, gAcc[r], off);
+            uAcc[r] += __shfl_down_sync(0xffffffffu, uAcc[r], off);
+        }
+        if (lane == 0) { sG[warp][r] = gAcc[r]; sU[warp][r] = uAcc[r]; }
+    }
+    __syncthreads();
+    if (tid < ROWS) {
+        const float g = sG[0][tid] + sG[1][tid];
+        const float u = sU[0][tid] + sU[1][tid];
+        hiddenOut[size_t(tid) * inter + ch] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+// M10C: Half-warp uint4 Shared Down+Sigmoid for inter=128 (256 CTAs x 128T, 1 load/elem).
+template <int ROWS>
+__global__ __launch_bounds__(128, 8)
+void FastllmSm75SharedDownSigmoidHalfWarp128Kernel(
+        const float * __restrict__ hIn, const half * __restrict__ downW,
+        const float * __restrict__ gateSig, float * __restrict__ out, int hidden) {
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
+    const int col = blockIdx.x * 8 + hw;
+    if (col >= hidden) return;
+    const int c = hl * 8;
+    const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(downW + size_t(col) * 128 + c));
+    const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+    const float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]),
+                 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(hIn + size_t(r) * 128 + c));
+        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(hIn + size_t(r) * 128 + c + 4));
+        float acc = fmaf(a0.x, w0.x, fmaf(a0.y, w0.y, fmaf(a0.z, w1.x, fmaf(a0.w, w1.y, 0.0f))));
+        acc = fmaf(a1.x, w2.x, fmaf(a1.y, w2.y, fmaf(a1.z, w3.x, fmaf(a1.w, w3.y, acc))));
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        if (hl == 0) out[size_t(r) * hidden + col] = acc * __ldg(gateSig + r);
+    }
+}
 } // namespace
 #endif
 
@@ -5123,13 +5231,23 @@ bool FastllmCudaQwen4SharedExpert(
           reinterpret_cast<uintptr_t>(gateWeight.cudaData)) & 15) == 0) {
         const int guGrid = (intermediate + 1 + 3) / 4;
         const int dnGrid = (inputWidth + 3) / 4;
+        const bool useFastShared = (rows >= 2 && (inputWidth % 512) == 0 && intermediate == 128);
 #define LAUNCH_SM75_SHARED(N) case N: \
-        FastllmSm75SharedGateUpSwigluKernel<N><<<guGrid, 128, 0, cudaStreamPerThread>>>( \
-            (const float *)input.cudaData, gateUpFp16, (const half *)gateWeight.cudaData, \
-            (float *)hidden.cudaData, (float *)gate.cudaData, inputWidth, intermediate); \
-        FastllmSm75SharedDownSigmoidKernel<N><<<dnGrid, 128, 0, cudaStreamPerThread>>>( \
-            (const float *)hidden.cudaData, downFp16, (const float *)gate.cudaData, \
-            (float *)output.cudaData, intermediate, inputWidth); \
+        if (useFastShared) { \
+            FastllmSm75SharedGateUpSwigluSplitK2Kernel<N><<<intermediate + 1, 64, 0, cudaStreamPerThread>>>( \
+                (const float *)input.cudaData, gateUpFp16, (const half *)gateWeight.cudaData, \
+                (float *)hidden.cudaData, (float *)gate.cudaData, inputWidth, intermediate); \
+            FastllmSm75SharedDownSigmoidHalfWarp128Kernel<N><<<inputWidth / 8, 128, 0, cudaStreamPerThread>>>( \
+                (const float *)hidden.cudaData, downFp16, (const float *)gate.cudaData, \
+                (float *)output.cudaData, inputWidth); \
+        } else { \
+            FastllmSm75SharedGateUpSwigluKernel<N><<<guGrid, 128, 0, cudaStreamPerThread>>>( \
+                (const float *)input.cudaData, gateUpFp16, (const half *)gateWeight.cudaData, \
+                (float *)hidden.cudaData, (float *)gate.cudaData, inputWidth, intermediate); \
+            FastllmSm75SharedDownSigmoidKernel<N><<<dnGrid, 128, 0, cudaStreamPerThread>>>( \
+                (const float *)hidden.cudaData, downFp16, (const float *)gate.cudaData, \
+                (float *)output.cudaData, intermediate, inputWidth); \
+        } \
         return cudaGetLastError() == cudaSuccess
         switch (rows) {
             LAUNCH_SM75_SHARED(1); LAUNCH_SM75_SHARED(2); LAUNCH_SM75_SHARED(3);

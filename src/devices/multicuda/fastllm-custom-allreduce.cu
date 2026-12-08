@@ -718,6 +718,69 @@ void FastllmCustomPush16BAllGatherKernel4(
     }
 }
 
+// M10C: 4-GPU 1-CTA CUDA-graph-safe Posted-Push Top-1 Greedy Merge across TP4 vocab shards.
+// Uses exact qwen4_tp::Top1Before bit-reversed lane tie-breaking, writing winning tokenId (int32 + float)
+// directly into device memory on all 4 GPUs with zero host sync.
+__global__ __launch_bounds__(32, 4)
+void FastllmCustomPushTop1MergeKernel4(
+        const float * __restrict__ localTop2, int vocabOffset,
+        int32_t * __restrict__ outTokenId, float * __restrict__ outTokenFloat,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rank, CustomArPush16BPtrs4 peers) {
+    const int lane = threadIdx.x;
+    uint32_t tag = 0, myId = 0, myValBits = 0;
+    if (lane == 0) {
+        tag = selfFlag->step[0] + 1;
+        selfFlag->step[0] = tag;
+        myId = static_cast<uint32_t>(int(localTop2[0] + 1e-3f) + vocabOffset);
+        myValBits = __float_as_uint(localTop2[1]);
+    }
+    tag = __shfl_sync(0xffffffffu, tag, 0);
+    myId = __shfl_sync(0xffffffffu, myId, 0);
+    myValBits = __shfl_sync(0xffffffffu, myValBits, 0);
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
+    const uint2 myPair = make_uint2(myId, myValBits);
+
+    if (lane < 4 && lane != rank) {
+        const size_t off = base + size_t(rank) * kCustomArPush16BSlotBytes;
+        *reinterpret_cast<uint2 *>(peers.buf[lane] + off) = myPair;
+        CustomArStoreRelease(&allFlags.flag[lane]->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][lane]) != tag) {}
+    }
+    __syncthreads();
+    if (lane == 0) {
+        auto mergeOne = [](uint2 cand, int &bestId, float &bestVal) {
+            const int cid = static_cast<int>(cand.x);
+            const float cval = __uint_as_float(cand.y);
+            bool better = false;
+            if (cval != bestVal) {
+                better = cval > bestVal;
+            } else {
+                const uint32_t ord = __brev(static_cast<uint32_t>(cid & 255)) >> 24;
+                const uint32_t bestOrd = __brev(static_cast<uint32_t>(bestId & 255)) >> 24;
+                better = (ord < bestOrd) || (ord == bestOrd && cid < bestId);
+            }
+            if (better) { bestId = cid; bestVal = cval; }
+        };
+        const uint2 p0 = (rank == 0) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 0 * kCustomArPush16BSlotBytes));
+        const uint2 p1 = (rank == 1) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 1 * kCustomArPush16BSlotBytes));
+        const uint2 p2 = (rank == 2) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 2 * kCustomArPush16BSlotBytes));
+        const uint2 p3 = (rank == 3) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 3 * kCustomArPush16BSlotBytes));
+        int bestId = static_cast<int>(p0.x);
+        float bestVal = __uint_as_float(p0.y);
+        mergeOne(p1, bestId, bestVal);
+        mergeOne(p2, bestId, bestVal);
+        mergeOne(p3, bestId, bestVal);
+        if (outTokenId) *outTokenId = bestId;
+        if (outTokenFloat) {
+            const float bf = static_cast<float>(bestId);
+            *reinterpret_cast<float4 *>(outTokenFloat) = make_float4(bf, bf, bf, bf);
+        }
+    }
+}
+
 template <typename T, int Ranks, bool OwnerOnly = false>
 __global__ __launch_bounds__(kCustomArThreads, 1)
 void FastllmCustomAllReduceKernel(CustomArPointers rankData,
@@ -4605,6 +4668,45 @@ bool FastllmCudaCustomPushAllGather4(const void *localIn, void *fullOut,
         state.hcPushFlags,
         state.hcPushFlags.flag[rank],
         rows, localVecs, rank, state.hcPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaCustomPushTop1Merge4Ready(int deviceId) {
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) return true;
+    }
+    return false;
+}
+
+bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
+                                     void *outTokenId, void *outTokenFloat,
+                                     int deviceId) {
+    if (!localTop2 || (!outTokenId && !outTokenFloat)) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
+        return false;
+    }
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPushTop1MergeKernel4<<<1, 32, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const float *>(localTop2), vocabOffset,
+        reinterpret_cast<int32_t *>(outTokenId),
+        reinterpret_cast<float *>(outTokenFloat),
+        state.hcPushPtrs.buf[rank],
+        state.hcPushFlags,
+        state.hcPushFlags.flag[rank],
+        rank, state.hcPushPtrs);
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

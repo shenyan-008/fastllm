@@ -34,6 +34,9 @@ bool FastllmCudaQwen4Tp4AcquireHcWeightsAsync(
         fastllm::Data &fullDownOut, fastllm::Data &fullUpOut, fastllm::Data &fullInjOut,
         void (*barrierFn)(void *), void *barrierCtx);
 void FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(int rank, const int *devices4, int slot);
+bool FastllmCudaCustomPushTop1Merge4Ready(int deviceId);
+bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
+                                     void *outTokenId, void *outTokenFloat, int deviceId);
 #endif
 #include <random>
 #include "utils/qwen38_hybrid.h"
