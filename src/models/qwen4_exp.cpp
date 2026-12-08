@@ -7448,6 +7448,50 @@ namespace fastllm {
             targetHiddenStates.dims[2] == this->hcCount * this->embed_dim,
             "Qwen4-Exp MTP received misaligned target states.");
 
+#ifdef USE_CUDA
+        // M12C-8b: Sub-chunk long MTP draft prefill (>2048 rows, e.g. chunk=8192) into 2048-row slices
+        // so runPrefix() never holds 4x 256 MiB FP32 + 128 MiB FP16 simultaneously (~864 MiB peak VRAM saved!).
+        constexpr int kMtpMaxSubChunk = 2048;
+        if (sequence > kMtpMaxSubChunk && deviceTokenIds == nullptr &&
+            targetHiddenStates.dataDevice == DataDevice::CUDA &&
+            targetHiddenStates.cudaData != nullptr && !targetHiddenStates.multiDeviceData) {
+            const int width = this->hcCount * this->embed_dim;
+            int lastToken = -1;
+            for (int off = 0; off < sequence; off += kMtpMaxSubChunk) {
+                const int subLen = std::min(kMtpMaxSubChunk, sequence - off);
+                const bool isLast = (off + subLen == sequence);
+                Data subHidden;
+                subHidden.isFake = false;
+                subHidden.cudaDataBorrowed = true;
+                subHidden.multiDeviceData = false;
+                subHidden.dataDevice = DataDevice::CUDA;
+                subHidden.dataDeviceIds = targetHiddenStates.dataDeviceIds;
+                subHidden.dataType = targetHiddenStates.dataType;
+                subHidden.UpdateUnitSize();
+                subHidden.dims = {1, subLen, width};
+                subHidden.strides = {size_t(subLen) * width, size_t(width), 1};
+                subHidden.expansionDims.clear();
+                subHidden.expansionSize = size_t(subLen) * width;
+                subHidden.expansionBytes = subHidden.expansionSize * subHidden.unitSize;
+                subHidden.cudaData = static_cast<uint8_t *>(targetHiddenStates.cudaData) +
+                                     size_t(off) * size_t(width) * targetHiddenStates.unitSize;
+                std::vector<int> subTokens(inputTokens.begin() + off, inputTokens.begin() + off + subLen);
+                std::vector<int> subPositions(positions.begin() + off, positions.begin() + off + subLen);
+                lastToken = RunMtpDraft(
+                    state, subHidden, subTokens, subPositions,
+                    isLast ? nextMultiHidden : nullptr,
+                    isLast ? sampleToken : false,
+                    nullptr,
+                    isLast ? sampledTokenIds : nullptr,
+                    isLast ? sampledTokenValues : nullptr,
+                    isLast ? sampledTokenOffset : 0,
+                    isLast ? topProbability : nullptr,
+                    embeddingMutex);
+            }
+            return lastToken;
+        }
+#endif
+
         std::vector<float> tokenValues(sequence);
         std::vector<float> positionValues(sequence);
         for (int i = 0; i < sequence; i++) {
@@ -7626,15 +7670,18 @@ namespace fastllm {
                     this->weight["mtp.pre_fc_norm_embedding.weight"],
                     this->rms_norm_eps, normalizedEmbeds);
             Linear(normalizedEmbeds, this->weight["mtp.fc_embedding.weight"], Data(), projectedEmbeds);
+            if (!prefixSegment && !draftGraphSegment) normalizedEmbeds.FreeSpace();
             RMSNorm(prefixHidden,
                     this->weight["mtp.pre_fc_norm_hidden.weight"],
                     this->rms_norm_eps, normalizedHidden);
             normalizedHidden.Reshape({1, sequence * this->hcCount, this->embed_dim});
             Linear(normalizedHidden, this->weight["mtp.fc_hidden.weight"], Data(), projectedHidden);
+            if (!prefixSegment && !draftGraphSegment) normalizedHidden.FreeSpace();
             projectedHidden.Reshape({1, sequence, this->hcCount, this->embed_dim});
             projectedEmbeds.Reshape({1, sequence, 1, this->embed_dim});
             Qwen4CastLike(projectedEmbeds, projectedHidden);
             RepeatAddTo(projectedHidden, projectedEmbeds, 2, this->hcCount);
+            if (!prefixSegment && !draftGraphSegment) projectedEmbeds.FreeSpace();
             projectedHidden.Reshape({1, sequence, this->hcCount * this->embed_dim});
             HcGroupedRMSNorm(projectedHidden,
                 this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm,
