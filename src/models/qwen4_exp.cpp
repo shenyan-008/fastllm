@@ -7449,9 +7449,9 @@ namespace fastllm {
             "Qwen4-Exp MTP received misaligned target states.");
 
 #ifdef USE_CUDA
-        // M12C-8b: Sub-chunk long MTP draft prefill (>2048 rows, e.g. chunk=8192) into 2048-row slices
-        // so runPrefix() never holds 4x 256 MiB FP32 + 128 MiB FP16 simultaneously (~864 MiB peak VRAM saved!).
-        constexpr int kMtpMaxSubChunk = 2048;
+        // M12C-8c: Sub-chunk long MTP draft prefill (>1024 rows, e.g. chunk=8192) into 1024-row slices
+        // so runPrefix() peak VRAM stays ~96 MiB (saving ~1,056 MiB vs 8192-row un-chunked MTP prefill!).
+        constexpr int kMtpMaxSubChunk = 1024;
         if (sequence > kMtpMaxSubChunk && deviceTokenIds == nullptr &&
             targetHiddenStates.dataDevice == DataDevice::CUDA &&
             targetHiddenStates.cudaData != nullptr && !targetHiddenStates.multiDeviceData) {
