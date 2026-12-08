@@ -215,7 +215,9 @@ namespace fastllm {
         }
         // The same operator handles one request, concurrent target verification
         // and the draft. Unsupported storage/geometry keeps the original path.
-        if (!wholeDenseGraph && threadTpRank < 0) {
+        const bool pairSplitKv = Qwen4IsPagedKV(pastKey) && pastKey.pagedKVCacheData &&
+            pastKey.pagedKVCacheData->kvShardHalf >= 0;
+        if (pairSplitKv || (!wholeDenseGraph && threadTpRank < 0)) {
             Data q, k, v, localContext;
             Data &context = outputProjectionInput ? *outputProjectionInput : localContext;
             FullAttentionProjections prepared{&q,&k,&v};
@@ -229,6 +231,7 @@ namespace fastllm {
                 }
                 return true;
             }
+            AssertInFastLLM(!pairSplitKv, "Qwen4 Pair-Split-KV graph attention failed.");
         }
         const std::string indexer = attention + "indexer.";
         constexpr int batch = 1;

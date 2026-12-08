@@ -13447,8 +13447,10 @@ namespace fastllm {
                         budget.fixed += tensor->GetBytes();
                     } else {
                         if (tensor->dims.size() != 3) return;
-                        budget.kv += GetDataBytes(tensor->dataType, 1,
+                        const long long tokBytes = GetDataBytes(tensor->dataType, 1,
                             (long long)tensor->dims[0] * tensor->dims[2]);
+                        const bool pairSplitPool = target.first->qsaPairSplitKvTp4 && (fullPageLen % 8) == 0;
+                        budget.kv += pairSplitPool ? (tokBytes / 2) : tokBytes;
                     }
                 }
                 auto shapeOf = [](const Data &tensor) {
@@ -13665,16 +13667,19 @@ namespace fastllm {
                     FastllmCudaSetDevice(shape.device);
                     const int pageLen = linear ? 1 : std::max(1, GetPageLen());
                     const int pages = linear ? linearSlots : (reservedCapacity + pageLen - 1) / pageLen;
+                    const bool pairSplitPool = !linear && targets[rank].first->qsaPairSplitKvTp4 && (pageLen % 8) == 0;
+                    const int physPageLen = pairSplitPool ? (pageLen / 2) : pageLen;
                     std::vector<int> dimensions;
                     if (linear) {
                         dimensions = shape.dims;
                         dimensions.insert(dimensions.begin(), linearSlots);
                     } else {
-                        dimensions = {pages, pageLen, shape.dims[0], shape.dims[2]};
+                        dimensions = {pages, physPageLen, shape.dims[0], shape.dims[2]};
                     }
                     manager->type = linear ? PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE
                                            : PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
                     manager->pageLen = pageLen;
+                    manager->kvShardHalf = pairSplitPool ? (int(rank) & 1) : -1;
                     tensor.Resize(dimensions);
                     tensor.Allocate();
                     manager->SetMaxPages(pages);

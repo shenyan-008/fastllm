@@ -2460,7 +2460,8 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
         int32_t * __restrict__ planPages,
         uint32_t * __restrict__ planMasks,
         int32_t * __restrict__ planCounts,
-        int rows, int width, int length, int maxPlanPages) {
+        int rows, int width, int length, int maxPlanPages,
+        int kvShardHalf = -1, int kvPageLen = 0) {
     constexpr int HT_SIZE = 2048;
     constexpr uint32_t HT_MASK = HT_SIZE - 1;
     __shared__ int32_t shKeys[HT_SIZE];        // 8,192 B
@@ -2486,7 +2487,12 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
 
     const int row = g * 2 + warp;
     bool failed = false;
+    const int halfPage = kvPageLen >> 1;
     auto addMask = [&](int page, uint32_t mask8) {
+        if (kvShardHalf >= 0 && kvPageLen > 0) {
+            const int inPage = (page << 2) % kvPageLen;
+            if ((inPage >= halfPage) != (kvShardHalf != 0)) return;
+        }
         uint32_t slot = (uint32_t(page) * 2654435761u) & HT_MASK;
         for (int probe = 0; probe < HT_SIZE; ++probe) {
             int32_t cur = shKeys[slot];
@@ -2588,7 +2594,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         int length, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride,
         float scale, Qwen4CacheAddress address,
-        const half * __restrict__ gate = nullptr) {
+        const half * __restrict__ gate = nullptr,
+        float2 * __restrict__ lseOut = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     using namespace nvcuda;
     __shared__ __align__(32) half shQ[16][264];            //  8,448 B
@@ -2599,6 +2606,7 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
     __shared__ __align__(32) half shQkPart[4][16][32];     //  4,096 B
     __shared__ __align__(32) half shP[16][32];             //  1,024 B
     __shared__ float shAlpha[16];                          //     64 B
+    __shared__ float shRowMax[16];                         //     64 B
     __shared__ uint64_t shPageBaseK[8];                    //     64 B
     __shared__ uint64_t shPageBaseV[8];                    //     64 B
     __shared__ int32_t shTok[32];                          //    128 B
@@ -2859,8 +2867,19 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
     if (lane == 0) {
         shAlpha[rA] = rowSum[0];
         shAlpha[rB] = rowSum[1];
+        if (lseOut) {
+            shRowMax[rA] = rowMax[0];
+            shRowMax[rB] = rowMax[1];
+        }
     }
     __syncthreads();
+    if (lseOut && tid < 16) {
+        const int q = tid >> 3;
+        const int h = tid & 7;
+        if (q < activeQ) {
+            lseOut[uint64_t(firstHead + h) * sequence + (qStart + q)] = make_float2(shRowMax[tid], shAlpha[tid]);
+        }
+    }
 
     const float inv0 = shAlpha[accR0] > 0.0f ? __frcp_rn(shAlpha[accR0]) : 0.0f;
     const float inv1 = shAlpha[accR1] > 0.0f ? __frcp_rn(shAlpha[accR1]) : 0.0f;
@@ -2909,4 +2928,84 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         __syncthreads();
     }
 #endif
+}
+
+// M13-E: Exact base-2 LSE merge + optional sigmoid output gate for prefill Pair-Split-KV.
+// localO: [8, seq, 256] FP16, localLse: [8, seq] float2{max_log2, sum},
+// peerO: [4, seq, 256] FP16, peerLse: [4, seq] float2{max_log2, sum}.
+// If gate != nullptr: output is token-major [1, seq, 4*256] FP16 (gated).
+// If gate == nullptr: output is head-major  [4, seq, 256]   FP16 (ungated).
+__global__ void Qwen4PairSplitKvMergeGateKernel(
+        const half * __restrict__ localO, const float2 * __restrict__ localLse,
+        const half * __restrict__ peerO, const float2 * __restrict__ peerLse,
+        const half * __restrict__ gate, half * __restrict__ output,
+        int sequence, int localHalf) {
+    const int totalVecs = 4 * sequence * 32; // 4 heads * seq * (256/8) uint4s
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < totalVecs; idx += gridDim.x * blockDim.x) {
+        const int c8 = idx & 31;
+        const int rowHead = idx >> 5;
+        const int row = rowHead % sequence;
+        const int h = rowHead / sequence; // 0..3
+        const int localH = localHalf * 4 + h;
+        const float2 lA = localLse[uint64_t(localH) * sequence + row];
+        const float2 lB = peerLse[uint64_t(h) * sequence + row];
+        const bool hasA = (lA.y > 0.0f && lA.x > -1.0e30f);
+        const bool hasB = (lB.y > 0.0f && lB.x > -1.0e30f);
+        float wA = 0.0f, wB = 0.0f;
+        if (hasA && hasB) {
+            const float mx = fmaxf(lA.x, lB.x);
+            const float eA = lA.y * qwen4FastExp2(lA.x - mx);
+            const float eB = lB.y * qwen4FastExp2(lB.x - mx);
+            const float inv = __frcp_rn(eA + eB);
+            wA = eA * inv;
+            wB = eB * inv;
+        } else if (hasA) {
+            wA = 1.0f;
+        } else if (hasB) {
+            wB = 1.0f;
+        }
+        union { uint4 u4; half2 h2[4]; } vA, vB, vOut;
+        vA.u4 = __ldg(reinterpret_cast<const uint4 *>(localO + (uint64_t(localH) * sequence + row) * 256) + c8);
+        vB.u4 = __ldg(reinterpret_cast<const uint4 *>(peerO + (uint64_t(h) * sequence + row) * 256) + c8);
+        if (gate) {
+            const uint64_t tokOff = (uint64_t(row) * 4 + h) * 32 + c8;
+            union { uint4 u4; half2 h2[4]; } vG;
+            vG.u4 = __ldg(reinterpret_cast<const uint4 *>(gate) + tokOff);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 a = __half22float2(vA.h2[k]);
+                const float2 b = __half22float2(vB.h2[k]);
+                const float2 g = __half22float2(vG.h2[k]);
+                vOut.h2[k] = __floats2half2_rn(
+                    fmaf(a.x, wA, b.x * wB) * __frcp_rn(1.0f + __expf(-g.x)),
+                    fmaf(a.y, wA, b.y * wB) * __frcp_rn(1.0f + __expf(-g.y)));
+            }
+            reinterpret_cast<uint4 *>(output)[tokOff] = vOut.u4;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 a = __half22float2(vA.h2[k]);
+                const float2 b = __half22float2(vB.h2[k]);
+                vOut.h2[k] = __floats2half2_rn(fmaf(a.x, wA, b.x * wB), fmaf(a.y, wA, b.y * wB));
+            }
+            reinterpret_cast<uint4 *>(output + (uint64_t(h) * sequence + row) * 256)[c8] = vOut.u4;
+        }
+    }
+}
+
+// M13-E: Merge peer's half-page tokens into dense gathered K/V ([kvHeads, len, 256] FP16) for short/dense prefill.
+__global__ void Qwen4PairMergeDenseKVKernel(
+        uint4 * __restrict__ localK, uint4 * __restrict__ localV,
+        const uint4 * __restrict__ peerK, const uint4 * __restrict__ peerV,
+        const int32_t * __restrict__ indices, int kvHeads, int len, int kvShardHalf, int pageLen) {
+    const int halfLen = pageLen >> 1;
+    const int totalVecs = kvHeads * len * 32;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < totalVecs; idx += gridDim.x * blockDim.x) {
+        const int selected = (idx >> 5) % len;
+        const int tok = indices ? indices[selected] : selected;
+        if (tok >= 0 && ((tok % pageLen) >= halfLen) != (kvShardHalf != 0)) {
+            localK[idx] = __ldg(peerK + idx);
+            localV[idx] = __ldg(peerV + idx);
+        }
+    }
 }

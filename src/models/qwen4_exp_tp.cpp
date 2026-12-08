@@ -654,10 +654,18 @@ namespace fastllm {
         tp.bf16MoeReduce = canReduceBF16 && (useCustomMoeAtype ? moeAtype : dataType) == BFLOAT16;
         // The prefill merge accumulates in FP32 and rounds once for transport.
         tp.bf16PrefillMoeReduce = canReduceBF16 && (!useCustomMoeAtype || moeAtype == BFLOAT16);
+        const char *qsaPairEnv = std::getenv("FASTLLM_QWEN4_QSA_PAIR_SPLIT_KV");
         const char *qsaSplitEnv = std::getenv("FASTLLM_QWEN4_QSA_LAYER_SPLIT");
-        const bool enableQsaLayerSplit = count == 4 && num_key_value_heads == 2 &&
+        const bool canPairSplit = count == 4 && num_key_value_heads == 2 &&
+            (num_attention_heads % 4) == 0 && (std::max(1, GetPageLen()) % 8) == 0 &&
+            !tp.hybrid.hostMoe && FastllmCudaRuntimeArch() == 75;
+        const bool explicitLayerSplit = (qsaSplitEnv && qsaSplitEnv[0] == '1');
+        const bool enableQsaPairSplit = canPairSplit &&
+            ((qsaPairEnv && qsaPairEnv[0] != '\0') ? (qsaPairEnv[0] != '0') : !explicitLayerSplit);
+        const bool enableQsaLayerSplit = !enableQsaPairSplit && count == 4 && num_key_value_heads == 2 &&
             (num_attention_heads % 2) == 0 && !tp.hybrid.hostMoe &&
             FastllmCudaRuntimeArch() == 75 && !(qsaSplitEnv && qsaSplitEnv[0] == '0');
+        this->qsaPairSplitKvTp4 = enableQsaPairSplit;
         this->qsaLayerSplitTp4 = enableQsaLayerSplit;
         const bool enableHcShard = ShouldShardHcTp4();
         const int hcShardLayers = enableHcShard ? Qwen4TpShardedHcLayerLimit() : 0;
@@ -667,6 +675,7 @@ namespace fastllm {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
+            model->qsaPairSplitKvTp4 = enableQsaPairSplit;
             model->qsaLayerSplitTp4 = enableQsaLayerSplit;
             model->tpShardedHc = enableHcShard;
             model->tpShardedHcLayers = hcShardLayers;
@@ -962,9 +971,10 @@ namespace fastllm {
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
 #endif
-        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, hcShard=%d, fp8Dense=%d [%d tensors: %.1f->%.1f MiB, saved %.1f MiB/GPU]).\n",
+        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, qsaPairSplitKv=%d, hcShard=%d, fp8Dense=%d [%d tensors: %.1f->%.1f MiB, saved %.1f MiB/GPU]).\n",
                     count, num_k_heads / count, num_v_heads / count, num_attention_heads / count,
-                    std::max(1, num_key_value_heads / count), enableQsaLayerSplit ? 1 : 0, enableHcShard ? 1 : 0,
+                    std::max(1, num_key_value_heads / count), enableQsaLayerSplit ? 1 : 0,
+                    enableQsaPairSplit ? 1 : 0, enableHcShard ? 1 : 0,
                     enableFp8Dense ? 1 : 0, fp8DenseCountRank0,
                     fp8DenseOrigBytesRank0 / (1024.0 * 1024.0),
                     fp8DenseNewBytesRank0 / (1024.0 * 1024.0),

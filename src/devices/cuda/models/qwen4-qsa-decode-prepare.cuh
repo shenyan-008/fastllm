@@ -86,6 +86,7 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         index + uint64_t(row) * (g.indexHeads + 1) * dim + h * dim;
     const float *weight = isQ ? qn : isK ? kn : iqn;
     const int cachePos = r.meta[0] + token;
+    if (isK && !r.address.OwnsToken(cachePos)) return;
     half *dst = isQ ? query + (uint64_t(row) * g.heads + h) * dim :
         (!isK) ? indexQuery + (uint64_t(row) * g.indexHeads + h) * dim :
         (!r.address.residentSlots ? r.key + r.address.Offset(false, h, cachePos, r.keyStride) : nullptr);

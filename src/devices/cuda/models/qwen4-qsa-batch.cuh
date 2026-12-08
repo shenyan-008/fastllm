@@ -5,6 +5,11 @@
 #pragma once
 #include <set>
 
+bool FastllmCudaCustomPairExchangeQ4Ready(int deviceId);
+bool FastllmCudaCustomPairExchangeQ4(const void *localQ, void *fullQ, int rows, int deviceId);
+bool FastllmCudaCustomPairMergeOLseGate4(const void *localO, const void *localML,
+                                         const void *qgate, void *output, int rows, int deviceId);
+
 namespace fastllm_qsa_batch {
 struct Request {
     half *key, *value;
@@ -581,7 +586,7 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
             (uint64_t(row) * g.heads + kvh * groups + firstHead + i / D) * D + i % D]) : 0;
     for (int i = tid; i < Chunk; i += 256) {
         const int id = valid && chunk * Chunk + i < width ? indices[uint64_t(row) * width + chunk * Chunk + i] : -1;
-        ids[i] = id >= 0 && id < length ? id : -1;
+        ids[i] = id >= 0 && id < length && r.address.OwnsToken(id) ? id : -1;
         if (ids[i] >= 0) {
             keyOffsets[i] = r.address.Offset(false,kvh,id,r.keyStride);
             valueOffsets[i] = r.address.Offset(true,kvh,id,r.valueStride);
@@ -709,7 +714,7 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
         q[i/D][i%D]=valid&&i/D<heads ? __half2float(query[(uint64_t(row)*g.heads+kvh*groups+firstHead+i/D)*D+i%D]):0;
     for(int i=tid;i<Chunk;i+=256) {
         const int id=valid&&chunk*Chunk+i<width?indices[uint64_t(row)*width+chunk*Chunk+i]:-1;
-        ids[i]=id>=0&&id<length?id:-1;
+        ids[i]=id>=0&&id<length&&r.address.OwnsToken(id)?id:-1;
         if(ids[i]>=0){ko[i]=r.address.Offset(false,kvh,id,r.keyStride);vo[i]=r.address.Offset(true,kvh,id,r.valueStride);}
     }
     __syncthreads();
@@ -937,6 +942,34 @@ void LaunchAttentionTC(const AttentionCase &c) {
                 MergeGateParallel<D, Chunk><<<dim3(c.g.heads * (D / 32), count), 256, 0, cudaStreamPerThread>>>(
                     c.g, partialO, partialML, c.gate, c.output, first);
             }
+            first += count;
+        }
+    };
+    if (c.indirectPacks) {
+        for (const auto &pack : *c.indirectPacks) runOne(pack);
+    } else {
+        for (const auto &pack : *c.packs) runOne(pack);
+    }
+}
+template<int D, int H, int Chunk>
+void LaunchAttentionTCPairSplit(const AttentionCase &c, half *localO, float2 *localML) {
+    const int splits = (c.g.budget + c.g.ratio - 2 + Chunk) / Chunk;
+    const int tiles = (c.g.heads / c.g.keyHeads + H - 1) / H;
+    float *partialO = c.scratch;
+    float2 *partialML = reinterpret_cast<float2*>(c.scratch + uint64_t(c.totalRows) * c.g.heads * splits * D);
+    auto runOne = [&](const auto &pack) {
+        using PackT = std::decay_t<decltype(pack)>;
+        for (int first = pack.first; first < pack.first + pack.rows;) {
+            const int count = std::min(65535, pack.first + pack.rows - first);
+            auto attend = [&](auto fp8) {
+                AttentionTC<D, H, Chunk, PackT, decltype(fp8)::value>
+                    <<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
+                        pack, c.g, c.query, c.indices, partialO, partialML, first);
+            };
+            if (c.fp8) attend(std::true_type{});
+            else attend(std::false_type{});
+            MergeLocalMLVec4Kernel<D, Chunk><<<dim3(c.g.heads, count), 256, 0, cudaStreamPerThread>>>(
+                c.g, partialO, partialML, localO, localML, first);
             first += count;
         }
     };
@@ -1248,7 +1281,8 @@ bool FastllmCudaQwen4QSABatchGraph(
         indexProjection.Count(0) != uint64_t(rows)*(indexHeads+1)*indexDim) return false;
     const bool pagedDecode = std::all_of(requests.begin(),requests.end(),[ratio](const auto &r) {
         return r.rows == 1 && r.meta->Count(0) == FastllmQwen4PagedDecodeMeta::words &&
-            r.key->isPagedKVCache && r.key->pageLen % ratio == 0 && r.key->pageIndex == r.value->pageIndex;
+            r.key->isPagedKVCache && r.key->pageLen % ratio == 0 && r.key->pageIndex == r.value->pageIndex &&
+            (!r.key->pagedKVCacheData || r.key->pagedKVCacheData->kvShardHalf < 0);
     }) && FastllmCudaFlashInferSupported();
     if (pagedBatchMeta && (!onDevice(*pagedBatchMeta, INT32) || !dense(*pagedBatchMeta) ||
         pagedBatchMeta->Count(0) < uint64_t(rows) * FastllmQwen4PagedDecodeMeta::batchStride)) return false;
@@ -1261,9 +1295,15 @@ bool FastllmCudaQwen4QSABatchGraph(
                    (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.value)) % 16 == 0) &&
                    (r.key->strides[0] % 8 == 0 && r.value->strides[0] % 8 == 0);
         });
+    const bool pairSplit = !pagedDecode && allowTC && heads == 4 && keyHeads == 1 && headDim == 256 &&
+        rows > 0 && rows <= 60 &&
+        requests.front().key->isPagedKVCache && requests.front().key->pagedKVCacheData &&
+        requests.front().key->pagedKVCacheData->kvShardHalf >= 0 &&
+        FastllmCudaCustomPairExchangeQ4Ready(device);
+    const int attnHeads = pairSplit ? (heads * 2) : heads;
     const int splits = allowTC ? (width + 31) / 32 : (width + 63) / 64;
     Data query(FLOAT16,{rows,heads,headDim}), indexQuery(FLOAT16,{rows,indexHeads,indexDim}),
-        indices(INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,heads,headDim+2});
+        indices(INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,attnHeads,headDim+2});
     output.dataType = FLOAT16;output.UpdateUnitSize();output.Resize({1,rows,heads*headDim});
     for (Data *d : {&query,&indexQuery,&indices,&scratch,&output}) {
         if (pagedDecode && d == &scratch) continue;
@@ -1313,6 +1353,27 @@ bool FastllmCudaQwen4QSABatchGraph(
         GatePaged<<<size_t(rows)*heads,headDim,0,cudaStreamPerThread>>>((half*)output.cudaData,
             (const half*)queryGate.cudaData,headDim);
         return cudaPeekAtLastError() == cudaSuccess;
+    }
+    if (pairSplit) {
+        Data fullQuery(FLOAT16, {rows, 8, headDim}), localO(FLOAT16, {rows, 8, headDim}),
+            localML(FLOAT32, {rows, 8, 2});
+        for (Data *d : {&fullQuery, &localO, &localML}) {
+            d->ToDevice(CUDA, std::vector<int>{device}, false);
+            d->Allocate(false);
+        }
+        AssertInFastLLM(FastllmCudaCustomPairExchangeQ4(query.cudaData, fullQuery.cudaData, rows, device),
+            "Qwen pair-split Q exchange failed");
+        Geometry gFull = g;
+        gFull.heads = 8;
+        AttentionCase opPair{&packs, gFull, (const half*)fullQuery.cudaData, (const half*)queryGate.cudaData,
+            (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData, rows, true, nullptr, fp8KV};
+        LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess &&
+            FastllmCudaCustomPairMergeOLseGate4(localO.cudaData, localML.cudaData,
+                queryGate.cudaData, output.cudaData, rows, device),
+            "Qwen pair-split O/LSE merge failed");
+        DeviceSync();
+        return true;
     }
     // Only stateless attention is benchmarked: mutable KV/tails above execute
     // once, while every candidate reads the same frozen state and selection.
@@ -1469,9 +1530,15 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                    (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.value)) % 16 == 0) &&
                    (r.key->strides[0] % 8 == 0 && r.value->strides[0] % 8 == 0);
         });
+    const bool pairSplit = allowTC && heads == 4 && keyHeads == 1 && headDim == 256 &&
+        rows > 0 && rows <= 60 &&
+        requests.front().key->isPagedKVCache && requests.front().key->pagedKVCacheData &&
+        requests.front().key->pagedKVCacheData->kvShardHalf >= 0 &&
+        FastllmCudaCustomPairExchangeQ4Ready(device);
+    const int attnHeads = pairSplit ? (heads * 2) : heads;
     const int splits = allowTC ? (width + 31) / 32 : (width + 63) / 64;
     Data query(FLOAT16, {rows, heads, headDim}), indexQuery(FLOAT16, {rows, indexHeads, indexDim}),
-        indices(INT32, {rows, width}), scratch(FLOAT32, {rows, splits, heads, headDim + 2});
+        indices(INT32, {rows, width}), scratch(FLOAT32, {rows, splits, attnHeads, headDim + 2});
     output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, rows, heads * headDim});
     for (Data *d : {&query, &indexQuery, &indices, &scratch, &output}) {
         d->ToDevice(CUDA, std::vector<int>{device}, false);
@@ -1486,6 +1553,29 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
             queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
             pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75);
+
+    if (pairSplit) {
+        Data fullQuery(FLOAT16, {rows, 8, headDim}), localO(FLOAT16, {rows, 8, headDim}),
+            localML(FLOAT32, {rows, 8, 2});
+        for (Data *d : {&fullQuery, &localO, &localML}) {
+            d->ToDevice(CUDA, std::vector<int>{device}, false);
+            d->Allocate(false);
+        }
+        AssertInFastLLM(FastllmCudaCustomPairExchangeQ4(query.cudaData, fullQuery.cudaData, rows, device),
+            "Qwen indirect pair-split Q exchange failed");
+        Geometry gFull = g;
+        gFull.heads = 8;
+        AttentionCase opPair{nullptr, gFull, (const half*)fullQuery.cudaData, (const half*)queryGate.cudaData,
+            (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,
+            rows, true, &indirectPacks, fp8KV};
+        LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess &&
+            FastllmCudaCustomPairMergeOLseGate4(localO.cudaData, localML.cudaData,
+                queryGate.cudaData, output.cudaData, rows, device),
+            "Qwen indirect pair-split O/LSE merge failed");
+        DeviceSync();
+        return true;
+    }
 
     AttentionCase operation{nullptr, g, (const half*)query.cudaData, (const half*)queryGate.cudaData,
         (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,

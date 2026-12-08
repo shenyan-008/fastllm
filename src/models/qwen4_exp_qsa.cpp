@@ -43,6 +43,23 @@ bool FastllmCudaQwen4QSASelectTp2Begin(
         fastllm::Data &indices, int keyLength,
         int heads, int headDim, int tokenBudget,
         int compressRatio, int queryStart);
+bool FastllmCudaQwen4GatherKVPairSplit(
+        int rank, const int *devices4,
+        const fastllm::Data &key, const fastllm::Data &value,
+        const fastllm::Data &indices, fastllm::Data &denseKey, fastllm::Data &denseValue,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx);
+bool FastllmCudaQwen4PairSplitSparsePrefill(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value, const fastllm::Data &indices,
+        const fastllm::Data *gate, fastllm::Data &output, float scale,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx);
+bool FastllmCudaQwen4CausalPrefillPairSplit(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value, const fastllm::Data &indices,
+        fastllm::Data &output, int groups, float scale, int previousLength,
+        int denseContextLimit, void (*pairBarrierFn)(void *), void *pairBarrierCtx);
 bool FastllmCudaQwen4QSASelectTp2Finish(
         int rank, int peerRank, const int *devices4, fastllm::Data &indices,
         int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
@@ -1882,18 +1899,42 @@ namespace fastllm {
             AssertInFastLLM(ok, "Qwen4 async TP QSA select finish failed.");
         }
 #endif
+        const bool pairSplitKv = Qwen4IsPagedKV(pastKey) && pastKey.pagedKVCacheData &&
+            pastKey.pagedKVCacheData->kvShardHalf >= 0 && threadTpRank >= 0 &&
+            threadTpOwner && threadTpOwner->devices.size() == 4;
         if (!qsaIndices.dims.empty()) {
             bool splitCausalAttention = false;
 #ifdef USE_CUDA
             if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {
                 Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
-                splitCausalAttention = FastllmCudaQwen4CausalPrefill(
-                    query, pastKey, pastValue, qsaIndices, context, attentionGroup,
-                    attentionScale, previousLength,
-                    std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
-                if (!splitCausalAttention && sequence > 1)
-                    fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
-                        query, pastKey, pastValue, qsaIndices, gate, gatedContext, attentionScale);
+                if (pairSplitKv) {
+#if !defined(USE_ROCM)
+                    struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, threadTpRank >> 1};
+                    auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
+                    splitCausalAttention = FastllmCudaQwen4CausalPrefillPairSplit(
+                        threadTpRank, threadTpOwner->devices.data(),
+                        query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                        attentionScale, previousLength,
+                        std::max(this->indexerBudget, kQwen4SparsePrefillMinContext),
+                        pairBar, &pairCtx);
+                    if (!splitCausalAttention) {
+                        fusedOutput = FastllmCudaQwen4PairSplitSparsePrefill(
+                            threadTpRank, threadTpOwner->devices.data(),
+                            query, pastKey, pastValue, qsaIndices, &gate, gatedContext,
+                            attentionScale, pairBar, &pairCtx);
+                    }
+                    AssertInFastLLM(splitCausalAttention || fusedOutput,
+                        "Qwen4 Pair-Split-KV sparse prefill failed.\n");
+#endif
+                } else {
+                    splitCausalAttention = FastllmCudaQwen4CausalPrefill(
+                        query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                        attentionScale, previousLength,
+                        std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
+                    if (!splitCausalAttention && sequence > 1)
+                        fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
+                            query, pastKey, pastValue, qsaIndices, gate, gatedContext, attentionScale);
+                }
             }
 #endif
             if (!splitCausalAttention && !fusedOutput) {
@@ -1902,7 +1943,7 @@ namespace fastllm {
                                      attentionScale, context);
             }
         } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || fp8KV) {
-            if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+            if (!pairSplitKv && Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
                 pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
                 Data qs, ps, pages, last;
                 GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
@@ -1924,8 +1965,26 @@ namespace fastllm {
                 denseValue.ToDevice(DataDevice::CUDA, pastValue.dataDeviceIds, false);
                 denseKey.Allocate();
                 denseValue.Allocate();
-                AssertInFastLLM(FastllmCudaQwen4GatherKV(pastKey, pastValue, indices, denseKey, denseValue),
-                                "Qwen4 masked paged attention gather failed.\n");
+#if !defined(USE_ROCM)
+                if (pairSplitKv) {
+                    struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, threadTpRank >> 1};
+                    auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
+                    AssertInFastLLM(FastllmCudaQwen4GatherKVPairSplit(
+                                        threadTpRank, threadTpOwner->devices.data(),
+                                        pastKey, pastValue, indices, denseKey, denseValue,
+                                        pairBar, &pairCtx),
+                                    "Qwen4 pair-split masked paged attention gather failed.\n");
+                } else
+#endif
+                {
+                    AssertInFastLLM(FastllmCudaQwen4GatherKV(pastKey, pastValue, indices, denseKey, denseValue),
+                                    "Qwen4 masked paged attention gather failed.\n");
+                }
+                if (pairSplitKv && qsaMask.dims.empty() && sequence > 1 && qsaDeviceCompatibleMask) {
+                    Data causal = Qwen4BuildCausalMask(previousLength, sequence);
+                    causal.ToDevice(DataDevice::CUDA, query.dataDeviceIds);
+                    ToDataType(causal, qsaMask, query.dataType);
+                }
                 Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, 1);
 #endif
             }

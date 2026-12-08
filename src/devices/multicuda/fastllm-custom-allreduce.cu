@@ -485,6 +485,7 @@ struct CustomArPush16BFlagPtrs4 { CustomArPush16BFlag4 *flag[4]; };
 struct CustomArCombineFlagPtrs4 { CustomArCombineFlag4 *flag[4]; };
 constexpr size_t kCustomArPush16BSlotBytes = 16384 + 128;
 constexpr size_t kCustomArPush16BFrameBytes = kCustomArPush16BSlotBytes * 4;
+constexpr size_t kCustomArPairFrameBytes = 131072; // 128 KiB -> fits up to 60 rows of [4, 256] FP16 + float2 ML
 
 // 4-GPU Device-Only PIX P2P Broadcast (up to 256 KiB, 16B aligned, 3 rotating frames).
 // Eliminates NCCL host-proxy wakeup (~1.3-1.6ms stall) inside CUDA Graphs.
@@ -921,6 +922,135 @@ void FastllmCustomPushTop1MergeKernel4(
             const float bf = static_cast<float>(bestId);
             *reinterpret_cast<float4 *>(outTokenFloat) = make_float4(bf, bf, bf, bf);
         }
+    }
+}
+
+// M13-E: CUDA-graph-safe 1-CTA Pair-Split-KV Q exchange between peer ranks (0<->1, 2<->3).
+// localQ: [rows, 4, 256] FP16 -> fullQ: [rows, 8, 256] FP16.
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomPairExchangeQ4Kernel(
+        const uint4 * __restrict__ localQ, uint4 * __restrict__ fullQ,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rows, int rank, CustomArPush16BPtrs4 peers) {
+    __shared__ uint32_t sStep;
+    if (threadIdx.x == 0) {
+        sStep = selfFlag->step[0] + 1;
+        selfFlag->step[0] = sStep;
+    }
+    __syncthreads();
+    const uint32_t tag = sStep;
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPairFrameBytes;
+    const int peer = rank ^ 1;
+    const int localHalf = rank & 1;
+    const int peerHalf = localHalf ^ 1;
+    const int totalVecs = rows * 128; // 4 heads * 256 halves / 8 = 128 uint4/row
+    uint4 *peerDst = reinterpret_cast<uint4 *>(peers.buf[peer] + base);
+    const uint4 *localSrc = reinterpret_cast<const uint4 *>(localBuf + base);
+    for (int idx = threadIdx.x; idx < totalVecs; idx += 256) {
+        const uint4 v = localQ[idx];
+        peerDst[idx] = v;
+        const int row = idx >> 7;
+        const int sub = idx & 127;
+        fullQ[row * 256 + localHalf * 128 + sub] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        CustomArStoreRelease(&allFlags.flag[peer]->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][peer]) != tag) {}
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < totalVecs; idx += 256) {
+        const int row = idx >> 7;
+        const int sub = idx & 127;
+        fullQ[row * 256 + peerHalf * 128 + sub] = __ldcg(localSrc + idx);
+    }
+}
+
+// M13-E: CUDA-graph-safe 1-CTA Pair-Split-KV (O, max, sum) exchange + exact FP32 LSE merge + sigmoid gate.
+// localO: [rows, 8, 256] FP16 (normalized), localML: [rows, 8] float2{max_e, sum_e},
+// qgate: [rows, 4, 512] FP16 -> output: [rows, 4, 256] FP16.
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomPairMergeOLseGate4Kernel(
+        const uint4 * __restrict__ localO, const float2 * __restrict__ localML,
+        const uint4 * __restrict__ qgate, uint4 * __restrict__ output,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rows, int rank, CustomArPush16BPtrs4 peers) {
+    __shared__ uint32_t sStep;
+    if (threadIdx.x == 0) {
+        sStep = selfFlag->step[0] + 1;
+        selfFlag->step[0] = sStep;
+    }
+    __syncthreads();
+    const uint32_t tag = sStep;
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPairFrameBytes;
+    const int peer = rank ^ 1;
+    const int localHalf = rank & 1;
+    const int peerHalf = localHalf ^ 1;
+    const int totalVecs = rows * 128;
+    const size_t oBytes = size_t(totalVecs) * 16;
+    uint4 *peerODst = reinterpret_cast<uint4 *>(peers.buf[peer] + base);
+    uint2 *peerMLDst = reinterpret_cast<uint2 *>(peers.buf[peer] + base + oBytes);
+    for (int idx = threadIdx.x; idx < totalVecs; idx += 256) {
+        const int row = idx >> 7;
+        const int sub = idx & 127;
+        peerODst[idx] = localO[row * 256 + peerHalf * 128 + sub];
+    }
+    const int totalHeads = rows * 4;
+    for (int i = threadIdx.x; i < totalHeads; i += 256) {
+        const int row = i >> 2;
+        const int h = i & 3;
+        const float2 ml = localML[row * 8 + peerHalf * 4 + h];
+        peerMLDst[i] = make_uint2(__float_as_uint(ml.x), __float_as_uint(ml.y));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        CustomArStoreRelease(&allFlags.flag[peer]->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][peer]) != tag) {}
+    }
+    __syncthreads();
+    const uint4 *peerOSrc = reinterpret_cast<const uint4 *>(localBuf + base);
+    const uint2 *peerMLSrc = reinterpret_cast<const uint2 *>(localBuf + base + oBytes);
+    for (int idx = threadIdx.x; idx < totalVecs; idx += 256) {
+        const int row = idx >> 7;
+        const int sub = idx & 127;
+        const int h = sub >> 5;
+        const int c8 = sub & 31;
+        const float2 mlA = localML[row * 8 + localHalf * 4 + h];
+        const uint2 mlBRaw = __ldcg(peerMLSrc + row * 4 + h);
+        const float2 mlB = make_float2(__uint_as_float(mlBRaw.x), __uint_as_float(mlBRaw.y));
+        const bool hasA = (mlA.y > 0.0f && mlA.x > -1.0e30f);
+        const bool hasB = (mlB.y > 0.0f && mlB.x > -1.0e30f);
+        float wA = 0.0f, wB = 0.0f;
+        if (hasA && hasB) {
+            const float mx = fmaxf(mlA.x, mlB.x);
+            const float eA = mlA.y * __expf(mlA.x - mx);
+            const float eB = mlB.y * __expf(mlB.x - mx);
+            const float inv = 1.0f / (eA + eB);
+            wA = eA * inv;
+            wB = eB * inv;
+        } else if (hasA) {
+            wA = 1.0f;
+        } else if (hasB) {
+            wB = 1.0f;
+        }
+        union { uint4 u4; half2 h2[4]; } vA, vB, vG, vOut;
+        vA.u4 = localO[row * 256 + localHalf * 128 + sub];
+        vB.u4 = __ldcg(peerOSrc + idx);
+        vG.u4 = qgate[(row * 4 + h) * 64 + 32 + c8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 a = __half22float2(vA.h2[k]);
+            const float2 b = __half22float2(vB.h2[k]);
+            const float2 g = __half22float2(vG.h2[k]);
+            const float m0 = fmaf(a.x, wA, b.x * wB) * __frcp_rn(1.0f + __expf(-g.x));
+            const float m1 = fmaf(a.y, wA, b.y * wB) * __frcp_rn(1.0f + __expf(-g.y));
+            vOut.h2[k] = __floats2half2_rn(m0, m1);
+        }
+        output[idx] = vOut.u4;
     }
 }
 
@@ -2050,6 +2180,9 @@ struct CustomArState {
     CustomArPush16BPtrs4 hcPushPtrs{};
     CustomArPush16BFlagPtrs4 hcPushFlags{};
     bool hcPushReady = false;
+    CustomArPush16BPtrs4 pairPushPtrs{};
+    CustomArPush16BFlagPtrs4 pairPushFlags{};
+    bool pairPushReady = false;
     CustomArPush16BPtrs4 bcastPtrs{};
     CustomArBcastFlagPtrs4 bcastFlags{};
     bool bcastReady = false;
@@ -2137,6 +2270,8 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
             collect(rank, state.combinePushFlags.flag[rank]);
             collect(rank, state.hcPushPtrs.buf[rank]);
             collect(rank, state.hcPushFlags.flag[rank]);
+            collect(rank, state.pairPushPtrs.buf[rank]);
+            collect(rank, state.pairPushFlags.flag[rank]);
             collect(rank, state.bcastPtrs.buf[rank]);
             collect(rank, state.bcastFlags.flag[rank]);
         }
@@ -2150,6 +2285,9 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
     state.hcPushPtrs = CustomArPush16BPtrs4{};
     state.hcPushFlags = CustomArPush16BFlagPtrs4{};
     state.hcPushReady = false;
+    state.pairPushPtrs = CustomArPush16BPtrs4{};
+    state.pairPushFlags = CustomArPush16BFlagPtrs4{};
+    state.pairPushReady = false;
     state.bcastPtrs = CustomArPush16BPtrs4{};
     state.bcastFlags = CustomArBcastFlagPtrs4{};
     state.bcastReady = false;
@@ -4597,6 +4735,33 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
                 if (state.hcPushFlags.flag[rank]) { FastllmCudaFree(state.hcPushFlags.flag[rank]); state.hcPushFlags.flag[rank] = nullptr; }
             }
         }
+        bool pairOk = true;
+        const size_t pairBufBytes = kCustomArPairFrameBytes * 3;
+        for (int rank = 0; rank < 4 && pairOk; ++rank) {
+            FastllmCudaSetDevice(devices[rank]);
+            void *b = FastllmCudaMalloc(pairBufBytes);
+            void *f = FastllmCudaMalloc(sizeof(CustomArPush16BFlag4));
+            if (!b || !f ||
+                cudaMemset(b, 0, pairBufBytes) != cudaSuccess ||
+                cudaMemset(f, 0, sizeof(CustomArPush16BFlag4)) != cudaSuccess) {
+                cudaGetLastError();
+                if (b) FastllmCudaFree(b);
+                if (f) FastllmCudaFree(f);
+                pairOk = false;
+                break;
+            }
+            state.pairPushPtrs.buf[rank] = static_cast<char *>(b);
+            state.pairPushFlags.flag[rank] = static_cast<CustomArPush16BFlag4 *>(f);
+        }
+        if (pairOk) {
+            state.pairPushReady = true;
+        } else {
+            for (int rank = 0; rank < 4; ++rank) {
+                FastllmCudaSetDevice(devices[rank]);
+                if (state.pairPushPtrs.buf[rank]) { FastllmCudaFree(state.pairPushPtrs.buf[rank]); state.pairPushPtrs.buf[rank] = nullptr; }
+                if (state.pairPushFlags.flag[rank]) { FastllmCudaFree(state.pairPushFlags.flag[rank]); state.pairPushFlags.flag[rank] = nullptr; }
+            }
+        }
         bool bcOk = true;
         const size_t bcBufBytes = kCustomBcastFrameBytes * 3;
         for (int rank = 0; rank < 4 && bcOk; ++rank) {
@@ -4955,6 +5120,66 @@ bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
         state.hcPushFlags,
         state.hcPushFlags.flag[rank],
         rank, state.hcPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaCustomPairExchangeQ4Ready(int deviceId) {
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.pairPushReady || state.devices.size() != 4) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) return true;
+    }
+    return false;
+}
+
+bool FastllmCudaCustomPairExchangeQ4(const void *localQ, void *fullQ, int rows, int deviceId) {
+    if (!localQ || !fullQ || rows <= 0 || rows > 60) return false;
+    if ((((uintptr_t)localQ | (uintptr_t)fullQ) & 15u) != 0) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.pairPushReady || state.devices.size() != 4) return false;
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPairExchangeQ4Kernel<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(localQ),
+        reinterpret_cast<uint4 *>(fullQ),
+        state.pairPushPtrs.buf[rank],
+        state.pairPushFlags,
+        state.pairPushFlags.flag[rank],
+        rows, rank, state.pairPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaCustomPairMergeOLseGate4(const void *localO, const void *localML,
+                                         const void *qgate, void *output, int rows, int deviceId) {
+    if (!localO || !localML || !qgate || !output || rows <= 0 || rows > 60) return false;
+    if ((((uintptr_t)localO | (uintptr_t)qgate | (uintptr_t)output) & 15u) != 0) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.pairPushReady || state.devices.size() != 4) return false;
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    FastllmCustomPairMergeOLseGate4Kernel<<<1, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(localO),
+        reinterpret_cast<const float2 *>(localML),
+        reinterpret_cast<const uint4 *>(qgate),
+        reinterpret_cast<uint4 *>(output),
+        state.pairPushPtrs.buf[rank],
+        state.pairPushFlags,
+        state.pairPushFlags.flag[rank],
+        rows, rank, state.pairPushPtrs);
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

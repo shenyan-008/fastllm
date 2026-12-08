@@ -1187,9 +1187,15 @@ namespace {
         const int32_t *keyPages = nullptr;
         const int32_t *valuePages = nullptr;
         int pageLen = 0, heads = 0, headDim = 0;
+        int kvShardHalf = -1;
         bool fp8 = false;
         const int *residentSlots = nullptr;
         void *hostKey = nullptr, *hostValue = nullptr;
+
+        __device__ __forceinline__ bool OwnsToken(int token) const {
+            if (kvShardHalf < 0 || pageLen <= 0) return true;
+            return ((token % pageLen) >= (pageLen >> 1)) == (kvShardHalf != 0);
+        }
 
         template <typename T>
         __device__ __forceinline__ const T *Read(
@@ -1220,6 +1226,7 @@ namespace {
         template <typename T>
         __device__ __forceinline__ void StoreEncoded(
                 bool value, T *base, int head, int token, uint64_t stride, int col, T v) const {
+            if (!OwnsToken(token)) return;
             if (!residentSlots) {
                 base[Offset(value, head, token, stride) + col] = v;
                 return;
@@ -1258,7 +1265,12 @@ namespace {
                 bool value, int head, int token, uint64_t stride) const {
             if (pageLen == 0) return (uint64_t)head * stride + (uint64_t)token * headDim;
             const int page = (value ? valuePages : keyPages)[token / pageLen];
-            return (((uint64_t)page * pageLen + token % pageLen) * heads + head) * headDim;
+            const int inPage = token % pageLen;
+            if (kvShardHalf >= 0) {
+                const int halfLen = pageLen >> 1;
+                return (((uint64_t)page * halfLen + (inPage - kvShardHalf * halfLen)) * heads + head) * headDim;
+            }
+            return (((uint64_t)page * pageLen + inPage) * heads + head) * headDim;
         }
     };
 
@@ -1288,6 +1300,9 @@ namespace {
             address.keyPages = (const int32_t*)key.cudaData;
             address.valuePages = (const int32_t*)value.cudaData;
             address.pageLen = key.pageLen;
+            fastllm::AssertInFastLLM(key.pagedKVCacheData->kvShardHalf == value.pagedKVCacheData->kvShardHalf,
+                "Qwen4 paged KV shard half mismatch.\n");
+            address.kvShardHalf = key.pagedKVCacheData->kvShardHalf;
         }
         return address;
     }
@@ -5990,7 +6005,7 @@ namespace {
             const int selected = (item / headDim) % width;
             const int head = item / ((uint64_t)width * headDim);
             const int sourceToken = indices[selected];
-            if (sourceToken >= 0 && sourceToken < keyLength) {
+            if (sourceToken >= 0 && sourceToken < keyLength && address.OwnsToken(sourceToken)) {
                 compactKey[item] = address.Load(false, key, head, sourceToken, keyHeadStride, column);
                 compactValue[item] = address.Load(true, value, head, sourceToken, valueHeadStride, column);
             } else {
@@ -6213,6 +6228,7 @@ namespace {
         __syncthreads();
         for (int head = warp; head < qHeads + kvHeads; head += blockDim.x / 32) {
             const bool isQuery = head < qHeads;
+            if (!isQuery && !address.OwnsToken(previous + token)) continue;
             const int h = isQuery ? head : head - qHeads;
             const half *input = isQuery ? qGate + (uint64_t(row) * qHeads + h) * 512 :
                                           key + (uint64_t(row) * kvHeads + h) * 256;
@@ -13265,6 +13281,11 @@ struct Qwen4Tp4P2PState {
     cudaEvent_t evQsaPush[4] = {};
     cudaEvent_t evQsaDone[4] = {};
     bool qsaUsedOnce[4] = {false, false, false, false};
+    // M13-E Pair-Split-KV P2P exchange state
+    void *pairPeerDst0[4] = {};
+    void *pairPeerDst1[4] = {};
+    cudaEvent_t evPairReady[4] = {};
+    cudaEvent_t evPairPush[4] = {};
 };
 static Qwen4Tp4P2PState g_qwen4Tp4P2P;
 
@@ -13314,7 +13335,9 @@ static bool EnsureQwen4Tp4P2PInit(const int *devices4) {
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPush1[i], cudaEventDisableTiming) != cudaSuccess ||
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaLocalReady[i], cudaEventDisableTiming) != cudaSuccess ||
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaPush[i], cudaEventDisableTiming) != cudaSuccess ||
-                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaDone[i], cudaEventDisableTiming) != cudaSuccess)) {
+                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaDone[i], cudaEventDisableTiming) != cudaSuccess ||
+                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPairReady[i], cudaEventDisableTiming) != cudaSuccess ||
+                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPairPush[i], cudaEventDisableTiming) != cudaSuccess)) {
             ok = false;
         }
         for (int j = 0; j < 4 && ok; ++j) {
@@ -14258,6 +14281,304 @@ bool FastllmCudaQwen4QSASelectTp2(
     return FastllmCudaQwen4QSASelectTp2Finish(
         rank, peerRank, devices4, indices, rows, keyLength, tokenBudget, compressRatio, queryStart,
         pairBarrierFn, barrierCtx);
+}
+
+// M13-E: Half-Page Pair-Split-KV P2P prefill helpers (peer pairs 0<->1 and 2<->3).
+bool FastllmCudaQwen4PairExchangeBuffers(
+        int rank, const int *devices4,
+        const void *send0, void *recv0, size_t bytes0,
+        const void *send1, void *recv1, size_t bytes1,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx) {
+    if (rank < 0 || rank >= 4 || !devices4 || !pairBarrierFn || !send0 || !recv0 || bytes0 == 0)
+        return false;
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int peer = rank ^ 1;
+    const int myDev = devices4[rank];
+    const int peerDev = devices4[peer];
+    cudaSetDevice(myDev);
+    cudaStream_t stream = cudaStreamPerThread;
+    cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+    cudaEventRecord(g_qwen4Tp4P2P.evPairReady[rank], stream);
+    cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evPairReady[rank], 0);
+    g_qwen4Tp4P2P.pairPeerDst0[rank] = recv0;
+    g_qwen4Tp4P2P.pairPeerDst1[rank] = recv1;
+    pairBarrierFn(pairBarrierCtx);
+    cudaError_t err = cudaMemcpyPeerAsync(g_qwen4Tp4P2P.pairPeerDst0[peer], peerDev, send0, myDev, bytes0, dmaStream);
+    if (err == cudaSuccess && bytes1 > 0 && send1 && g_qwen4Tp4P2P.pairPeerDst1[peer]) {
+        err = cudaMemcpyPeerAsync(g_qwen4Tp4P2P.pairPeerDst1[peer], peerDev, send1, myDev, bytes1, dmaStream);
+    }
+    cudaEventRecord(g_qwen4Tp4P2P.evPairPush[rank], dmaStream);
+    pairBarrierFn(pairBarrierCtx);
+    cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[peer], 0);
+    cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[rank], 0);
+    return err == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4GatherKVPairSplit(
+        int rank, const int *devices4,
+        const fastllm::Data &key, const fastllm::Data &value,
+        const fastllm::Data &indices, fastllm::Data &denseKey, fastllm::Data &denseValue,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx) {
+#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
+    return false;
+#else
+    using namespace fastllm;
+    const auto address = Qwen4GetCacheAddress(key, value);
+    if (address.kvShardHalf < 0 || address.pageLen <= 0 || address.headDim != 256 ||
+        denseKey.dataType != FLOAT16 || denseValue.dataType != FLOAT16) {
+        return FastllmCudaQwen4GatherKV(key, value, indices, denseKey, denseValue);
+    }
+    if (!FastllmCudaQwen4GatherKV(key, value, indices, denseKey, denseValue)) return false;
+    const int dev = devices4[rank];
+    cudaSetDevice(dev);
+    const size_t kvBytes = denseKey.GetBytes();
+    Data peerK(FLOAT16, denseKey.dims), peerV(FLOAT16, denseValue.dims);
+    peerK.cudaWorkspace = denseKey.cudaWorkspace;
+    peerV.cudaWorkspace = denseValue.cudaWorkspace;
+    peerK.ToDevice(CUDA, {dev}, false); peerK.Allocate(false);
+    peerV.ToDevice(CUDA, {dev}, false); peerV.Allocate(false);
+    if (!FastllmCudaQwen4PairExchangeBuffers(
+            rank, devices4, denseKey.cudaData, peerK.cudaData, kvBytes,
+            denseValue.cudaData, peerV.cudaData, kvBytes, pairBarrierFn, pairBarrierCtx)) {
+        return false;
+    }
+    const int kvHeads = denseKey.dims[0];
+    const int len = denseKey.dims[1];
+    const int totalVecs = kvHeads * len * 32;
+    const int blocks = std::min(1024, (totalVecs + 255) / 256);
+    Qwen4PairMergeDenseKVKernel<<<blocks, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<uint4 *>(denseKey.cudaData),
+        reinterpret_cast<uint4 *>(denseValue.cudaData),
+        reinterpret_cast<const uint4 *>(peerK.cudaData),
+        reinterpret_cast<const uint4 *>(peerV.cudaData),
+        static_cast<const int32_t *>(indices.cudaData),
+        kvHeads, len, address.kvShardHalf, address.pageLen);
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+
+bool FastllmCudaQwen4PairSplitSparsePrefill(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value, const fastllm::Data &indices,
+        const fastllm::Data *gate, fastllm::Data &output, float scale,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx) {
+#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
+    return false;
+#else
+    using namespace fastllm;
+    const int dev = devices4[rank];
+    cudaSetDevice(dev);
+    const auto address = Qwen4GetCacheAddress(key, value);
+    const auto *keyData = static_cast<const half *>(Qwen4CachePayload(key));
+    const auto *valueData = static_cast<const half *>(Qwen4CachePayload(value));
+    if (FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast() ||
+        address.kvShardHalf < 0 || address.pageLen <= 0 || (address.pageLen % 8) != 0 ||
+        !keyData || !valueData || (reinterpret_cast<uintptr_t>(keyData) & 15) ||
+        (reinterpret_cast<uintptr_t>(valueData) & 15) || Qwen4GetKvMem(key) ||
+        query.dataType != FLOAT16 || query.dims.size() != 3 ||
+        query.dims[0] != 4 || query.dims[2] != 256 || key.dims[0] != 1 || key.dims[2] != 256 ||
+        indices.dims.size() != 2 || indices.dims[0] != query.dims[1] || indices.dims[1] > 2052) {
+        return false;
+    }
+    const int rows = query.dims[1], width = indices.dims[1];
+    const int numPages = (key.dims[1] + 3) / 4;
+    if (rows <= 0 || numPages <= 0) return false;
+    const half *gatePtr = gate ? static_cast<const half *>(gate->cudaData) : nullptr;
+    if (gatePtr && (reinterpret_cast<uintptr_t>(gatePtr) & 15)) return false;
+
+    static thread_local int pairSpDev = -1;
+    if (pairSpDev != dev) {
+        cudaFuncSetAttribute(Qwen4SparsePage4PlanHashBq2, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaGetLastError();
+        pairSpDev = dev;
+    }
+
+    const int localHalf = rank & 1;
+    const int peerHalf = localHalf ^ 1;
+    const size_t qHalfBytes = size_t(4) * rows * 256 * sizeof(half);
+    Data fullQ(FLOAT16, {8, rows, 256});
+    fullQ.cudaWorkspace = query.cudaWorkspace;
+    fullQ.ToDevice(CUDA, {dev}, false);
+    fullQ.Allocate(false);
+    cudaMemcpyAsync(static_cast<uint8_t *>(fullQ.cudaData) + localHalf * qHalfBytes,
+                    query.cudaData, qHalfBytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+    if (!FastllmCudaQwen4PairExchangeBuffers(
+            rank, devices4, query.cudaData,
+            static_cast<uint8_t *>(fullQ.cudaData) + peerHalf * qHalfBytes, qHalfBytes,
+            nullptr, nullptr, 0, pairBarrierFn, pairBarrierCtx)) {
+        return false;
+    }
+
+    const int numGroups = (rows + 1) / 2;
+    const int maxPlanPages = std::min(numPages, 2 * ((width + 3) / 4 + 1));
+    const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
+    const size_t masksBytes = (size_t(numGroups) * maxPlanPages * sizeof(uint32_t) + 255) & ~size_t(255);
+    const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
+    const size_t planNeed = pagesBytes + masksBytes + countsBytes;
+    size_t planAvail = 0;
+    bool ownPlan = false;
+    void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
+    if (!planScratch || planAvail < planNeed) {
+        if (planScratch) FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+        return false;
+    }
+    auto *base = static_cast<uint8_t *>(planScratch);
+    auto *planPages = reinterpret_cast<int32_t *>(base);
+    auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
+    auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
+
+    Data localO(FLOAT16, {8, rows, 256}), localLse(FLOAT32, {8, rows, 2});
+    localO.cudaWorkspace = query.cudaWorkspace; localO.ToDevice(CUDA, {dev}, false); localO.Allocate(false);
+    localLse.cudaWorkspace = query.cudaWorkspace; localLse.ToDevice(CUDA, {dev}, false); localLse.Allocate(false);
+
+    Qwen4SparsePage4PlanHashBq2<<<numGroups, 64, 0, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(indices.cudaData),
+        planPages, planMasks, planCounts,
+        rows, width, key.dims[1], maxPlanPages,
+        address.kvShardHalf, address.pageLen);
+    const float roundedScale = __half2float(__float2half_rn(scale));
+    if (address.fp8) {
+        Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true><<<dim3(numGroups, 1), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(fullQ.cudaData), keyData, valueData,
+            planPages, planMasks, planCounts,
+            static_cast<half *>(localO.cudaData),
+            rows, 8, key.dims[1], maxPlanPages,
+            key.strides[0], value.strides[0], roundedScale, address, nullptr,
+            reinterpret_cast<float2 *>(localLse.cudaData));
+    } else {
+        Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false><<<dim3(numGroups, 1), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(fullQ.cudaData), keyData, valueData,
+            planPages, planMasks, planCounts,
+            static_cast<half *>(localO.cudaData),
+            rows, 8, key.dims[1], maxPlanPages,
+            key.strides[0], value.strides[0], roundedScale, address, nullptr,
+            reinterpret_cast<float2 *>(localLse.cudaData));
+    }
+    const auto errFlash = cudaGetLastError();
+    if (ownPlan) DeviceSync();
+    FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+    fullQ.FreeSpace();
+    if (errFlash != cudaSuccess) return false;
+
+    const size_t oHalfBytes = size_t(4) * rows * 256 * sizeof(half);
+    const size_t lseHalfBytes = size_t(4) * rows * sizeof(float2);
+    Data peerO(FLOAT16, {4, rows, 256}), peerLse(FLOAT32, {4, rows, 2});
+    peerO.cudaWorkspace = query.cudaWorkspace; peerO.ToDevice(CUDA, {dev}, false); peerO.Allocate(false);
+    peerLse.cudaWorkspace = query.cudaWorkspace; peerLse.ToDevice(CUDA, {dev}, false); peerLse.Allocate(false);
+    if (!FastllmCudaQwen4PairExchangeBuffers(
+            rank, devices4,
+            static_cast<const uint8_t *>(localO.cudaData) + peerHalf * oHalfBytes, peerO.cudaData, oHalfBytes,
+            static_cast<const uint8_t *>(localLse.cudaData) + peerHalf * lseHalfBytes, peerLse.cudaData, lseHalfBytes,
+            pairBarrierFn, pairBarrierCtx)) {
+        return false;
+    }
+
+    if (gate) {
+        Qwen4AttentionAllocate(output, *gate, gate->dims, false);
+    } else {
+        output.dataType = FLOAT16;
+        output.UpdateUnitSize();
+        output.cudaWorkspace = query.cudaWorkspace;
+        output.Resize(query.dims);
+        output.ToDevice(CUDA, {dev}, false);
+        output.Allocate(false);
+    }
+    const int totalVecs = 4 * rows * 32;
+    const int mergeBlocks = std::min(1024, (totalVecs + 255) / 256);
+    Qwen4PairSplitKvMergeGateKernel<<<mergeBlocks, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(localO.cudaData),
+        reinterpret_cast<const float2 *>(localLse.cudaData),
+        static_cast<const half *>(peerO.cudaData),
+        reinterpret_cast<const float2 *>(peerLse.cudaData),
+        gatePtr, static_cast<half *>(output.cudaData),
+        rows, localHalf);
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+
+bool FastllmCudaQwen4CausalPrefillPairSplit(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value, const fastllm::Data &indices,
+        fastllm::Data &output, int groups, float scale, int previousLength,
+        int denseContextLimit, void (*pairBarrierFn)(void *), void *pairBarrierCtx) {
+#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
+    return false;
+#else
+    using namespace fastllm;
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+        indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
+        value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
+        query.dims[0] != key.dims[0] * groups || query.dims[2] != key.dims[2] ||
+        query.dims[1] != indices.dims[0] || query.dims[2] != 256 ||
+        indices.dims[1] <= 0 || indices.dims[1] > 2052 ||
+        query.dataDevice != CUDA || key.dataDevice != CUDA || value.dataDevice != CUDA ||
+        indices.dataDevice != CUDA || !query.cudaData || !key.cudaData || !value.cudaData ||
+        !indices.cudaData || previousLength < 0 || denseContextLimit <= previousLength ||
+        denseContextLimit > 4096 || key.dims[1] != previousLength + query.dims[1] ||
+        query.strides != std::vector<uint64_t>({uint64_t(query.dims[1]) * query.dims[2],
+            uint64_t(query.dims[2]), 1}) ||
+        indices.strides != std::vector<uint64_t>({uint64_t(indices.dims[1]), 1}) ||
+        FastllmCudaGraphIsCapturingFast()) return false;
+    const int prefix = denseContextLimit - previousLength, rows = query.dims[1];
+    if (prefix < 32 || rows - prefix < 32) return false;
+    const int heads = query.dims[0], dim = query.dims[2], width = indices.dims[1];
+    const int device = devices4[rank];
+    cudaSetDevice(device);
+    const auto stream = cudaStreamPerThread;
+    auto allocate = [&](Data &data) {
+        data.cudaWorkspace = query.cudaWorkspace;
+        data.dataDevice = CUDA;
+        data.dataDeviceIds = {device};
+        data.Allocate(false);
+    };
+    output.dataType = FLOAT16;
+    output.UpdateUnitSize();
+    output.Resize(query.dims);
+    output.dataDevice = CUDA;
+    output.dataDeviceIds = {device};
+    output.Allocate(false);
+    for (int part = 0; part < 2; ++part) {
+        const int start = part ? prefix : 0, n = part ? rows - prefix : prefix;
+        Data q(FLOAT16, {heads, n, dim}), result(FLOAT16, {heads, n, dim});
+        allocate(q); allocate(result);
+        AssertInFastLLM(cudaMemcpy2DAsync(q.cudaData, size_t(n) * dim * 2,
+            static_cast<const half *>(query.cudaData) + size_t(start) * dim,
+            size_t(rows) * dim * 2, size_t(n) * dim * 2, heads,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess, "QSA pair-split query slice failed");
+        Data selected(INT32, {n, width}, CUDA,
+            static_cast<int32_t *>(indices.cudaData) + size_t(start) * width);
+        selected.cudaDataBorrowed = true;
+        selected.dataDeviceIds = {device};
+        if (part == 0) {
+            Data prefixIds(INT32, {1, denseContextLimit});
+            allocate(prefixIds);
+            Qwen4FillArangeKernel<<<(denseContextLimit + 255) / 256, 256, 0, stream>>>(
+                static_cast<int32_t *>(prefixIds.cudaData), denseContextLimit);
+            Data k(FLOAT16, {key.dims[0], denseContextLimit, dim}), v(FLOAT16, k.dims);
+            Data mask(FLOAT16, {1, n, denseContextLimit});
+            allocate(k); allocate(v); allocate(mask);
+            if (!FastllmCudaQwen4GatherKVPairSplit(
+                    rank, devices4, key, value, prefixIds, k, v, pairBarrierFn, pairBarrierCtx)) {
+                return false;
+            }
+            AssertInFastLLM(FastllmCudaQwen4QSABuildMask(selected, q, mask, denseContextLimit),
+                           "QSA pair-split prefix mask failed");
+            if (!FastllmCudaHalfAttention(q, k, v, mask, result, groups, scale, 1)) return false;
+        } else if (!FastllmCudaQwen4PairSplitSparsePrefill(
+                rank, devices4, q, key, value, selected, nullptr, result, scale, pairBarrierFn, pairBarrierCtx)) {
+            return false;
+        }
+        AssertInFastLLM(cudaMemcpy2DAsync(static_cast<half *>(output.cudaData) + size_t(start) * dim,
+            size_t(rows) * dim * 2, result.cudaData, size_t(n) * dim * 2,
+            size_t(n) * dim * 2, heads, cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
+            "QSA pair-split output slice failed");
+    }
+    return true;
+#endif
 }
 
 bool FastllmCudaQwen4PrepareIndexerVec8(

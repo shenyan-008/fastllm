@@ -85,7 +85,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     if (tid < Chunk) {
         const int idxPos = chunk * Chunk + tid;
         const int id = (validRow && idxPos < width) ? indices[uint64_t(row) * width + idxPos] : -1;
-        if (id >= 0 && id < length) {
+        if (id >= 0 && id < length && r.address.OwnsToken(id)) {
             validMask[tid] = 1;
             kPtr[tid] = r.address.Read(false, reinterpret_cast<const Stored *>(r.key), kvh, id, r.keyStride);
             vPtr[tid] = r.address.Read(true, reinterpret_cast<const Stored *>(r.value), kvh, id, r.valueStride);
@@ -399,6 +399,92 @@ void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
+}
+
+// M13-E: Split-K merge for Pair-Split-KV decode/verify: outputs normalized localO [rows, heads, D] FP16
+// and natural-exp localML [rows, heads] float2{mx, sum} without applying gate yet.
+template<int D, int Chunk>
+__global__ __launch_bounds__(256)
+void MergeLocalMLVec4Kernel(Geometry g, const float * __restrict__ partialO,
+        const float2 * __restrict__ partialML, half * __restrict__ localO,
+        float2 * __restrict__ localML, int firstRow) {
+    static_assert(D == 256 || D == 128);
+    constexpr int D4 = D / 4;
+    constexpr int GROUPS = 256 / D4;
+    const int row = firstRow + blockIdx.y;
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = tid / D4;
+    const int d4 = tid - grp * D4;
+    const int splits = (g.budget + g.ratio - 2 + Chunk) / Chunk;
+
+    __shared__ float sW[128];
+    __shared__ float sInvSum;
+    __shared__ float4 sAcc[GROUPS][D4];
+
+    const float2 *mlBase = partialML + (uint64_t(row) * g.heads + head) * splits;
+    if (warp == 0) {
+        float mLocal[4], lLocal[4];
+        float mx = -FLT_MAX;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float2 ml = mlBase[c];
+                mLocal[p] = ml.x; lLocal[p] = ml.y;
+                mx = fmaxf(mx, ml.x);
+            } else {
+                mLocal[p] = -FLT_MAX; lLocal[p] = 0.0f;
+            }
+        }
+        mx = Max(mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float w = (mLocal[p] > -FLT_MAX * 0.5f) ? __expf(mLocal[p] - mx) : 0.0f;
+                sW[c] = w;
+                sum = fmaf(lLocal[p], w, sum);
+            }
+        }
+        sum = Sum(sum);
+        if (lane == 0) {
+            sInvSum = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            localML[uint64_t(row) * g.heads + head] = make_float2(mx, sum);
+        }
+    }
+    __syncthreads();
+
+    const float4 *oBase = reinterpret_cast<const float4 *>(partialO + (uint64_t(row) * g.heads + head) * splits * D);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int c = grp; c < splits; c += GROUPS) {
+        const float w = sW[c];
+        if (w != 0.0f) {
+            const float4 ov = oBase[uint64_t(c) * D4 + d4];
+            acc.x = fmaf(ov.x, w, acc.x);
+            acc.y = fmaf(ov.y, w, acc.y);
+            acc.z = fmaf(ov.z, w, acc.z);
+            acc.w = fmaf(ov.w, w, acc.w);
+        }
+    }
+    sAcc[grp][d4] = acc;
+    __syncthreads();
+
+    if (grp == 0) {
+        float4 tot = sAcc[0][d4];
+#pragma unroll
+        for (int k = 1; k < GROUPS; ++k) {
+            const float4 v = sAcc[k][d4];
+            tot.x += v.x; tot.y += v.y; tot.z += v.z; tot.w += v.w;
+        }
+        const float inv = sInvSum;
+        half *oPtr = localO + (uint64_t(row) * g.heads + head) * D + d4 * 4;
+        *reinterpret_cast<half2 *>(oPtr) = __floats2half2_rn(tot.x * inv, tot.y * inv);
+        *reinterpret_cast<half2 *>(oPtr + 2) = __floats2half2_rn(tot.z * inv, tot.w * inv);
+    }
 }
 
 template<int D, int Chunk>

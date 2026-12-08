@@ -184,6 +184,7 @@ namespace fastllm {
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
         bool qsaLayerSplitTp4 = false;
+        bool qsaPairSplitKvTp4 = false;
         bool tpShardedHc = false;
         int tpShardedHcLayers = 0;
         bool ShouldShardHcTp4() const;
