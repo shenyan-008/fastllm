@@ -6121,6 +6121,13 @@ namespace fastllm {
         const int valueDim = intParams.find("valueDim")->second;
         const float recurrentEps =
             floatParams.find("recurrentEps")->second;
+        if (qkv.dataType == DataType::FLOAT16 && qkv.dims.size() == 3 &&
+            qkv.dims[0] == 1 && qkv.dims[1] >= 128 && keyDim == 128 && valueDim == 128 &&
+            stateOutput == nullptr && FastllmCudaRuntimeArch() >= 70 &&
+            !FastllmCudaGraphIsCapturingFast()) {
+            output.dataType = DataType::FLOAT16;
+            output.UpdateUnitSize();
+        }
         output.Allocate(false);
         if (stateOutput != nullptr) {
             stateOutput->Allocate(false);

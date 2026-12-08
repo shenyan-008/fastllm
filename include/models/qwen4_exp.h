@@ -185,7 +185,10 @@ namespace fastllm {
         int threadTpRank = -1;
         bool qsaLayerSplitTp4 = false;
         bool tpShardedHc = false;
+        int tpShardedHcLayers = 0;
         bool ShouldShardHcTp4() const;
+        bool ShouldShardHcWeightName(const std::string &name) const;
+        bool IsHcPrefixSharded(const std::string &prefix) const;
         bool allowDeferPrefillAllReduce = false;
         Data *deferredPrefillAllReduceData = nullptr;
         void InitThreadTp();
@@ -678,7 +681,8 @@ namespace fastllm {
             Data &adjustedPositionIds);
 
         void GroupedRMSNorm(const Data &input, Data &normWeight, Data &output);
-        void HcGroupedRMSNorm(const Data &input, Data &normWeight, Data &output);
+        void HcGroupedRMSNorm(const Data &input, Data &normWeight, Data &output,
+                              bool shardedHc = false);
         void HyperRead(const Data &input, const std::string &prefix,
                        Data &mixedInput, Data *injectionWeights,
                        const Data *blockOutput = nullptr,
@@ -698,7 +702,8 @@ namespace fastllm {
                                  Data &normWeight,
                                  Data &output,
                                  Data &normalized,
-                                 Data *normalizedStorage = nullptr);
+                                 Data *normalizedStorage = nullptr,
+                                 bool shardedHc = false);
 
         void AppendPLEDiskRows(int token, int &previous1, int &previous2, std::vector<int32_t> &rows) const;
         int64_t PLEHashRow(const int *shifted, int head) const;

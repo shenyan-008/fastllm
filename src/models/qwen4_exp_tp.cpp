@@ -176,6 +176,17 @@ namespace fastllm {
 #endif
     }
 
+    static int Qwen4TpShardedHcLayerLimit() {
+        static const int limit = []() {
+            const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC_LAYERS");
+            if (env && env[0] != '\0') return std::max(0, atoi(env));
+            // Default: shard first 14 decoder layers (28/82 HC modules -> ~1.075M FP8 KV on --mtp 3)
+            // while keeping layers 14..39 + final + MTP draft HC unsharded (eliminates 66% of HC weight AG).
+            return 14;
+        }();
+        return limit;
+    }
+
     bool Qwen4ExpModel::ShouldShardHcTp4() const {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (!threadTpState || threadTpState->devices.size() != 4 || threadTpState->hybrid.hostMoe)
@@ -185,10 +196,32 @@ namespace fastllm {
         if (FastllmCudaRuntimeArch() != 75)
             return false;
         const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC");
-        return !(env && env[0] == '0');
+        if (env && env[0] == '0') return false;
+        return Qwen4TpShardedHcLayerLimit() > 0;
 #else
         return false;
 #endif
+    }
+
+    bool Qwen4ExpModel::ShouldShardHcWeightName(const std::string &name) const {
+        if (!ShouldShardHcTp4()) return false;
+        const int limit = Qwen4TpShardedHcLayerLimit();
+        if (limit <= 0) return false;
+        if (limit >= block_cnt + 10) return true;
+        const std::string prefix = languagePrefix + "layers.";
+        if (!Qwen4StartsWith(name, prefix)) return false;
+        const int layer = std::atoi(name.c_str() + prefix.size());
+        return layer >= 0 && layer < limit;
+    }
+
+    bool Qwen4ExpModel::IsHcPrefixSharded(const std::string &prefix) const {
+        if (!tpShardedHc || tpShardedHcLayers <= 0 || threadTpRank < 0 || !threadTpOwner)
+            return false;
+        if (tpShardedHcLayers >= block_cnt + 10) return true;
+        const std::string layerPrefix = languagePrefix + "layers.";
+        if (!Qwen4StartsWith(prefix, layerPrefix)) return false;
+        const int layer = std::atoi(prefix.c_str() + layerPrefix.size());
+        return layer >= 0 && layer < tpShardedHcLayers;
     }
 
     int Qwen4ExpModel::StreamingThreadTpReplicaLayer(const std::string &name) const {
@@ -196,7 +229,7 @@ namespace fastllm {
         if (!threadTpState || threadTpRank >= 0 ||
             (!Qwen4StartsWith(name, languagePrefix) && !Qwen4StartsWith(name, "mtp.")))
             return -1;
-        const bool shardHc = ShouldShardHcTp4();
+        const bool shardHc = ShouldShardHcWeightName(name);
         // These projections are replicated unchanged on every TP rank. Keep
         // norms and lookup tables on the host for PrepareWeights and sharing.
         if ((shardHc || !Qwen4EndsWith(name, ".input_mix_weight_down.weight")) &&
@@ -507,7 +540,7 @@ namespace fastllm {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
             }
-        } else if (ShouldShardHcTp4() && source.dataType == DataType::FLOAT16 && source.dims.size() == 2) {
+        } else if (ShouldShardHcWeightName(name) && source.dataType == DataType::FLOAT16 && source.dims.size() == 2) {
             if (Qwen4EndsWith(name, ".input_mix_weight_down.weight") &&
                 source.dims[1] == hcCount * embed_dim) {
                 scheme = equalScheme(embed_dim, hcCount);
@@ -579,13 +612,16 @@ namespace fastllm {
             FastllmCudaRuntimeArch() == 75 && !(qsaSplitEnv && qsaSplitEnv[0] == '0');
         this->qsaLayerSplitTp4 = enableQsaLayerSplit;
         const bool enableHcShard = ShouldShardHcTp4();
+        const int hcShardLayers = enableHcShard ? Qwen4TpShardedHcLayerLimit() : 0;
         this->tpShardedHc = enableHcShard;
+        this->tpShardedHcLayers = hcShardLayers;
         for (int rank = 0; rank < count; ++rank) {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
             model->qsaLayerSplitTp4 = enableQsaLayerSplit;
             model->tpShardedHc = enableHcShard;
+            model->tpShardedHcLayers = hcShardLayers;
             model->weight.dicts = weight.dicts;
             model->InitParams();
             // The loader also reads stop IDs from generation/tokenizer config.

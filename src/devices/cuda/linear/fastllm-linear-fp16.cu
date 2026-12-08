@@ -6189,7 +6189,11 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
             static_cast<float *>(cudaInput), cudaFp16Input, inputLength);
     }
 #ifndef USE_ROCM
-    if (scales && halfNormalized && FastllmCudaRuntimeArch() == 75 &&
+    static const bool enableFusedHcUp = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_FUSED_HC_UP");
+        return e && e[0] == '1';
+    }();
+    if (enableFusedHcUp && scales && halfNormalized && FastllmCudaRuntimeArch() == 75 &&
         groups == 4 && m == 256 && (k % 512) == 0 && n >= 32 &&
         halfNormalized->dataDevice == fastllm::DataDevice::CUDA &&
         halfNormalized->dataType == fastllm::DataType::FLOAT16 &&

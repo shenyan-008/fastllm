@@ -33,12 +33,12 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::HcGroupedRMSNorm(const Data &input, Data &normWeight,
-                                         Data &output) {
+                                         Data &output, bool shardedHc) {
         AssertInFastLLM(!input.dims.empty() &&
                         input.dims.back() == this->hcCount * this->embed_dim,
                         "Qwen4-Exp grouped RMSNorm received an invalid hidden size.");
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (tpShardedHc && threadTpRank >= 0 && threadTpOwner && input.dataDevice == DataDevice::CUDA) {
+        if (shardedHc && tpShardedHc && threadTpRank >= 0 && threadTpOwner && input.dataDevice == DataDevice::CUDA) {
             const int device = threadTpOwner->devices[threadTpRank];
             FastllmCudaSetDevice(device);
             normWeight.ToDevice(DataDevice::CUDA, std::vector<int>{device});
@@ -67,13 +67,13 @@ namespace fastllm {
         Data &up = weight[prefix + "input_mix_weight_up.weight"];
         Data *inject = injectionWeights ? &weight[prefix + "block_inject_weight.weight"] : nullptr;
 #if !defined(USE_ROCM)
-        if (tpShardedHc && threadTpRank >= 0 && threadTpOwner && input.dataDevice == DataDevice::CUDA) {
+        if (IsHcPrefixSharded(prefix) && input.dataDevice == DataDevice::CUDA) {
             Data normalizedLocal;
             if (blockOutput) {
                 HyperCombineRMSNorm(input, *blockOutput, *previousInjection,
-                                    norm, *residual, normalizedLocal, nullptr);
+                                    norm, *residual, normalizedLocal, nullptr, true);
             } else {
-                HcGroupedRMSNorm(input, norm, normalizedLocal);
+                HcGroupedRMSNorm(input, norm, normalizedLocal, true);
             }
             HyperMixNormalized(normalizedLocal, prefix, mixedInput, injectionWeights, nullptr, nullptr, mixedType);
             return;
@@ -278,9 +278,9 @@ namespace fastllm {
             const Data &hyperInput, const Data &blockOutput,
             const Data &injectionWeights, Data &normWeight,
             Data &output, Data &normalized,
-            Data *normalizedStorage) {
+            Data *normalizedStorage, bool shardedHc) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (tpShardedHc && threadTpRank >= 0 && threadTpOwner && hyperInput.dataDevice == DataDevice::CUDA) {
+        if (shardedHc && tpShardedHc && threadTpRank >= 0 && threadTpOwner && hyperInput.dataDevice == DataDevice::CUDA) {
             const int device = threadTpOwner->devices[threadTpRank];
             FastllmCudaSetDevice(device);
             normWeight.ToDevice(DataDevice::CUDA, std::vector<int>{device});

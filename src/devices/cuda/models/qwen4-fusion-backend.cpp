@@ -409,7 +409,8 @@ bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const D
 
 bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
                       float eps, Data &output) {
-    if (activation != FLOAT16 || core.dataDevice != CUDA || core.dataType != FLOAT32 ||
+    if (activation != FLOAT16 || core.dataDevice != CUDA ||
+        (core.dataType != FLOAT32 && core.dataType != FLOAT16) ||
         z.dataDevice != CUDA || z.dataType != FLOAT16) return false;
     CudaDeviceScope guard(core.dataDeviceIds);
     return PrepareOutput(output, FLOAT16, core.dims, FastllmCudaGetDevice()) &&

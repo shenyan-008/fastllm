@@ -7518,7 +7518,8 @@ namespace fastllm {
             RepeatAddTo(projectedHidden, projectedEmbeds, 2, this->hcCount);
             projectedHidden.Reshape({1, sequence, this->hcCount * this->embed_dim});
             HcGroupedRMSNorm(projectedHidden,
-                this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm);
+                this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm,
+                IsHcPrefixSharded(attentionHyperPrefix));
             HyperMixNormalized(attentionNorm, attentionHyperPrefix, attentionInput, &attentionInjection);
         };
         if (prefixSegment) {
@@ -7658,7 +7659,7 @@ namespace fastllm {
             HyperCombineRMSNorm(
                 *postProjected, *postAttention, *postInjection,
                 this->weight[mlpHyperPrefix + "hc_norm.weight"],
-                afterAttention, mlpNorm);
+                afterAttention, mlpNorm, nullptr, IsHcPrefixSharded(mlpHyperPrefix));
             HyperMixNormalized(mlpNorm, mlpHyperPrefix,
                                mlpInput, &mlpInjection);
             RunMoE(draftMoePlan, mlpInput, mlpOutput);
@@ -7671,7 +7672,7 @@ namespace fastllm {
             HyperCombineRMSNorm(
                 afterAttention, mlpOutput, mlpInjection,
                 this->weight[finalPrefix + "hc_norm.weight"],
-                multiHidden, finalNorm);
+                multiHidden, finalNorm, nullptr, IsHcPrefixSharded(finalPrefix));
             HyperMixNormalized(
                 finalNorm, finalPrefix, sampleHidden, nullptr);
             if (!sampleToken) {
@@ -8100,13 +8101,15 @@ namespace fastllm {
             const std::string attnPrefix = prefix + "attn_hyper_connection.";
             const std::string mlpPrefix = prefix + "mlp_hyper_connection.";
             Data norm, attnInput, attnInjection, attnOutput;
-            HcGroupedRMSNorm(input, this->weight[attnPrefix + "hc_norm.weight"], norm);
+            HcGroupedRMSNorm(input, this->weight[attnPrefix + "hc_norm.weight"], norm,
+                             IsHcPrefixSharded(attnPrefix));
             HyperMixNormalized(norm, attnPrefix, attnInput, &attnInjection);
             norm.FreeSpace();
             RunLinearAttention(0, attnInput, pastConv, pastRecurrent, attnOutput);
             Data residual, mlpNorm, mlpInput, mlpInjection, mlpOutput;
             HyperCombineRMSNorm(input, attnOutput, attnInjection,
-                this->weight[mlpPrefix + "hc_norm.weight"], residual, mlpNorm);
+                this->weight[mlpPrefix + "hc_norm.weight"], residual, mlpNorm, nullptr,
+                IsHcPrefixSharded(mlpPrefix));
             HyperMixNormalized(mlpNorm, mlpPrefix, mlpInput, &mlpInjection);
             mlpNorm.FreeSpace();
             RunMoE(0, mlpInput, mlpOutput);
@@ -10400,7 +10403,7 @@ namespace fastllm {
 
         Data *ProjectionStorage(const std::string &prefix, Data &storage) {
 #ifdef USE_CUDA
-            if (!model.tpShardedHc && !verificationCapture && qwen4::UseHyperProjectionStorage(*hiddenStates,
+            if (!model.IsHcPrefixSharded(prefix) && !verificationCapture && qwen4::UseHyperProjectionStorage(*hiddenStates,
                     model.weight[prefix + "input_mix_weight_down.weight"],
                     model.weight[prefix + "block_inject_weight.weight"], inputIds.dims[1])) {
                 return &storage;
@@ -10410,7 +10413,7 @@ namespace fastllm {
         }
 
         void AdvanceHyperResidual(const Data &block, const Data &injection, Data &weight,
-                                  Data &normalized, Data *projection = nullptr) {
+                                  Data &normalized, Data *projection = nullptr, bool shardedHc = false) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (hiddenStates && hiddenStates->dataType == DataType::BFLOAT16) {
                 if (qwen4::ConvertBf16ToFp32(*hiddenStates, *nextHiddenStates)) {
@@ -10432,7 +10435,7 @@ namespace fastllm {
                 }
             }
 #endif
-            model.HyperCombineRMSNorm(*hiddenStates, block, injection, weight, *nextHiddenStates, normalized, projection);
+            model.HyperCombineRMSNorm(*hiddenStates, block, injection, weight, *nextHiddenStates, normalized, projection, shardedHc);
             std::swap(hiddenStates, nextHiddenStates);
         }
 
@@ -10476,7 +10479,7 @@ namespace fastllm {
                     if (slot >= 0 && devs) FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(rank, devs, slot);
                 }
             } hcReleaseGuard;
-            if (model.tpShardedHc && model.threadTpRank >= 0 && model.threadTpOwner &&
+            if (model.IsHcPrefixSharded(prefix) &&
                 model.threadTpOwner->devices.size() == 4) {
                 const int hcSlot = (prefix.find("mlp_hyper_connection") != std::string::npos) ? 1 : 0;
                 const Data &locDown = model.weight[prefix + "input_mix_weight_down.weight"];
@@ -11309,7 +11312,7 @@ namespace fastllm {
                 HcGroupedRMSNorm(
                     *hiddenStates,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
-                    attentionNorm);
+                    attentionNorm, IsHcPrefixSharded(attentionHyperPrefix));
             }
             Data *attentionProjection =
                 hasCarriedAttentionProjection
@@ -11340,15 +11343,17 @@ namespace fastllm {
             threadTpOwner->devices.size() == 4 &&
             inputIds.dims[1] >= 512 && !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr) {
             const std::string nextMlpPrefix = layerPrefix + "mlp_hyper_connection.";
-            const Data &locDown = weight[nextMlpPrefix + "input_mix_weight_down.weight"];
-            const Data &locUp = weight[nextMlpPrefix + "input_mix_weight_up.weight"];
-            const Data &locInj = weight[nextMlpPrefix + "block_inject_weight.weight"];
-            if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
-                FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
-                    threadTpRank, threadTpOwner->devices.data(),
-                    1, nextMlpPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
-                    locDown.dims[0], locDown.dims[1], locInj.dims[0],
-                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+            if (IsHcPrefixSharded(nextMlpPrefix)) {
+                const Data &locDown = weight[nextMlpPrefix + "input_mix_weight_down.weight"];
+                const Data &locUp = weight[nextMlpPrefix + "input_mix_weight_up.weight"];
+                const Data &locInj = weight[nextMlpPrefix + "block_inject_weight.weight"];
+                if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
+                    FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+                        threadTpRank, threadTpOwner->devices.data(),
+                        1, nextMlpPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
+                        locDown.dims[0], locDown.dims[1], locInj.dims[0],
+                        [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+                }
             }
         }
 #endif
@@ -11435,7 +11440,8 @@ namespace fastllm {
                 f.ProjectionStorage(
                     mlpHyperPrefix, mlpProjection);
             f.AdvanceHyperResidual(attentionOutput, attentionInjection,
-                weight[mlpHyperPrefix + "hc_norm.weight"], mlpNorm, mlpProjectionStorage);
+                weight[mlpHyperPrefix + "hc_norm.weight"], mlpNorm, mlpProjectionStorage,
+                IsHcPrefixSharded(mlpHyperPrefix));
 #ifdef USE_CUDA
             if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
@@ -11457,15 +11463,17 @@ namespace fastllm {
             layer + 1 < this->block_cnt && layer + 1 != this->pleLayer) {
             const std::string nextAttnPrefix = languagePrefix + "layers." +
                 std::to_string(layer + 1) + ".attn_hyper_connection.";
-            const Data &locDown = weight[nextAttnPrefix + "input_mix_weight_down.weight"];
-            const Data &locUp = weight[nextAttnPrefix + "input_mix_weight_up.weight"];
-            const Data &locInj = weight[nextAttnPrefix + "block_inject_weight.weight"];
-            if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
-                FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
-                    threadTpRank, threadTpOwner->devices.data(),
-                    0, nextAttnPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
-                    locDown.dims[0], locDown.dims[1], locInj.dims[0],
-                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+            if (IsHcPrefixSharded(nextAttnPrefix)) {
+                const Data &locDown = weight[nextAttnPrefix + "input_mix_weight_down.weight"];
+                const Data &locUp = weight[nextAttnPrefix + "input_mix_weight_up.weight"];
+                const Data &locInj = weight[nextAttnPrefix + "block_inject_weight.weight"];
+                if (locDown.dims.size() == 2 && locInj.dims.size() == 2) {
+                    FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
+                        threadTpRank, threadTpOwner->devices.data(),
+                        0, nextAttnPrefix.c_str(), locDown.cudaData, locUp.cudaData, locInj.cudaData,
+                        locDown.dims[0], locDown.dims[1], locInj.dims[0],
+                        [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, threadTpOwner);
+                }
             }
         }
 #endif
@@ -11525,7 +11533,8 @@ namespace fastllm {
                         f.carriedAttentionProjection);
                 f.AdvanceHyperResidual(mlpOutput, mlpInjection,
                     weight[nextAttentionHyperPrefix + "hc_norm.weight"],
-                    f.carriedAttentionNorm, carriedProjectionStorage);
+                    f.carriedAttentionNorm, carriedProjectionStorage,
+                    IsHcPrefixSharded(nextAttentionHyperPrefix));
                 hasCarriedAttentionNorm = true;
                 hasCarriedAttentionProjection =
                     carriedProjectionStorage != nullptr;
