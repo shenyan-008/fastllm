@@ -4065,7 +4065,10 @@ namespace fastllm {
                                 normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
         };
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        const int tile = qwen4::HyperPrefillTileRows;
+        // M12C-8g: Tile PLE prefill at <=512 rows so rank-0 pure-SSD PLE holds
+        // ~80 MiB of temporary tiles instead of 384 MiB (6 x 64 MiB at 2048 rows),
+        // and bind temporaries to prefillReservation just like ProjectPLEInputs.
+        const int tile = std::min(qwen4::HyperPrefillTileRows, 512);
         auto packedRows = [](const Data &x) {
             return x.dataDevice == CUDA && x.cudaData && !x.multiDeviceData &&
                 x.dims.size() == 3 && x.dims[0] == 1 && x.strides.size() == 3 &&
@@ -4086,6 +4089,7 @@ namespace fastllm {
                             "Qwen4 PLE prefill output allocation failed.");
             // Pre-dequantize FP8 PLE projection weights ONCE across all tiles.
             Data keyWScratch, valWScratch;
+            Qwen4PrefillTemporaries({&keyWScratch, &valWScratch});
             Data *keyW = &this->weight[ple + "key_proj.weight"];
             Data *valW = &this->weight[ple + "value_proj.weight"];
             if (keyW->dataType == DataType::FP8_E4M3_BLOCK_128) {
@@ -4097,12 +4101,14 @@ namespace fastllm {
             for (int first = 0; first < rows; first += tile) {
                 const int count = std::min(tile, rows - first);
                 Data embedding, hidden, result, key, value, keyNormed, queryNormed;
+                Qwen4PrefillTemporaries({&key, &value, &keyNormed, &queryNormed});
                 Qwen4BatchView(embedding, embeddingData, first, count);
                 Qwen4BatchView(hidden, hyperInput, first, count);
                 Qwen4BatchView(result, output, first, count);
                 Linear(embedding, *keyW, Data(), key);
-                Linear(embedding, *valW, Data(), value);
                 GroupedRMSNorm(key, this->weight[ple + "norm_key.weight"], keyNormed);
+                key.FreeSpace();
+                Linear(embedding, *valW, Data(), value);
                 GroupedRMSNorm(hidden, this->weight[ple + "norm_query.weight"], queryNormed);
                 RunPLEFromProjected(keyNormed, queryNormed, value, hidden, state, result,
                                     normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
@@ -11620,6 +11626,19 @@ namespace fastllm {
         }
 
         if (layer == this->pleLayer) {
+            carriedAttentionNorm.FreeSpace();
+            carriedAttentionProjection.FreeSpace();
+            hasCarriedAttentionNorm = false;
+            hasCarriedAttentionProjection = false;
+#ifdef USE_CUDA
+            // M12C-8g: Release dead ping-pong residual buffer (256 MiB at 8K chunk)
+            // before allocating pleOutput (256 MiB) so PLE reuses it with zero net spike.
+            if (!verificationCapture && Qwen4ReusePrefillWorkspace(inputIds.dims[1]) &&
+                nextHiddenStates != hiddenStates && !nextHiddenStates->cudaDataBorrowed &&
+                (nextHiddenStates == &f.hiddenBuffers[0] || nextHiddenStates == &f.hiddenBuffers[1])) {
+                ReleasePrefillTemporary(*nextHiddenStates);
+            }
+#endif
             Data pleOutput;
             Qwen4PrefillTemporaries({&pleOutput});
             if (verificationCapture != nullptr) {
@@ -11638,10 +11657,6 @@ namespace fastllm {
             AddTo(*hiddenStates, pleOutput);
             DumpTensorIfRequested("layer_" + std::to_string(layer) +
                                   "_ple", *hiddenStates);
-            carriedAttentionNorm.FreeSpace();
-            carriedAttentionProjection.FreeSpace();
-            hasCarriedAttentionNorm = false;
-            hasCarriedAttentionProjection = false;
 
             // PLE's host lookup separates the TP layer-0 graph from the
             // backbone. From here the standard linear-attention,

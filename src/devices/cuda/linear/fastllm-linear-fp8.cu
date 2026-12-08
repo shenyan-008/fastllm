@@ -3970,6 +3970,9 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
                         s.src = nullptr;
                         if (cudaMalloc(&s.buf, fullNeedBytes) == cudaSuccess) {
                             s.bytes = fullNeedBytes;
+                        } else {
+                            cudaGetLastError();
+                            s.buf = nullptr;
                         }
                     }
                     if (s.buf != nullptr) {

@@ -5941,6 +5941,9 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                         e.src = nullptr;
                         if (cudaMalloc(&e.buf, needBytes) == cudaSuccess) {
                             e.bytes = needBytes;
+                        } else {
+                            cudaGetLastError();
+                            e.buf = nullptr;
                         }
                     }
                     if (e.buf != nullptr) {
