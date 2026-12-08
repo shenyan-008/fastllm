@@ -9,6 +9,10 @@
 #include "fastllm-cuda.cuh"
 #include "qwen4_exp_tp.h"
 #if !defined(USE_ROCM)
+bool FastllmCudaQwen4PrepareIndexerVec8(
+        const fastllm::Data &packed, const fastllm::Data &weight, const fastllm::Data &positions,
+        int heads, int channels, int rotary, float eps, float theta,
+        fastllm::Data &query, fastllm::Data &key);
 bool FastllmCudaQwen4QSASelectTp4(
         int rank, const int *devices4,
         const fastllm::Data &query, const fastllm::Data &compressedKeys,
@@ -16,12 +20,32 @@ bool FastllmCudaQwen4QSASelectTp4(
         int heads, int headDim, int tokenBudget,
         int compressRatio, int queryStart,
         void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4QSASelectTp4Begin(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &compressedKeys,
+        fastllm::Data &indices, int keyLength,
+        int heads, int headDim, int tokenBudget,
+        int compressRatio, int queryStart);
+bool FastllmCudaQwen4QSASelectTp4Finish(
+        int rank, const int *devices4, fastllm::Data &indices,
+        int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
+        void (*barrierFn)(void *), void *barrierCtx);
 bool FastllmCudaQwen4QSASelectTp2(
         int rank, int peerRank, int localRank, const int *devices4,
         const fastllm::Data &query, const fastllm::Data &compressedKeys,
         fastllm::Data &indices, int keyLength,
         int heads, int headDim, int tokenBudget,
         int compressRatio, int queryStart,
+        void (*pairBarrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4QSASelectTp2Begin(
+        int rank, int peerRank, int localRank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &compressedKeys,
+        fastllm::Data &indices, int keyLength,
+        int heads, int headDim, int tokenBudget,
+        int compressRatio, int queryStart);
+bool FastllmCudaQwen4QSASelectTp2Finish(
+        int rank, int peerRank, const int *devices4, fastllm::Data &indices,
+        int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
         void (*pairBarrierFn)(void *), void *barrierCtx);
 #endif
 #endif
@@ -34,6 +58,26 @@ bool FastllmCudaQwen4QSASelectTp2(
 namespace fastllm {
     namespace {
         constexpr int kQwen4SparsePrefillMinContext = 4096;
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        struct PendingQsaAsync {
+            bool active = false;
+            bool isTp2 = false;
+            int rank = -1;
+            int peerRank = -1;
+            int pairGroup = 0;
+            const int *devices4 = nullptr;
+            Data *indices = nullptr;
+            int rows = 0;
+            int keyLength = 0;
+            int tokenBudget = 0;
+            int compressRatio = 0;
+            int queryStart = 0;
+            void *tpOwner = nullptr;
+        };
+        thread_local PendingQsaAsync g_pendingQsaAsync;
+        thread_local bool g_allowPendingQsaAsync = false;
+#endif
 
         class Qwen4RangeTask final : public MultiThreadBaseOp {
         public:
@@ -263,9 +307,14 @@ namespace fastllm {
             bool prepared = false;
             if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
                 Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
-                prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
+                prepared = FastllmCudaQwen4PrepareIndexerVec8(projected, indexNorm, positionIds,
                     this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
                     this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+                if (!prepared) {
+                    prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
+                        this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                        this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+                }
             }
             if (!prepared)
 #endif
@@ -633,13 +682,37 @@ namespace fastllm {
                         const int pairGroup = threadTpRank >> 1;
                         const int localRank = threadTpRank & 1;
                         const int peerRank = threadTpRank ^ 1;
-                        struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, pairGroup};
-                        tp4Selected = FastllmCudaQwen4QSASelectTp2(
-                            threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                        if (g_allowPendingQsaAsync && useSparseAttention) {
+                            tp4Selected = FastllmCudaQwen4QSASelectTp2Begin(
+                                threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                                query, *blockCache, qsaIndices, keyLength,
+                                this->indexerHeads, this->indexerHeadDim,
+                                this->indexerBudget, ratio, queryStart);
+                            if (tp4Selected) {
+                                g_pendingQsaAsync = {true, true, threadTpRank, peerRank, pairGroup,
+                                    threadTpOwner->devices.data(), &qsaIndices, sequence, keyLength,
+                                    this->indexerBudget, ratio, queryStart, threadTpOwner};
+                            }
+                        } else {
+                            struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, pairGroup};
+                            tp4Selected = FastllmCudaQwen4QSASelectTp2(
+                                threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                                query, *blockCache, qsaIndices, keyLength,
+                                this->indexerHeads, this->indexerHeadDim,
+                                this->indexerBudget, ratio, queryStart,
+                                [](void *p) { auto *c = static_cast<PairCtx *>(p); c->tp->PairBarrier(c->group); }, &pairCtx);
+                        }
+                    } else if (g_allowPendingQsaAsync && useSparseAttention) {
+                        tp4Selected = FastllmCudaQwen4QSASelectTp4Begin(
+                            threadTpRank, threadTpOwner->devices.data(),
                             query, *blockCache, qsaIndices, keyLength,
                             this->indexerHeads, this->indexerHeadDim,
-                            this->indexerBudget, ratio, queryStart,
-                            [](void *p) { auto *c = static_cast<PairCtx *>(p); c->tp->PairBarrier(c->group); }, &pairCtx);
+                            this->indexerBudget, ratio, queryStart);
+                        if (tp4Selected) {
+                            g_pendingQsaAsync = {true, false, threadTpRank, -1, 0,
+                                threadTpOwner->devices.data(), &qsaIndices, sequence, keyLength,
+                                this->indexerBudget, ratio, queryStart, threadTpOwner};
+                        }
                     } else {
                         tp4Selected = FastllmCudaQwen4QSASelectTp4(
                             threadTpRank, threadTpOwner->devices.data(),
@@ -1127,13 +1200,37 @@ namespace fastllm {
                     const int pairGroup = threadTpRank >> 1;
                     const int localRank = threadTpRank & 1;
                     const int peerRank = threadTpRank ^ 1;
-                    struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, pairGroup};
-                    tp4Selected = FastllmCudaQwen4QSASelectTp2(
-                        threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                    if (g_allowPendingQsaAsync && useSparseAttention) {
+                        tp4Selected = FastllmCudaQwen4QSASelectTp2Begin(
+                            threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                            query, *cacheTensor, qsaIndices, keyLength,
+                            this->indexerHeads, this->indexerHeadDim,
+                            this->indexerBudget, this->indexerCompressRatio, previousLength);
+                        if (tp4Selected) {
+                            g_pendingQsaAsync = {true, true, threadTpRank, peerRank, pairGroup,
+                                threadTpOwner->devices.data(), &qsaIndices, sequence, keyLength,
+                                this->indexerBudget, this->indexerCompressRatio, previousLength, threadTpOwner};
+                        }
+                    } else {
+                        struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, pairGroup};
+                        tp4Selected = FastllmCudaQwen4QSASelectTp2(
+                            threadTpRank, peerRank, localRank, threadTpOwner->devices.data(),
+                            query, *cacheTensor, qsaIndices, keyLength,
+                            this->indexerHeads, this->indexerHeadDim,
+                            this->indexerBudget, this->indexerCompressRatio, previousLength,
+                            [](void *p) { auto *c = static_cast<PairCtx *>(p); c->tp->PairBarrier(c->group); }, &pairCtx);
+                    }
+                } else if (g_allowPendingQsaAsync && useSparseAttention) {
+                    tp4Selected = FastllmCudaQwen4QSASelectTp4Begin(
+                        threadTpRank, threadTpOwner->devices.data(),
                         query, *cacheTensor, qsaIndices, keyLength,
                         this->indexerHeads, this->indexerHeadDim,
-                        this->indexerBudget, this->indexerCompressRatio, previousLength,
-                        [](void *p) { auto *c = static_cast<PairCtx *>(p); c->tp->PairBarrier(c->group); }, &pairCtx);
+                        this->indexerBudget, this->indexerCompressRatio, previousLength);
+                    if (tp4Selected) {
+                        g_pendingQsaAsync = {true, false, threadTpRank, -1, 0,
+                            threadTpOwner->devices.data(), &qsaIndices, sequence, keyLength,
+                            this->indexerBudget, this->indexerCompressRatio, previousLength, threadTpOwner};
+                    }
                 } else {
                     tp4Selected = FastllmCudaQwen4QSASelectTp4(
                         threadTpRank, threadTpOwner->devices.data(),
@@ -1497,10 +1594,16 @@ namespace fastllm {
                 state.indexerBlockKeyTensors[stateLayer]);
         }
 #endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        g_allowPendingQsaAsync = !skipOutput;
+#endif
         BuildQSAMask(stateLayer, attention, typedInput,
                      attentionMask, positionIds,
                      previousLength, qsaDeviceCompatibleMask,
                      state, qsaMask, qsaIndices, qsaRawKeyCapture, false, skipOutput);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        g_allowPendingQsaAsync = false;
+#endif
         const auto qT1 = subNow();
 
         Data qGate, query, key, value, gate;
@@ -1651,6 +1754,27 @@ namespace fastllm {
         const int attentionGroup = query.dims[0] / pastKey.dims[0];
         const float attentionScale =
             1.0f / std::sqrt((float)this->head_dim);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (g_pendingQsaAsync.active) {
+            PendingQsaAsync p = g_pendingQsaAsync;
+            g_pendingQsaAsync.active = false;
+            auto *tp = static_cast<ThreadTpState *>(p.tpOwner);
+            bool ok = false;
+            if (p.isTp2) {
+                struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.pairGroup};
+                ok = FastllmCudaQwen4QSASelectTp2Finish(
+                    p.rank, p.peerRank, p.devices4, *p.indices,
+                    p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                    [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); }, &pairCtx);
+            } else {
+                ok = FastllmCudaQwen4QSASelectTp4Finish(
+                    p.rank, p.devices4, *p.indices,
+                    p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                    [](void *c) { static_cast<ThreadTpState *>(c)->Barrier(); }, tp);
+            }
+            AssertInFastLLM(ok, "Qwen4 async TP QSA select finish failed.");
+        }
+#endif
         if (!qsaIndices.dims.empty()) {
             bool splitCausalAttention = false;
 #ifdef USE_CUDA

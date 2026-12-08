@@ -185,15 +185,22 @@ namespace fastllm {
         static int sMoeLayers = 0;
         const auto mT0 = subNow();
         qwen4::ResidentExpertPrefill expertPrefill;
+        Data *sharedTarget = &sharedOutput;
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
             if (fp16Reduction && gpuPrefill && flattened.dims[0] > 64 && FastllmCudaRuntimeArch() == 75) {
-                sharedOutput.dataType = FLOAT16;
-                sharedOutput.UpdateUnitSize();
+                if (output.cudaDataBorrowed && output.cudaData && output.dataType == FLOAT16 &&
+                    output.Count(0) == flattened.Count(0)) {
+                    output.Resize(flattened.dims);
+                    sharedTarget = &output;
+                } else {
+                    sharedOutput.dataType = FLOAT16;
+                    sharedOutput.UpdateUnitSize();
+                }
             }
             projectedShared = expertPrefill.ProjectRouterAndShared(flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"], weight[mlp + "shared_expert.down_proj.weight"],
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
-                routerLogits, sharedOutput);
+                routerLogits, *sharedTarget);
         }
 #endif
         bool fusedRoutedMain = false;
@@ -354,11 +361,12 @@ namespace fastllm {
             return;
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
-            (sharedOutput.dataType == FLOAT32 || sharedOutput.dataType == FLOAT16)) {
-            const bool swapInPlace = (sharedOutput.dataType == FLOAT16 && !output.isFake &&
+            (sharedTarget->dataType == FLOAT32 || sharedTarget->dataType == FLOAT16)) {
+            const bool swapInPlace = (sharedTarget == &sharedOutput && sharedOutput.dataType == FLOAT16 &&
+                                      !output.isFake && !output.cudaDataBorrowed &&
                                       !sharedOutput.isFake && !sharedOutput.cudaDataBorrowed);
             if (swapInPlace) std::swap(output, sharedOutput);
-            const Data &sharedArg = swapInPlace ? output : sharedOutput;
+            const Data &sharedArg = (sharedTarget == &output || swapInPlace) ? output : *sharedTarget;
             if (FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
                                                       output, moeWeights.data(),
                                                       (int)moeWeights.size())) {

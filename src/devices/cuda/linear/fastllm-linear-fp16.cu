@@ -5605,6 +5605,103 @@ __global__ void SharedGateToHalf(const half2 *down, const half *gate, half2 *out
     }
 }
 
+// M12C-2: 16-byte vectorized SharedGateToHalf (1 CTA/row, 256 threads, uint4 loads/stores).
+__global__ void SharedGateToHalfVec8(const uint4 * __restrict__ down, const half * __restrict__ gate,
+                                     uint4 * __restrict__ out, int vec8PerRow) {
+    const int row = blockIdx.x;
+    const float p = 1.0f / (1.0f + __expf(-__half2float(__ldg(&gate[row]))));
+    const half2 hp = __float2half2_rn(p);
+    const size_t base = size_t(row) * vec8PerRow;
+    for (int c = threadIdx.x; c < vec8PerRow; c += blockDim.x) {
+        union { uint4 u4; half2 h2[4]; } v;
+        v.u4 = __ldg(&down[base + c]);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v.h2[k] = __hmul2(v.h2[k], hp);
+        out[base + c] = v.u4;
+    }
+}
+
+// M12C-2: High-occupancy 4-row/CTA HyperInject4 kernel replacing 16-CTA cutlass::Kernel2 ([rows, inner] x [4, inner]^T).
+__global__ void FastllmSm75HyperInject4Kernel(
+        const half * __restrict__ act, const half * __restrict__ injectW,
+        half * __restrict__ gateOut, int rows, int inner) {
+    const int rBase = blockIdx.x * 4;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int vec8 = inner >> 3;
+    const uint4 *w0 = reinterpret_cast<const uint4 *>(injectW);
+    const uint4 *w1 = reinterpret_cast<const uint4 *>(injectW + size_t(inner));
+    const uint4 *w2 = reinterpret_cast<const uint4 *>(injectW + size_t(inner) * 2);
+    const uint4 *w3 = reinterpret_cast<const uint4 *>(injectW + size_t(inner) * 3);
+    const uint4 *a0 = (rBase + 0 < rows) ? reinterpret_cast<const uint4 *>(act + size_t(rBase + 0) * inner) : nullptr;
+    const uint4 *a1 = (rBase + 1 < rows) ? reinterpret_cast<const uint4 *>(act + size_t(rBase + 1) * inner) : nullptr;
+    const uint4 *a2 = (rBase + 2 < rows) ? reinterpret_cast<const uint4 *>(act + size_t(rBase + 2) * inner) : nullptr;
+    const uint4 *a3 = (rBase + 3 < rows) ? reinterpret_cast<const uint4 *>(act + size_t(rBase + 3) * inner) : nullptr;
+
+    float acc[4][4] = {};
+    auto dot8 = [](uint4 av, uint4 wv) -> float {
+        const half2 *ah = reinterpret_cast<const half2 *>(&av);
+        const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 af = __half22float2(ah[k]);
+            const float2 wf = __half22float2(wh[k]);
+            s = fmaf(af.x, wf.x, fmaf(af.y, wf.y, s));
+        }
+        return s;
+    };
+    for (int c = tid; c < vec8; c += 256) {
+        const uint4 wv0 = __ldg(&w0[c]);
+        const uint4 wv1 = __ldg(&w1[c]);
+        const uint4 wv2 = __ldg(&w2[c]);
+        const uint4 wv3 = __ldg(&w3[c]);
+        if (a0) {
+            const uint4 av = __ldg(&a0[c]);
+            acc[0][0] += dot8(av, wv0); acc[0][1] += dot8(av, wv1);
+            acc[0][2] += dot8(av, wv2); acc[0][3] += dot8(av, wv3);
+        }
+        if (a1) {
+            const uint4 av = __ldg(&a1[c]);
+            acc[1][0] += dot8(av, wv0); acc[1][1] += dot8(av, wv1);
+            acc[1][2] += dot8(av, wv2); acc[1][3] += dot8(av, wv3);
+        }
+        if (a2) {
+            const uint4 av = __ldg(&a2[c]);
+            acc[2][0] += dot8(av, wv0); acc[2][1] += dot8(av, wv1);
+            acc[2][2] += dot8(av, wv2); acc[2][3] += dot8(av, wv3);
+        }
+        if (a3) {
+            const uint4 av = __ldg(&a3[c]);
+            acc[3][0] += dot8(av, wv0); acc[3][1] += dot8(av, wv1);
+            acc[3][2] += dot8(av, wv2); acc[3][3] += dot8(av, wv3);
+        }
+    }
+    __shared__ float sWarp[8][16];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float v = acc[r][g];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) sWarp[warp][r * 4 + g] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < 16) {
+        const int r = tid >> 2;
+        const int g = tid & 3;
+        if (rBase + r < rows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sWarp[w][tid];
+            gateOut[size_t(rBase + r) * 4 + g] = __float2half_rn(sum);
+        }
+    }
+}
+
 __global__ void FastllmFloat2HalfVec4Kernel(const float4 * __restrict__ src, uint2 * __restrict__ dst, int nVec4) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < nVec4) {
@@ -5670,8 +5767,13 @@ void fastllm::qwen4::SharedExpertTerms::Materialize(Data &output) const {
     if (output.dataType == FLOAT16) {
         AssertInFastLLM(PrepareOutput(output, FLOAT16, down.dims, down.dataDeviceIds.front()),
                         "Qwen shared expert gate half output allocation failed.");
-        SharedGateToHalf<<<dim3((pairs - 1) / 256 + 1, rows), 256>>>(
-            (const half2 *)down.cudaData, (const half *)gate.cudaData, (half2 *)output.cudaData, pairs);
+        if ((pairs & 3) == 0 && (uintptr_t(down.cudaData) & 15u) == 0u && (uintptr_t(output.cudaData) & 15u) == 0u) {
+            SharedGateToHalfVec8<<<rows, 256, 0, cudaStreamPerThread>>>(
+                (const uint4 *)down.cudaData, (const half *)gate.cudaData, (uint4 *)output.cudaData, pairs >> 2);
+        } else {
+            SharedGateToHalf<<<dim3((pairs - 1) / 256 + 1, rows), 256>>>(
+                (const half2 *)down.cudaData, (const half *)gate.cudaData, (half2 *)output.cudaData, pairs);
+        }
         return;
     }
     AssertInFastLLM(PrepareOutput(output, FLOAT32, down.dims, down.dataDeviceIds.front()),
@@ -5734,7 +5836,10 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                         "Qwen shared expert prefill allocation failed.");
     };
     allocate(routerLogits, FLOAT32, experts);
-    const bool sharedWantHalf = (!terms && sharedOutput.dataType == FLOAT16 && sharedOutput.dims.empty());
+    const bool sharedWantHalf = (!terms && sharedOutput.dataType == FLOAT16 &&
+        (sharedOutput.dims.empty() ||
+         (sharedOutput.cudaDataBorrowed && sharedOutput.cudaData &&
+          sharedOutput.dims == std::vector<int>{rows, width})));
     if (terms) allocate(terms->down, FLOAT16, width);
     else allocate(sharedOutput, sharedWantHalf ? FLOAT16 : FLOAT32, width);
     Data localActivation, projected, hidden, localScalar;
@@ -5844,8 +5949,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
     Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
     if (terms) return true;
     if (sharedWantHalf) {
-        SharedGateToHalf<<<dim3((width/2-1)/256+1, rows), 256>>>(
-            (half2 *)downOutput.cudaData, (half *)scalar.cudaData, (half2 *)sharedOutput.cudaData, width/2);
+        if ((width & 7) == 0 && (uintptr_t(downOutput.cudaData) & 15u) == 0u && (uintptr_t(sharedOutput.cudaData) & 15u) == 0u) {
+            SharedGateToHalfVec8<<<rows, 256, 0, cudaStreamPerThread>>>(
+                (const uint4 *)downOutput.cudaData, (const half *)scalar.cudaData, (uint4 *)sharedOutput.cudaData, width >> 3);
+        } else {
+            SharedGateToHalf<<<dim3((width/2-1)/256+1, rows), 256>>>(
+                (half2 *)downOutput.cudaData, (half *)scalar.cudaData, (half2 *)sharedOutput.cudaData, width/2);
+        }
     } else {
         SharedGateToFloat<<<dim3((width/2-1)/256+1, rows), 256>>>(
             (half2 *)downOutput.cudaData, (half *)scalar.cudaData, (float2 *)sharedOutput.cudaData, width/2);
@@ -7662,7 +7772,15 @@ bool RunHyperProject(void *opaque,int impl) {
                 if (!injected || !projectedDown) return false;
             } else
 #endif
-            if (!project(main, c.down, projected, down) || !project(main, c.inject, gate, c.groups)) return false;
+            if (!project(main, c.down, projected, down)) return false;
+            if (c.groups == 4 && (inner & 7) == 0 &&
+                (uintptr_t(activation) & 15u) == 0u && (uintptr_t(c.inject->cudaData) & 15u) == 0u) {
+                FastllmSm75HyperInject4Kernel<<<(count + 3) / 4, 256, 0, cudaStreamPerThread>>>(
+                    activation, static_cast<const half *>(c.inject->cudaData),
+                    static_cast<half *>(gate.cudaData), count, inner);
+            } else if (!project(main, c.inject, gate, c.groups)) {
+                return false;
+            }
             const int blocks = std::min<uint64_t>(65535, (uint64_t(count)*(down+c.groups)+255)/256);
             auto activate = [&](auto *out) {
                 FastllmHyperProjectHalfActivate<<<blocks,256,0,cudaStreamPerThread>>>(
