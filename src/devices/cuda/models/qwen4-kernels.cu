@@ -10585,6 +10585,69 @@ static bool FastllmCudaQwen4SparsePrefillSm75Impl(
         }
     }
 
+    // M13-B: SPLIT=1 (groups==8) Bq2 + Bn32 fast path: halves 4-query union bloat at 64K..1M & 2.67x fewer barriers!
+    static const bool useG8Bq2 = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_SPARSE_G8_BQ2");
+        return !(e && e[0] == '0');
+    }();
+    if (useG8Bq2 && groups == 8 && width <= 2052) {
+        static thread_local int sp75G8Bq2Dev = -1;
+        if (sp75G8Bq2Dev != device) {
+            cudaFuncSetAttribute(Qwen4SparsePage4PlanHashBq2, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+            sp75G8Bq2Dev = device;
+        }
+        const int numGroups = (rows + 1) / 2;
+        const int maxPlanPages = std::min(numPages, 2 * ((width + 3) / 4 + 1));
+        const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
+        const size_t masksBytes = (size_t(numGroups) * maxPlanPages * sizeof(uint32_t) + 255) & ~size_t(255);
+        const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
+        const size_t planNeed = pagesBytes + masksBytes + countsBytes;
+        size_t planAvail = 0;
+        bool ownPlan = false;
+        void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
+        if (planScratch && planAvail >= planNeed) {
+            if (gate) {
+                Qwen4AttentionAllocate(output, *gate, gate->dims, false);
+            } else {
+                output.Resize(query.dims);
+                output.Allocate(false);
+            }
+            const float roundedScale = __half2float(__float2half_rn(scale));
+            auto *base = static_cast<uint8_t *>(planScratch);
+            auto *planPages = reinterpret_cast<int32_t *>(base);
+            auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
+            auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
+            Qwen4SparsePage4PlanHashBq2<<<numGroups, 64, 0, cudaStreamPerThread>>>(
+                static_cast<const int32_t *>(indices.cudaData),
+                planPages, planMasks, planCounts,
+                rows, width, key.dims[1], maxPlanPages);
+            const int gridY = int(key.dims[0]);
+            if (address.fp8) {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true><<<dim3(numGroups, gridY), 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, planMasks, planCounts,
+                    static_cast<half *>(output.cudaData),
+                    rows, heads, key.dims[1], maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, gatePtr);
+            } else {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false><<<dim3(numGroups, gridY), 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, planMasks, planCounts,
+                    static_cast<half *>(output.cudaData),
+                    rows, heads, key.dims[1], maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, gatePtr);
+            }
+            const auto err = cudaGetLastError();
+            if (ownPlan) DeviceSync();
+            FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+            AssertInFastLLM(err == cudaSuccess, "Qwen4 SM75 G8 Bq2 Bn32 page4 sparse prefill launch failed.");
+            return true;
+        }
+    }
+
     if (numPages <= 7680 || width <= 2052) {
         static thread_local int sp75Bq4Dev = -1;
         if (sp75Bq4Dev != device) {
