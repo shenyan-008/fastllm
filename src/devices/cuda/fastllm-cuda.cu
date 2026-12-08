@@ -6493,12 +6493,28 @@ bool FastllmCudaGraphMemoryPoolEnd(std::vector<void*> &reservedPointers) {
         remaining = fastllmCudaGraphPoolTouchedDuringCapture;
     }
 
+    if (remaining.empty()) {
+        std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
+        fastllmCudaGraphPoolTouchedDuringCapture.clear();
+        fastllmCudaGraphPoolCaptureIds.clear();
+        fastllmCudaGraphParallelResources.clear();
+        fastllmCudaGraphPoolPhase.store(
+            FASTLLM_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
+        return true;
+    }
+
     // Pin every captured pool address while holding the same device-pool lock
-    // used by malloc/free. A block may simultaneously be busy on behalf of a
-    // persistent Data/workspace; graphPins is an independent ownership count,
-    // so either owner may release first without exposing the address early.
+    // used by malloc/free. Check the current device first so concurrent TP ranks
+    // never touch another rank's pool mutex.
+    const int currentDev = FastllmCudaGetDevice();
     std::vector<FastllmCudaMemPoolView> views = FastllmSnapshotCudaMemPoolViews();
+    auto curIt = std::find_if(views.begin(), views.end(),
+        [currentDev](const FastllmCudaMemPoolView &v) { return v.device == currentDev; });
+    if (curIt != views.end() && curIt != views.begin()) {
+        std::iter_swap(views.begin(), curIt);
+    }
     for (auto &view : views) {
+        if (remaining.empty()) break;
         std::lock_guard<std::mutex> lock(*view.lock);
         for (auto &buffer : *view.smallBuffers) {
             auto it = remaining.find(buffer.data);
@@ -6556,9 +6572,17 @@ void FastllmCudaGraphMemoryPoolAbort() {
 }
 
 void FastllmCudaGraphMemoryPoolRelease(const std::vector<void*> &reservedPointers) {
+    if (reservedPointers.empty()) return;
     std::set<void*> remaining(reservedPointers.begin(), reservedPointers.end());
+    const int currentDev = FastllmCudaGetDevice();
     std::vector<FastllmCudaMemPoolView> views = FastllmSnapshotCudaMemPoolViews();
+    auto curIt = std::find_if(views.begin(), views.end(),
+        [currentDev](const FastllmCudaMemPoolView &v) { return v.device == currentDev; });
+    if (curIt != views.end() && curIt != views.begin()) {
+        std::iter_swap(views.begin(), curIt);
+    }
     for (auto &view : views) {
+        if (remaining.empty()) break;
         std::lock_guard<std::mutex> lock(*view.lock);
         for (int i = 0; i < (int)view.smallBuffers->size(); ++i) {
             CudaMemoryBuffer &buffer = (*view.smallBuffers)[i];
@@ -7042,6 +7066,11 @@ void FastllmCudaForceFree(void *ret) {
     cudaError_t state = cudaSuccess;
 
     std::vector<FastllmCudaMemPoolView> views = FastllmSnapshotCudaMemPoolViews();
+    auto curIt = std::find_if(views.begin(), views.end(),
+        [oriId](const FastllmCudaMemPoolView &v) { return v.device == oriId; });
+    if (curIt != views.end() && curIt != views.begin()) {
+        std::iter_swap(views.begin(), curIt);
+    }
     for (auto &view : views) {
         std::lock_guard<std::mutex> lock(*view.lock);
         auto &cudaBuffers = *view.smallBuffers;
@@ -7416,7 +7445,8 @@ void FastllmCudaMallocBigBuffer(size_t size) {
 
 static void FastllmCudaClearBigBufferWithRetain(
         size_t retainBytes, bool currentDeviceOnly, bool boundedRetain = false) {
-    if (fastllmCudaMallocDisabled.load(std::memory_order_relaxed)) {
+    if (fastllmCudaMallocDisabled.load(std::memory_order_relaxed) ||
+        FastllmCudaGraphIsCapturingFast()) {
         return;
     }
     int id = -1;
@@ -7505,6 +7535,10 @@ void FastllmCudaClearBigBuffer() {
 
 void FastllmCudaTrimBigBuffer() {
     FastllmCudaClearBigBufferWithRetain(0, false, true);
+}
+
+void FastllmCudaTrimBigBufferCurrentDevice() {
+    FastllmCudaClearBigBufferWithRetain(0, true, true);
 }
 
 void FastllmCudaClearBigBufferCurrentDevice() {

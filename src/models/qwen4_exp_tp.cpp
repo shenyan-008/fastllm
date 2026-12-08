@@ -1380,6 +1380,67 @@ namespace fastllm {
             if (TryForwardDecodeBatch(inputIds, attentionMask, positionIds, pastKeyValues, *state,
                                       generationConfig, lastTokens, logits, token)) return {token};
         }
+        // Keep unsharded / final TP4 prefill chunks <= 2048 tokens so targetMultiHidden
+        // and non-multiple-of-8 chunks never exceed the prefill reservation after bs=1..4
+        // CUDA graphs are cached, while routing the aligned prefix through SP4-TwoHalf.
+        if (!autoWarmupRunning.load() && precomputedEmbedding == nullptr &&
+            batch == 1 && tp.devices.size() == 4 && attentionMask.dims.empty() &&
+            inputIds.dataDevice == DataDevice::CPU && inputIds.dataType == DataType::FLOAT32 &&
+            inputIds.cpuData != nullptr && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
+            inputIds.dims[1] > 2048 &&
+            positionIds.dataDevice == DataDevice::CPU && positionIds.dataType == DataType::FLOAT32 &&
+            positionIds.cpuData != nullptr && positionIds.dims.size() == 2 &&
+            positionIds.dims[1] == inputIds.dims[1]) {
+            const int seqLen = inputIds.dims[1];
+            int pastLen = 0;
+            {
+                std::lock_guard<std::mutex> guard(tp.forwardMutex);
+                auto it = tp.caches.find(key);
+                if (it != tp.caches.end() && it->second && !it->second->ranks.empty()) {
+                    const auto &r0Cache = it->second->ownsRankZero ? it->second->ranks[0] : pastKeyValues;
+                    if (this->kvCacheId >= 0 && this->kvCacheId < int(r0Cache.size()) &&
+                        r0Cache[this->kvCacheId].first.dims.size() >= 2) {
+                        pastLen = r0Cache[this->kvCacheId].first.dims[1];
+                    }
+                } else if (this->kvCacheId >= 0 && this->kvCacheId < int(pastKeyValues.size()) &&
+                           pastKeyValues[this->kvCacheId].first.dims.size() >= 2) {
+                    pastLen = pastKeyValues[this->kvCacheId].first.dims[1];
+                }
+            }
+            const bool isFinalChunk = (generationConfig.input_token_length <= 0) ||
+                                      (pastLen + seqLen >= generationConfig.input_token_length);
+            if (isFinalChunk || (seqLen % 8) != 0) {
+                const int headLen = ((seqLen - 1) / 256) * 256;
+                if (headLen >= 2048 && headLen < seqLen) {
+                    auto slice2d = [](const Data &src, int s, int e, Data &dst) {
+                        const int rows = src.dims[0], cols = src.dims[1], w = e - s;
+                        dst = Data(DataType::FLOAT32, {rows, w});
+                        dst.Allocate();
+                        const float *in = reinterpret_cast<const float *>(src.cpuData);
+                        float *out = reinterpret_cast<float *>(dst.cpuData);
+                        for (int r = 0; r < rows; ++r) {
+                            std::memcpy(out + size_t(r) * w, in + size_t(r) * cols + s, size_t(w) * sizeof(float));
+                        }
+                    };
+                    Data headIds, headPos, tailIds, tailPos;
+                    slice2d(inputIds, 0, headLen, headIds);
+                    slice2d(positionIds, 0, headLen, headPos);
+                    slice2d(inputIds, headLen, seqLen, tailIds);
+                    slice2d(positionIds, headLen, seqLen, tailPos);
+                    GenerationConfig headConfig = generationConfig;
+                    headConfig.top_k = 1;
+                    headConfig.temperature = 1.0f;
+                    headConfig.output_logits = false;
+                    if (headConfig.input_token_length <= pastLen + headLen) {
+                        headConfig.input_token_length = pastLen + seqLen;
+                    }
+                    ForwardThreadTp(1, headIds, attentionMask, headPos, pastKeyValues,
+                                    headConfig, lastTokens, nullptr, nullptr);
+                    return ForwardThreadTp(1, tailIds, attentionMask, tailPos, pastKeyValues,
+                                           generationConfig, lastTokens, logits, nullptr);
+                }
+            }
+        }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
         // Prefix lookup also takes this mutex: publish the rank vector only
         // after its weights and workers are fully initialized.

@@ -2638,9 +2638,10 @@ namespace fastllm {
                     CudaFreeForData(*this, old);
                 }
                 // Growing one tensor must not discard the workspaces needed
-                // by the next operators. Bound idle storage; allocation
-                // pressure can still reclaim it through the pool's OOM retry.
-                FastllmCudaTrimBigBuffer();
+                // by the next operators. Bound idle storage on the current
+                // device only so concurrent TP ranks never lock each other's
+                // pool mutexes while another rank drains collectives in malloc.
+                FastllmCudaTrimBigBufferCurrentDevice();
 #else
                 ErrorInFastLLM("Error: cuda is not supported.\n");
 #endif

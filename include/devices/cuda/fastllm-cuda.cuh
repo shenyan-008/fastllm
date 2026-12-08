@@ -332,6 +332,7 @@ void FastllmCudaMallocBigBuffer(size_t size);
 void FastllmCudaClearBigBuffer();
 // Bounded workspace reuse for models that explicitly opt in between forwards.
 void FastllmCudaTrimBigBuffer();
+void FastllmCudaTrimBigBufferCurrentDevice();
 void FastllmCudaClearBigBufferCurrentDevice();
 void FastllmCudaClearBigBufferAll();
 #ifdef __CUDACC__
