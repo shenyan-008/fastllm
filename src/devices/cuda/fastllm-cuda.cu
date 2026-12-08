@@ -6466,38 +6466,6 @@ bool FastllmCudaGraphMemoryPoolActive() {
 
 bool FastllmCudaGraphMemoryPoolBegin() {
     FastllmCudaClearGraphError();
-    // M12C-8e: Reclaim oversized (>=24 MiB) unpinned idle prefill bigBuffers BEFORE
-    // entering graph capture so capturePoolOnly can NEVER permanently pin 32-64 MiB
-    // prefill blocks for tiny 1-4 MiB decode graph tensors!
-    if (!FastllmCudaGraphIsCapturingFast()) {
-        const int prevDev = FastllmCudaGetDevice();
-        for (auto &view : FastllmSnapshotCudaMemPoolViews()) {
-            if (FastllmCudaPoolFrozen(view.device)) continue;
-            std::lock_guard<std::mutex> lock(*view.lock);
-            auto &bigBuffers = *view.bigBuffers;
-            std::vector<CudaMemoryBuffer> kept;
-            kept.reserve(bigBuffers.size());
-            bool switched = false;
-            for (auto &buf : bigBuffers) {
-                if (!buf.busy && buf.graphPins == 0 && buf.size >= (24ULL << 20) &&
-                    FastllmCudaBufferReadyForReuseLocked(buf, false, true) &&
-                    !FastllmCudaGraphPoolPointerProtectedLocked(buf.data)) {
-                    if (!switched) {
-                        cudaSetDevice(view.device);
-                        switched = true;
-                    }
-                    FastllmCudaDestroyReuseEventLocked(buf);
-                    FastllmCudaCheckedFree(buf.data);
-                } else {
-                    kept.push_back(buf);
-                }
-            }
-            if (kept.size() != bigBuffers.size()) {
-                bigBuffers.swap(kept);
-            }
-        }
-        if (prevDev >= 0) cudaSetDevice(prevDev);
-    }
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) !=
             FASTLLM_CUDA_GRAPH_POOL_IDLE) {
@@ -6993,6 +6961,37 @@ static int FastllmCudaPoolFillByte() {
 
 bool FastllmCudaReserveGraphWorkspace(const std::vector<size_t> &requests) {
     if (FastllmCudaGraphIsCapturingFast()) return false;
+    // M12C-8f: Reclaim oversized unpinned idle prefill bigBuffers (> max(24 MiB, maxReq))
+    // on the current device BEFORE reserving graph workspace (never AFTER reservation!),
+    // so decode graphs never pin 32-64 MiB prefill blocks AND never lose reserved buffers.
+    {
+        size_t maxReq = 0;
+        for (size_t s : requests) {
+            if (s > maxReq) maxReq = s;
+        }
+        const size_t evictThresh = std::max<size_t>(24ULL << 20, maxReq);
+        const int curDev = FastllmCudaGetDevice();
+        if (curDev >= 0 && !FastllmCudaPoolFrozen(curDev)) {
+            auto view = FastllmGetCudaMemPoolView(curDev);
+            std::lock_guard<std::mutex> lock(*view.lock);
+            auto &bigBuffers = *view.bigBuffers;
+            std::vector<CudaMemoryBuffer> kept;
+            kept.reserve(bigBuffers.size());
+            for (auto &buf : bigBuffers) {
+                if (!buf.busy && buf.graphPins == 0 && buf.size > evictThresh &&
+                    FastllmCudaBufferReadyForReuseLocked(buf, false, true) &&
+                    !FastllmCudaGraphPoolPointerProtectedLocked(buf.data)) {
+                    FastllmCudaDestroyReuseEventLocked(buf);
+                    FastllmCudaCheckedFree(buf.data);
+                } else {
+                    kept.push_back(buf);
+                }
+            }
+            if (kept.size() != bigBuffers.size()) {
+                bigBuffers.swap(kept);
+            }
+        }
+    }
     FastllmCudaAllocationRecorder suspend(nullptr);
     struct Reservation {
         bool previous = fastllmCudaGraphWorkspaceReserving;
