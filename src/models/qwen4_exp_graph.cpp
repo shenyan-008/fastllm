@@ -563,7 +563,8 @@ namespace fastllm {
             !prepareFixedTail(tailPositions, {oldTailCount}, {ratio}) ||
             blockCache == nullptr || !sameCudaDevice(*blockCache) ||
             (blockCache->dataType != DataType::FLOAT32 &&
-             !(Qwen4IsPagedIndex(*blockCache) && blockCache->dataType == DataType::FLOAT16)) ||
+             !(Qwen4IsPagedIndex(*blockCache) &&
+               (blockCache->dataType == DataType::FLOAT16 || blockCache->dataType == DataType::INT8))) ||
             blockCache->dims != std::vector<int>({oldBlocks, this->indexerHeadDim})) {
             return false;
         }

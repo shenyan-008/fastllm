@@ -5808,7 +5808,8 @@ namespace fastllm {
             ? (int)(query.Count(0) / ((uint64_t)heads * headDim)) : 0;
         return CudaQwen4ActivationType(query.dataType) &&
                (compressedKeys.dataType == DataType::FLOAT32 ||
-                (compressedKeys.dataType == DataType::FLOAT16 && compressedKeys.isFake &&
+                ((compressedKeys.dataType == DataType::FLOAT16 || compressedKeys.dataType == DataType::INT8) &&
+                 compressedKeys.isFake &&
                  compressedKeys.pagedKVCacheData && compressedKeys.pagedKVCacheData->auxiliaryPages)) &&
                compressedKeys.dims.size() == 2 &&
                compressedKeys.dims[0] >= completeBlocks &&

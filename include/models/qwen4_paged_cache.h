@@ -29,7 +29,9 @@ namespace fastllm {
                                      std::shared_ptr<Data> &blocks) {
         auto &pool = *key.pagedKVCacheData;
         auto &storage = *pool.auxiliaryPages;
-        const int rowsPerPage = storage.dims[1], dim = storage.dims[2];
+        const int rowsPerPage = storage.dims[1];
+        const int dim = (storage.dataType == DataType::INT8 && (storage.dims[2] == 132 || storage.dims[2] == 144))
+            ? 128 : storage.dims[2];
         const int ratio = pool.pageLen / rowsPerPage;
         if (!blocks || !Qwen4IsPagedIndex(*blocks)) blocks = std::make_shared<Data>();
         auto &view = *blocks;

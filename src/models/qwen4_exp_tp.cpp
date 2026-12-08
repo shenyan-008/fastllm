@@ -147,7 +147,14 @@ namespace fastllm {
 
     static bool Qwen4ShouldQuantizeDenseWeightFp8(const std::string &name) {
         if (name == "lm_head.weight") return true;
-        if (name.rfind("mtp.", 0) == 0) return false;
+        if (name.rfind("mtp.", 0) == 0) {
+            static const bool fp8MtpDense = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_FP8_MTP_DENSE");
+                return !(e && e[0] == '0');
+            }();
+            if (!fp8MtpDense) return false;
+            if (name == "mtp.fc_embedding.weight" || name == "mtp.fc_hidden.weight") return true;
+        }
         return name.find("linear_attn.in_proj_qkv.weight") != std::string::npos ||
                name.find("linear_attn.in_proj_z.weight") != std::string::npos ||
                name.find("linear_attn.out_proj.weight") != std::string::npos ||

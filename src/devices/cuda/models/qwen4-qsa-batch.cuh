@@ -229,17 +229,36 @@ __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const half *
         __syncthreads();
         const int block = (r.meta[0] + token) / g.ratio;
         if (block >= r.capacity) continue;
-        const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * dim;
         const int halfRot = g.rotary >> 1;
-        for (int pair = tid; pair < halfRot; pair += blockDim.x) {
-            const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), pair, g.rotary, g.theta, freqs);
-            float si, co;
-            sincosf(angle, &si, &co);
-            const float a = values[pair], b = values[pair + halfRot];
-            r.indexPages.Store(r.blocks, dstBase + pair, a * co - b * si);
-            r.indexPages.Store(r.blocks, dstBase + pair + halfRot, a * si + b * co);
+        if (dim == 128 && r.indexPages.dtypeMode == 2) {
+            float rot0 = 0.0f, rot1 = 0.0f;
+            if (tid < halfRot) {
+                const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), tid, g.rotary, g.theta, freqs);
+                float si, co;
+                sincosf(angle, &si, &co);
+                const float a = values[tid], b = values[tid + halfRot];
+                rot0 = a * co - b * si;
+                rot1 = a * si + b * co;
+            }
+            __syncthreads();
+            if (tid < halfRot) {
+                values[tid] = rot0;
+                values[tid + halfRot] = rot1;
+            }
+            __syncthreads();
+            r.indexPages.StoreRow128<64>(r.blocks, r.indexPages.Row(block), values, sums, tid);
+        } else {
+            const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * dim;
+            for (int pair = tid; pair < halfRot; pair += blockDim.x) {
+                const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), pair, g.rotary, g.theta, freqs);
+                float si, co;
+                sincosf(angle, &si, &co);
+                const float a = values[pair], b = values[pair + halfRot];
+                r.indexPages.Store(r.blocks, dstBase + pair, a * co - b * si);
+                r.indexPages.Store(r.blocks, dstBase + pair + halfRot, a * si + b * co);
+            }
+            for (int d = g.rotary + tid; d < dim; d += 64) r.indexPages.Store(r.blocks, dstBase + d, values[d]);
         }
-        for (int d = g.rotary + tid; d < dim; d += 64) r.indexPages.Store(r.blocks, dstBase + d, values[d]);
         __syncthreads();
     }
 }
@@ -305,16 +324,35 @@ void CompressAndIndexQuery128(Batch batch, Geometry g, QsaInvFreq freqs,
 
             const int block = posIdx >> 2;
             if (block < r.capacity) {
-                const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * 128;
-                if (tid < halfRot) {
-                    const float angle = QsaRopeAngle(float(int(sPos0)), tid, g.rotary, g.theta, freqs);
-                    float si, co;
-                    sincosf(angle, &si, &co);
-                    const float a = values[tid], b = values[tid + halfRot];
-                    r.indexPages.Store(r.blocks, dstBase + tid, a * co - b * si);
-                    r.indexPages.Store(r.blocks, dstBase + tid + halfRot, a * si + b * co);
+                if (r.indexPages.dtypeMode == 2) {
+                    float rot0 = 0.0f, rot1 = 0.0f;
+                    if (tid < halfRot) {
+                        const float angle = QsaRopeAngle(float(int(sPos0)), tid, g.rotary, g.theta, freqs);
+                        float si, co;
+                        sincosf(angle, &si, &co);
+                        const float a = values[tid], b = values[tid + halfRot];
+                        rot0 = a * co - b * si;
+                        rot1 = a * si + b * co;
+                    }
+                    __syncthreads();
+                    if (tid < halfRot) {
+                        values[tid] = rot0;
+                        values[tid + halfRot] = rot1;
+                    }
+                    __syncthreads();
+                    r.indexPages.StoreRow128<128>(r.blocks, r.indexPages.Row(block), values, sums, tid);
+                } else {
+                    const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * 128;
+                    if (tid < halfRot) {
+                        const float angle = QsaRopeAngle(float(int(sPos0)), tid, g.rotary, g.theta, freqs);
+                        float si, co;
+                        sincosf(angle, &si, &co);
+                        const float a = values[tid], b = values[tid + halfRot];
+                        r.indexPages.Store(r.blocks, dstBase + tid, a * co - b * si);
+                        r.indexPages.Store(r.blocks, dstBase + tid + halfRot, a * si + b * co);
+                    }
+                    if (tid >= g.rotary) r.indexPages.Store(r.blocks, dstBase + tid, values[tid]);
                 }
-                if (tid >= g.rotary) r.indexPages.Store(r.blocks, dstBase + tid, values[tid]);
             }
             __syncthreads();
         }

@@ -596,7 +596,7 @@ namespace fastllm {
             const bool validBlocks = cachedBlocks == 0 ||
                 (blockCache != nullptr && sameDevice(*blockCache) &&
                  (blockCache->dataType == DataType::FLOAT32 ||
-                  (paged && blockCache->dataType == DataType::FLOAT16)) &&
+                  (paged && (blockCache->dataType == DataType::FLOAT16 || blockCache->dataType == DataType::INT8))) &&
                  blockCache->dims ==
                      std::vector<int>({cachedBlocks,
                                        this->indexerHeadDim}));
