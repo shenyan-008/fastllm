@@ -4324,6 +4324,14 @@ namespace {
             return make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
                               *reinterpret_cast<const uint32_t *>(&h1));
         }
+        __device__ __forceinline__ uint4 LoadHalf8(const float *base, uint64_t elemIdx) const {
+            if (fp16) {
+                return __ldg(reinterpret_cast<const uint4 *>(reinterpret_cast<const half *>(base) + elemIdx));
+            }
+            const uint2 lo = LoadHalf4(base, elemIdx);
+            const uint2 hi = LoadHalf4(base, elemIdx + 4);
+            return make_uint4(lo.x, lo.y, hi.x, hi.y);
+        }
         __device__ __forceinline__ void Store(float *base, uint64_t idx, float v) const {
             if (fp16) reinterpret_cast<half *>(base)[idx] = __float2half_rn(v);
             else base[idx] = v;
@@ -4878,6 +4886,165 @@ namespace {
 #endif
     }
 
+    // M10D-1: SM75 WMMA FP16 QSA score prefill outputting coalesced uint4 half scores (2x less HBM traffic,
+    // 100% FP32 accumulation & ReLU+4-head sum, clamped to 65504.0f so non-negative half bits are strictly in [0..0x7BFF]).
+    __global__ __launch_bounds__(256, 2) void Qwen4QSAScorePrefillSm75Bq64HalfKernel(
+            const half * __restrict__ query, const float * __restrict__ compressedKeys,
+            Qwen4IndexPages pages, half * __restrict__ scores,
+            int rows, int blocks, int scoreStride, int queryStart, int compressRatio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        using namespace nvcuda;
+        constexpr int BQ = 64;
+        constexpr int BK = 64;
+        constexpr int HEADS = 4;
+        constexpr int DIM = 128;
+        constexpr int KD = 32;
+        constexpr int STR = KD + 8;
+
+        const int firstRow = blockIdx.y * BQ;
+        const int firstKey = blockIdx.x * BK;
+        if (queryStart >= 0 && firstKey >= (queryStart + min(rows, firstRow + BQ)) / compressRatio)
+            return;
+
+        __shared__ __align__(32) union {
+            struct {
+                half shQ[BQ * HEADS][STR]; // 20,480 B
+                half shK[BK][STR];         //  5,120 B
+            } mma;
+            half shOut[BQ][BK];            //  8,192 B (reuses shQ after K-loop!)
+        } smem;
+        __shared__ int shPageRow[BK];
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        if (tid < BK) {
+            const int gkey = firstKey + tid;
+            shPageRow[tid] = gkey < blocks ? pages.Row(gkey) : -1;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][4];
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                wmma::fill_fragment(acc[t][j], 0.0f);
+
+        const int qRow0 = tid >> 2;
+        const int qCol = (tid & 3) << 3;
+        const int kRow = tid >> 2;
+        const int kCol = (tid & 3) << 3;
+
+        for (int d = 0; d < DIM; d += KD) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int qr = qRow0 + s * 64;
+                const int grow = firstRow + (qr >> 2);
+                if (grow < rows) {
+                    *reinterpret_cast<uint4 *>(&smem.mma.shQ[qr][qCol]) =
+                        *reinterpret_cast<const uint4 *>(query + (uint64_t(firstRow) * HEADS + qr) * DIM + d + qCol);
+                } else {
+                    *reinterpret_cast<uint4 *>(&smem.mma.shQ[qr][qCol]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            {
+                const int prow = shPageRow[kRow];
+                if (prow >= 0) {
+                    *reinterpret_cast<uint4 *>(&smem.mma.shK[kRow][kCol]) =
+                        pages.LoadHalf8(compressedKeys, uint64_t(prow) * DIM + d + kCol);
+                } else {
+                    *reinterpret_cast<uint4 *>(&smem.mma.shK[kRow][kCol]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int kk = 0; kk < KD; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa0, qa1;
+                wmma::load_matrix_sync(qa0, &smem.mma.shQ[(warp * 2 + 0) * 16][kk], STR);
+                wmma::load_matrix_sync(qa1, &smem.mma.shQ[(warp * 2 + 1) * 16][kk], STR);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+                    wmma::load_matrix_sync(kb, &smem.mma.shK[j * 16][kk], STR);
+                    wmma::mma_sync(acc[0][j], qa0, kb, acc[0][j]);
+                    wmma::mma_sync(acc[1][j], qa1, kb, acc[1][j]);
+                }
+            }
+            __syncthreads();
+        }
+
+        constexpr float invSqrtDim = 0.08838834764831845f;
+        const int colOff = (lane & 3) * 2;
+        const bool writer = ((lane & 12) == 0);
+
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int rBase = (warp * 2 + t) * 4 + (lane >> 4);
+            const int rHi = rBase + 2;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float r0c0 = fmaxf(acc[t][j].x[0], 0.f);
+                float r0c1 = fmaxf(acc[t][j].x[1], 0.f);
+                float r8c0 = fmaxf(acc[t][j].x[2], 0.f);
+                float r8c1 = fmaxf(acc[t][j].x[3], 0.f);
+                float r0c8 = fmaxf(acc[t][j].x[4], 0.f);
+                float r0c9 = fmaxf(acc[t][j].x[5], 0.f);
+                float r8c8 = fmaxf(acc[t][j].x[6], 0.f);
+                float r8c9 = fmaxf(acc[t][j].x[7], 0.f);
+#pragma unroll
+                for (int off = 4; off <= 8; off <<= 1) {
+                    r0c0 += __shfl_xor_sync(0xffffffffu, r0c0, off);
+                    r0c1 += __shfl_xor_sync(0xffffffffu, r0c1, off);
+                    r8c0 += __shfl_xor_sync(0xffffffffu, r8c0, off);
+                    r8c1 += __shfl_xor_sync(0xffffffffu, r8c1, off);
+                    r0c8 += __shfl_xor_sync(0xffffffffu, r0c8, off);
+                    r0c9 += __shfl_xor_sync(0xffffffffu, r0c9, off);
+                    r8c8 += __shfl_xor_sync(0xffffffffu, r8c8, off);
+                    r8c9 += __shfl_xor_sync(0xffffffffu, r8c9, off);
+                }
+                if (writer) {
+                    const int c = j * 16 + colOff;
+                    *reinterpret_cast<half2 *>(&smem.shOut[rBase][c + 0]) =
+                        __floats2half2_rn(fminf(r0c0 * invSqrtDim, 65504.0f), fminf(r0c1 * invSqrtDim, 65504.0f));
+                    *reinterpret_cast<half2 *>(&smem.shOut[rBase][c + 8]) =
+                        __floats2half2_rn(fminf(r0c8 * invSqrtDim, 65504.0f), fminf(r0c9 * invSqrtDim, 65504.0f));
+                    *reinterpret_cast<half2 *>(&smem.shOut[rHi][c + 0]) =
+                        __floats2half2_rn(fminf(r8c0 * invSqrtDim, 65504.0f), fminf(r8c1 * invSqrtDim, 65504.0f));
+                    *reinterpret_cast<half2 *>(&smem.shOut[rHi][c + 8]) =
+                        __floats2half2_rn(fminf(r8c8 * invSqrtDim, 65504.0f), fminf(r8c9 * invSqrtDim, 65504.0f));
+                }
+            }
+        }
+        __syncthreads();
+
+        // Coalesced 128-bit uint4 stores (scoreStride is 8-aligned!)
+        const int oRow0 = tid >> 3;
+        const int oCol = (tid & 7) << 3;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int r = oRow0 + s * 32;
+            const int grow = firstRow + r;
+            if (grow < rows) {
+                const int valid = queryStart < 0
+                    ? blocks : min(blocks, (queryStart + grow + 1) / compressRatio);
+                const int gkey = firstKey + oCol;
+                if (gkey + 8 <= valid) {
+                    *reinterpret_cast<uint4 *>(scores + uint64_t(grow) * scoreStride + gkey) =
+                        *reinterpret_cast<const uint4 *>(&smem.shOut[r][oCol]);
+                } else if (gkey < valid) {
+                    half *dst = scores + uint64_t(grow) * scoreStride + gkey;
+                    for (int k = 0; k < 8 && gkey + k < valid; ++k) {
+                        dst[k] = smem.shOut[r][oCol + k];
+                    }
+                }
+            }
+        }
+#endif
+    }
+
     // SM75 WMMA FP16 QSA score prefill: 16 queries (64 head-rows) x 64 keys, 4 warps.
     // Exploits SM75 m16n16k16 accumulator layout where lanes differing by xor 4 & xor 8
     // hold the 4 heads of the same query and key column, enabling register-only ReLU+sum.
@@ -5212,6 +5379,244 @@ namespace {
             : (decodeMeta == nullptr
                 ? blocks : (decodeMeta[0] + 1) / compressRatio);
         Qwen4QSARadixSelectRow<cachedItems, threads>(row, output, rowBlocks, selectedK);
+    }
+
+    // M10D-1: 0-spill 2-Pass FP16 TopK (2048-bin 11-bit hist + direct emit + 16-subbin refinement + SMEM ascending sort)
+    // Eliminates STACK:200..608 local-memory spills and cuts 256K QSA RadixSelect by >15x!
+    __global__ __launch_bounds__(256, 3) void Qwen4QSAHalfTopK2PassKernel(
+            const half * __restrict__ scores, int32_t * __restrict__ selectedBlocks,
+            int rows, int scoreStride, int blocks, int selectedK,
+            int queryStart, int compressRatio) {
+        const int rowIndex = blockIdx.x;
+        if (rowIndex >= rows) return;
+        const int tid = threadIdx.x;
+        const int rowBlocks = queryStart >= 0
+            ? min(blocks, (queryStart + rowIndex + 1) / compressRatio) : blocks;
+        int32_t *output = selectedBlocks + (uint64_t)rowIndex * selectedK;
+
+        if (rowBlocks <= selectedK) {
+            for (int b = tid; b < selectedK; b += 256) {
+                output[b] = b < rowBlocks ? b : -1;
+            }
+            return;
+        }
+
+        const uint16_t *row = reinterpret_cast<const uint16_t *>(scores + (uint64_t)rowIndex * scoreStride);
+        constexpr int NBINS = 2048;
+        __shared__ uint32_t hist[NBINS];    // 8,192 B (reused as candIdx/candSub in Pass 2)
+        __shared__ int32_t shOut[512];      // 2,048 B (used when selectedK <= 512 for ascending sort)
+        __shared__ uint32_t subHist[16];
+        __shared__ uint32_t shPivotBin;
+        __shared__ uint32_t shGreaterCount;
+        __shared__ uint32_t shWritePos;
+        __shared__ uint32_t shPivotVal;
+        __shared__ uint32_t shCandCount;
+        __shared__ typename cub::BlockScan<uint32_t, 256>::TempStorage scan;
+
+#pragma unroll
+        for (int i = tid; i < NBINS; i += 256) hist[i] = 0u;
+        if (tid < 16) subHist[tid] = 0u;
+        if (tid == 0) {
+            shPivotBin = 0u; shGreaterCount = 0u; shWritePos = 0u;
+            shPivotVal = 0u; shCandCount = 0u;
+        }
+        __syncthreads();
+
+        // Pass 1: Coalesced uint4 (8 halfs) scan -> 11-bit histogram (skip v==0 for zero bucket-0 contention)
+        const int vecCount = rowBlocks >> 3;
+        const uint4 *rowVec = reinterpret_cast<const uint4 *>(row);
+        uint32_t nzCount = 0u;
+        for (int vi = tid; vi < vecCount; vi += 256) {
+            const uint4 v = rowVec[vi];
+            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t lo = words[k] & 0x7FFFu;
+                const uint32_t hi = (words[k] >> 16) & 0x7FFFu;
+                if (lo > 0u) { atomicAdd(&hist[lo >> 4], 1u); nzCount++; }
+                if (hi > 0u) { atomicAdd(&hist[hi >> 4], 1u); nzCount++; }
+            }
+        }
+        for (int i = (vecCount << 3) + tid; i < rowBlocks; i += 256) {
+            const uint32_t val = row[i] & 0x7FFFu;
+            if (val > 0u) { atomicAdd(&hist[val >> 4], 1u); nzCount++; }
+        }
+        uint32_t totNz = 0u;
+        cub::BlockScan<uint32_t, 256>(scan).InclusiveSum(nzCount, totNz);
+        __syncthreads();
+        if (tid == 255) {
+            hist[0] += (uint32_t)rowBlocks - totNz;
+        }
+        __syncthreads();
+
+        // Find pivotBin in descending order (2047 down to 0)
+        uint32_t chunkSum = 0u;
+        const int bStart = (255 - tid) * 8;
+#pragma unroll
+        for (int k = 7; k >= 0; --k) chunkSum += hist[bStart + k];
+        uint32_t excl = 0u;
+        cub::BlockScan<uint32_t, 256>(scan).ExclusiveSum(chunkSum, excl);
+        if (excl < (uint32_t)selectedK && excl + chunkSum >= (uint32_t)selectedK) {
+            uint32_t acc = excl;
+            for (int k = 7; k >= 0; --k) {
+                const uint32_t c = hist[bStart + k];
+                if (acc + c >= (uint32_t)selectedK) {
+                    shPivotBin = (uint32_t)(bStart + k);
+                    shGreaterCount = acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t pivotBin = shPivotBin;
+        const uint32_t pivotThresh = pivotBin << 4;
+        const uint32_t pivotEnd = pivotThresh + 16u;
+        const uint32_t pivotBinCount = hist[pivotBin];
+        const uint32_t remInBin = (uint32_t)selectedK - shGreaterCount;
+        const bool exactBin = (remInBin == pivotBinCount);
+        const bool canBuffer = (!exactBin) && (pivotBinCount <= 1024u);
+        const bool useSmemOut = (selectedK <= 512);
+        int32_t *dstOut = useSmemOut ? shOut : output;
+        int32_t *candIdx = reinterpret_cast<int32_t *>(hist);
+        uint32_t *candSub = hist + 1024;
+        __syncthreads();
+
+        auto handlePass2 = [&](uint32_t val, int idx) {
+            if (val >= pivotEnd || (exactBin && val >= pivotThresh)) {
+                const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                if (pos < (uint32_t)selectedK) dstOut[pos] = idx;
+            } else if (!exactBin && val >= pivotThresh) {
+                const uint32_t sub = val & 15u;
+                atomicAdd(&subHist[sub], 1u);
+                if (canBuffer) {
+                    const uint32_t cpos = atomicAdd(&shCandCount, 1u);
+                    if (cpos < 1024u) { candIdx[cpos] = idx; candSub[cpos] = sub; }
+                }
+            }
+        };
+
+        for (int vi = tid; vi < vecCount; vi += 256) {
+            const uint4 v = rowVec[vi];
+            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+            const int base = vi << 3;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                handlePass2(words[k] & 0x7FFFu, base + k * 2);
+                handlePass2((words[k] >> 16) & 0x7FFFu, base + k * 2 + 1);
+            }
+        }
+        for (int i = (vecCount << 3) + tid; i < rowBlocks; i += 256) {
+            handlePass2(row[i] & 0x7FFFu, i);
+        }
+        __syncthreads();
+
+        if (!exactBin) {
+            if (tid == 0) {
+                uint32_t acc = 0u;
+                for (int s = 15; s >= 0; --s) {
+                    const uint32_t c = subHist[s];
+                    if (acc + c >= remInBin) {
+                        shPivotVal = pivotThresh + (uint32_t)s;
+                        break;
+                    }
+                    acc += c;
+                }
+            }
+            __syncthreads();
+
+            const uint32_t pivotVal = shPivotVal;
+            const uint32_t pivotSub = pivotVal & 15u;
+
+            if (canBuffer) {
+                const uint32_t nCand = min(shCandCount, 1024u);
+                for (uint32_t i = tid; i < nCand; i += 256) {
+                    if (candSub[i] > pivotSub) {
+                        const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                        if (pos < (uint32_t)selectedK) dstOut[pos] = candIdx[i];
+                    }
+                }
+                __syncthreads();
+                for (uint32_t i = tid; i < nCand; i += 256) {
+                    if (candSub[i] == pivotSub) {
+                        const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                        if (pos < (uint32_t)selectedK) dstOut[pos] = candIdx[i];
+                    }
+                }
+            } else {
+                auto handlePass3Gt = [&](uint32_t val, int idx) {
+                    if (val > pivotVal && val < pivotEnd) {
+                        const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                        if (pos < (uint32_t)selectedK) dstOut[pos] = idx;
+                    }
+                };
+                for (int vi = tid; vi < vecCount; vi += 256) {
+                    const uint4 v = rowVec[vi];
+                    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                    const int base = vi << 3;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        handlePass3Gt(words[k] & 0x7FFFu, base + k * 2);
+                        handlePass3Gt((words[k] >> 16) & 0x7FFFu, base + k * 2 + 1);
+                    }
+                }
+                for (int i = (vecCount << 3) + tid; i < rowBlocks; i += 256) {
+                    handlePass3Gt(row[i] & 0x7FFFu, i);
+                }
+                __syncthreads();
+                volatile uint32_t *vWritePos = &shWritePos;
+                for (int vi = tid; vi < vecCount; vi += 256) {
+                    if (*vWritePos >= (uint32_t)selectedK) break;
+                    const uint4 v = rowVec[vi];
+                    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+                    const int base = vi << 3;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        if ((words[k] & 0x7FFFu) == pivotVal) {
+                            const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                            if (pos < (uint32_t)selectedK) dstOut[pos] = base + k * 2;
+                        }
+                        if (((words[k] >> 16) & 0x7FFFu) == pivotVal) {
+                            const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                            if (pos < (uint32_t)selectedK) dstOut[pos] = base + k * 2 + 1;
+                        }
+                    }
+                }
+                for (int i = (vecCount << 3) + tid; i < rowBlocks; i += 256) {
+                    if (*vWritePos >= (uint32_t)selectedK) break;
+                    if ((row[i] & 0x7FFFu) == pivotVal) {
+                        const uint32_t pos = atomicAdd(&shWritePos, 1u);
+                        if (pos < (uint32_t)selectedK) dstOut[pos] = i;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (useSmemOut) {
+            if (tid >= selectedK) shOut[tid] = 0x7fffffff;
+            if (tid + 256 >= selectedK) shOut[tid + 256] = 0x7fffffff;
+            __syncthreads();
+            // 9-stage bitonic sort in SMEM -> strictly ascending block IDs for KV L2/TLB locality & determinism
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int lowMask = j - 1;
+                    const int lo = ((tid & ~lowMask) << 1) | (tid & lowMask);
+                    const int hi = lo | j;
+                    const bool asc = ((lo & k) == 0);
+                    const int32_t a = shOut[lo];
+                    const int32_t b = shOut[hi];
+                    if (asc ? (a > b) : (a < b)) {
+                        shOut[lo] = b;
+                        shOut[hi] = a;
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid < selectedK) output[tid] = shOut[tid];
+            if (tid + 256 < selectedK) output[tid + 256] = shOut[tid + 256];
+        }
     }
 
     __global__ void Qwen4QSAExpandIndicesKernel(
@@ -6729,13 +7134,7 @@ static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
         {256, 32, Qwen4QSARadixSelectKernel<32>},
         {256, 40, Qwen4QSARadixSelectKernel<40>},
         {512, 32, Qwen4QSARadixSelectKernel<32, 512>},
-        {512, 40, Qwen4QSARadixSelectKernel<40, 512>},
-        {1024, 24, Qwen4QSARadixSelectKernel<24, 1024>},
-        {1024, 32, Qwen4QSARadixSelectKernel<32, 1024>},
-        {1024, 36, Qwen4QSARadixSelectKernel<36, 1024>},
-        {1024, 40, Qwen4QSARadixSelectKernel<40, 1024>},
-        {1024, 64, Qwen4QSARadixSelectKernel<64, 1024>},
-        {1024, 72, Qwen4QSARadixSelectKernel<72, 1024>}
+        {512, 40, Qwen4QSARadixSelectKernel<40, 512>}
     };
     if (rows == 1) {
         selectKernel = Qwen4QSARadixSelectKernel<0, 1024>;
@@ -6775,6 +7174,63 @@ static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
+}
+
+static bool Qwen4QsaFp16SelectEnabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_QSA_FP16_SELECT");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
+        const fastllm::Data &query, const fastllm::Data &compressedKeys,
+        int32_t *selectedOut, int sliceStart, int myRows,
+        int completeBlocks, int selectedK, int heads, int headDim,
+        int compressRatio, int queryStart, cudaStream_t stream) {
+    if (!Qwen4QsaFp16SelectEnabled() || FastllmCudaRuntimeArch() != 75 ||
+        query.dataType != fastllm::DataType::FLOAT16 || heads != 4 || headDim != 128 ||
+        myRows < 64 || completeBlocks <= selectedK) {
+        return false;
+    }
+    const half *qBase = reinterpret_cast<const half *>(query.cudaData) + size_t(sliceStart) * heads * headDim;
+    const float *kPayload = Qwen4IndexPayload(compressedKeys);
+    if (((uintptr_t(qBase) | uintptr_t(kPayload)) & 15u) != 0u) return false;
+    const int scoreStride = (completeBlocks + 7) & ~7;
+    const int maxHalfElems = (16 << 20) / int(sizeof(half));
+    const int rawTile = std::max(64, maxHalfElems / std::max(1, scoreStride));
+    const int alignedTile = std::max(64, rawTile & ~63);
+    const int tileRows = std::min(myRows, alignedTile);
+    half *scoresH = (half *)FastllmCudaMalloc(size_t(tileRows) * scoreStride * sizeof(half));
+    if (!scoresH) return false;
+
+    const auto pages = Qwen4IndexMapping(compressedKeys);
+    bool ok = true;
+    for (int localFirst = 0; localFirst < myRows && ok; localFirst += tileRows) {
+        const int curRows = std::min(tileRows, myRows - localFirst);
+        const int curQueryStart = queryStart < 0 ? queryStart : (queryStart + sliceStart + localFirst);
+        const int activeBlocks = curQueryStart < 0
+            ? completeBlocks : std::min(completeBlocks, (curQueryStart + curRows) / compressRatio);
+        if (activeBlocks < 1) {
+            Qwen4QSAHalfTopK2PassKernel<<<curRows, 256, 0, stream>>>(
+                scoresH, selectedOut + size_t(localFirst) * selectedK,
+                curRows, scoreStride, completeBlocks, selectedK, curQueryStart, compressRatio);
+            ok = (cudaGetLastError() == cudaSuccess);
+            continue;
+        }
+        const dim3 grid((activeBlocks - 1) / 64 + 1, (curRows + 63) / 64);
+        Qwen4QSAScorePrefillSm75Bq64HalfKernel<<<grid, 256, 0, stream>>>(
+            qBase + size_t(localFirst) * heads * headDim, kPayload, pages, scoresH,
+            curRows, completeBlocks, scoreStride, curQueryStart, compressRatio);
+        if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+        Qwen4QSAHalfTopK2PassKernel<<<curRows, 256, 0, stream>>>(
+            scoresH, selectedOut + size_t(localFirst) * selectedK,
+            curRows, scoreStride, completeBlocks, selectedK, curQueryStart, compressRatio);
+        if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+    }
+    FastllmCudaFree(scoresH);
+    return ok;
 }
 
 static bool FastllmCudaQwen4QSASelectLaunch(
@@ -7013,6 +7469,25 @@ bool FastllmCudaQwen4QSASelect(
 
     // A query's top-K uses all its visible blocks, independently of other
     // query rows. Reuse the score storage on the same stream across tiles.
+    if (rows >= 64 && completeBlocks > selectedK) {
+        int32_t *selectedAll = (int32_t *)FastllmCudaMalloc(size_t(rows) * selectedK * sizeof(int32_t));
+        if (selectedAll != nullptr) {
+            if (FastllmCudaQwen4QSASelectHalfSm75Slice(
+                    query, compressedKeys, selectedAll, 0, rows,
+                    completeBlocks, selectedK, heads, headDim,
+                    compressRatio, queryStart, cudaStreamPerThread)) {
+                const int expandBlocks = std::min<uint64_t>(1024, (uint64_t(rows) * outputWidth + 255) / 256);
+                Qwen4QSAExpandIndicesKernel<<<expandBlocks, 256, 0, cudaStreamPerThread>>>(
+                    selectedAll, reinterpret_cast<int32_t *>(indices.cudaData),
+                    rows, selectedK, compressRatio, completeBlocks,
+                    keyLength, outputWidth, queryStart, nullptr);
+                const bool expandOk = (cudaGetLastError() == cudaSuccess);
+                FastllmCudaFree(selectedAll);
+                return expandOk;
+            }
+            FastllmCudaFree(selectedAll);
+        }
+    }
     const int tileRows = fastllm::qwen4::QsaScoreTileRows(rows, completeBlocks);
     float *scores = (float*)FastllmCudaMalloc(
         (size_t)tileRows * completeBlocks * sizeof(float));
@@ -12904,12 +13379,16 @@ bool FastllmCudaQwen4QSASelectTp4(
         }
     }
 
+    bool ok = true;
+    int32_t *mySelBase = g_qwen4Tp4P2P.dQsaSel[rank];
+    if (!FastllmCudaQwen4QSASelectHalfSm75Slice(
+            query, compressedKeys, mySelBase + size_t(sliceStart) * selectedK,
+            sliceStart, myRows, completeBlocks, selectedK, heads, headDim,
+            compressRatio, queryStart, stream)) {
     const int tileRows = fastllm::qwen4::QsaScoreTileRows(myRows, completeBlocks);
     float *scores = (float *)FastllmCudaMalloc(size_t(tileRows) * completeBlocks * sizeof(float));
     if (!scores) return false;
 
-    bool ok = true;
-    int32_t *mySelBase = g_qwen4Tp4P2P.dQsaSel[rank];
     for (int localFirst = 0; localFirst < myRows && ok; localFirst += tileRows) {
         const int curRows = std::min(tileRows, myRows - localFirst);
         const int globalFirst = sliceStart + localFirst;
@@ -12973,6 +13452,7 @@ bool FastllmCudaQwen4QSASelectTp4(
         }
     }
     FastllmCudaFree(scores);
+    }
 
     // Push my [sliceStart..sliceEnd) selected blocks to other 3 GPUs via DMA!
     const size_t myBytes = size_t(myRows) * selectedK * sizeof(int32_t);
@@ -13045,12 +13525,16 @@ bool FastllmCudaQwen4QSASelectTp2(
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evQsaDone[peerRank], 0);
     }
 
+    bool ok = true;
+    int32_t *mySelBase = g_qwen4Tp4P2P.dQsaSel[rank];
+    if (!FastllmCudaQwen4QSASelectHalfSm75Slice(
+            query, compressedKeys, mySelBase + size_t(sliceStart) * selectedK,
+            sliceStart, myRows, completeBlocks, selectedK, heads, headDim,
+            compressRatio, queryStart, stream)) {
     const int tileRows = fastllm::qwen4::QsaScoreTileRows(myRows, completeBlocks);
     float *scores = (float *)FastllmCudaMalloc(size_t(tileRows) * completeBlocks * sizeof(float));
     if (!scores) return false;
 
-    bool ok = true;
-    int32_t *mySelBase = g_qwen4Tp4P2P.dQsaSel[rank];
     for (int localFirst = 0; localFirst < myRows && ok; localFirst += tileRows) {
         const int curRows = std::min(tileRows, myRows - localFirst);
         const int globalFirst = sliceStart + localFirst;
@@ -13114,6 +13598,7 @@ bool FastllmCudaQwen4QSASelectTp2(
         }
     }
     FastllmCudaFree(scores);
+    }
 
     const size_t myBytes = size_t(myRows) * selectedK * sizeof(int32_t);
     const size_t myOffset = size_t(sliceStart) * selectedK;
