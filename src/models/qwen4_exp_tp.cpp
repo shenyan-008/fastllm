@@ -124,10 +124,37 @@ namespace fastllm {
 #endif
 
 #ifdef USE_CUDA
-    static void Qwen4CopyTpReplica(const Data &source, Data &local, int device) {
+    static bool Qwen4UseFp8DenseTp4() {
+#if !defined(USE_ROCM)
+        const char *env = std::getenv("FASTLLM_QWEN4_FP8_DENSE");
+        if (env && env[0] != '\0') return env[0] != '0';
+        return FastllmCudaRuntimeArch() == 75;
+#else
+        return false;
+#endif
+    }
+
+    static bool Qwen4ShouldQuantizeDenseWeightFp8(const std::string &name) {
+        if (name == "lm_head.weight") return true;
+        if (name.rfind("mtp.", 0) == 0) return false;
+        return name.find("linear_attn.in_proj_qkv.weight") != std::string::npos ||
+               name.find("linear_attn.in_proj_z.weight") != std::string::npos ||
+               name.find("linear_attn.out_proj.weight") != std::string::npos ||
+               name.find("self_attn.q_proj.weight") != std::string::npos ||
+               name.find("self_attn.k_proj.weight") != std::string::npos ||
+               name.find("self_attn.v_proj.weight") != std::string::npos ||
+               name.find("self_attn.o_proj.weight") != std::string::npos ||
+               name.find(".input_mix_weight_down.weight") != std::string::npos ||
+               name.find(".input_mix_weight_up.weight") != std::string::npos ||
+               name.find(".shared_expert.gateup_proj.weight") != std::string::npos ||
+               name.find(".shared_expert.down_proj.weight") != std::string::npos;
+    }
+
+    static void Qwen4CopyTpReplica(const Data &source, Data &local, int device, bool directMem = false) {
         FastllmCudaSetDevice(device);
         local.CopyFrom(source);
         local.isModelWeight = true;
+        local.directMemory = directMem;
         local.weightType = source.weightType;
         local.scales = source.scales;
         local.blockK = source.blockK;
@@ -143,9 +170,11 @@ namespace fastllm {
                         "Qwen4 TP streaming replica has an invalid source: " + source.name);
         // Own each completed replica even if a later allocation fails.
         source.multiDeviceData = true;
+        const bool directMem = devices.size() == 4 && source.dataType == DataType::FLOAT16 &&
+            Qwen4UseFp8DenseTp4() && Qwen4ShouldQuantizeDenseWeightFp8(source.name);
         for (int device : devices) {
             auto local = std::make_unique<Data>();
-            Qwen4CopyTpReplica(source, *local, device);
+            Qwen4CopyTpReplica(source, *local, device, directMem);
             source.multiDeviceDatas.emplace(device, local.get());
             local.release();
         }
@@ -197,6 +226,7 @@ namespace fastllm {
             return false;
         const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC");
         if (env && env[0] == '0') return false;
+        if (Qwen4UseFp8DenseTp4() && !(env && env[0] == '1')) return false;
         return Qwen4TpShardedHcLayerLimit() > 0;
 #else
         return false;
@@ -500,7 +530,9 @@ namespace fastllm {
                         source.Reshape({source.dims[0], (int)source.Count(1)});
                     Data bias;
                     std::vector<int> activeVec{activeDevs[0], activeDevs[1]};
-                    bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+                    bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                        (count == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4() &&
+                         source.dataType == DataType::FLOAT16 && Qwen4ShouldQuantizeDenseWeightFp8(name));
                     AssertInFastLLM(
                         SplitMultiCudaWeight(source, bias, activeVec, scheme, axis, true, compact),
                         "Qwen4 QSA Layer-Split TP failed to split " + name);
@@ -560,7 +592,9 @@ namespace fastllm {
                 source.Reshape({source.dims[0], (int)source.Count(1)});
             Data bias;
             // Explicit head ranges must not be rotated by layer balancing.
-            bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+            bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                (count == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4() &&
+                 source.dataType == DataType::FLOAT16 && Qwen4ShouldQuantizeDenseWeightFp8(name));
             AssertInFastLLM(
                 SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, compact),
                 "Qwen4 TP failed to split " + name);
@@ -730,6 +764,9 @@ namespace fastllm {
                         dflashDraftDev, tp.dflashLookahead, tp2DraftHead ? 1 : 0);
             std::fflush(stdout);
         }
+        const bool enableFp8Dense = (count == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4());
+        size_t fp8DenseOrigBytesRank0 = 0, fp8DenseNewBytesRank0 = 0;
+        int fp8DenseCountRank0 = 0;
         std::map<int, int> compactLayerCounts;
         // WeightMap uses an unordered_map. Sorting is essential for the per-layer
         // consolidation below to bound the number of live source allocations.
@@ -828,15 +865,46 @@ namespace fastllm {
                     const int attnLayer = std::atoi(name.c_str() + name.find("layers.") + 7);
                     activeGroup = FullAttentionLayerOrdinal(attnLayer) & 1;
                 }
+                const bool fp8DirectReplica = enableFp8Dense && source.dataType == DataType::FLOAT16 &&
+                    Qwen4ShouldQuantizeDenseWeightFp8(name);
                 source.ToDevice(DataDevice::CPU);
                 for (int r = 0; r < count; ++r) {
                     if (activeGroup >= 0 && (r >> 1) != activeGroup) continue;
-                    Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r]);
+                    Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r], fp8DirectReplica);
                 }
                 // Rank-local copies own their CUDA storage. Host lookup tables
                 // shared by reference took the early continue above; no rank
                 // needs this replicated weight's parent CPU payload anymore.
                 source.FreeSpace();
+            }
+            if (enableFp8Dense && Qwen4ShouldQuantizeDenseWeightFp8(name)) {
+                for (int r = 0; r < count; ++r) {
+                    auto it = tp.ranks[r]->weight.weight.find(name);
+                    if (it == tp.ranks[r]->weight.weight.end()) continue;
+                    Data &local = it->second;
+                    if (local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
+                        local.isFake || local.dataType != DataType::FLOAT16 ||
+                        local.dims.size() != 2 || local.dims[0] <= 0 ||
+                        local.dims[1] <= 0 || (local.dims[1] % 128) != 0) {
+                        continue;
+                    }
+                    const size_t origBytes = local.GetBytes();
+                    Data q;
+                    if (FastllmCudaQuantizeLinearWeightFP8E4M3Block128(local, q)) {
+                        q.name = local.name;
+                        q.weightType = local.weightType;
+                        q.isModelWeight = local.isModelWeight;
+                        const size_t newBytes = q.GetBytes();
+                        local.FreeSpace();
+                        local = q;
+                        q.isFake = true;
+                        if (r == 0) {
+                            fp8DenseOrigBytesRank0 += origBytes;
+                            fp8DenseNewBytesRank0 += newBytes;
+                            fp8DenseCountRank0 += 1;
+                        }
+                    }
+                }
             }
             if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3 && expertWeight) {
                 const int layer = mtpExpert ? block_cnt : expertLayer;
@@ -866,14 +934,25 @@ namespace fastllm {
         }
         for (auto &rank : tp.ranks)
             rank->PrepareMoEExecutionPlans();
+        if (enableFp8Dense && fp8DenseCountRank0 > 0) {
+            FastllmCudaClearBigBufferAll();
+            for (int d : devices) {
+                FastllmCudaSetDevice(d);
+                FastllmCudaReleaseIdleCachedBuffers(d);
+            }
+        }
         FastllmCudaSetDevice(devices.front());
 #if defined(__GLIBC__)
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
 #endif
-        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, hcShard=%d).\n",
+        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, hcShard=%d, fp8Dense=%d [%d tensors: %.1f->%.1f MiB, saved %.1f MiB/GPU]).\n",
                     count, num_k_heads / count, num_v_heads / count, num_attention_heads / count,
-                    std::max(1, num_key_value_heads / count), enableQsaLayerSplit ? 1 : 0, enableHcShard ? 1 : 0);
+                    std::max(1, num_key_value_heads / count), enableQsaLayerSplit ? 1 : 0, enableHcShard ? 1 : 0,
+                    enableFp8Dense ? 1 : 0, fp8DenseCountRank0,
+                    fp8DenseOrigBytesRank0 / (1024.0 * 1024.0),
+                    fp8DenseNewBytesRank0 / (1024.0 * 1024.0),
+                    (fp8DenseOrigBytesRank0 - fp8DenseNewBytesRank0) / (1024.0 * 1024.0));
         std::fflush(stdout);
 #endif
     }

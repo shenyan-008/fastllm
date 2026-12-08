@@ -1784,6 +1784,8 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
 bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);
+void FastllmCudaFP8E4M3Block128ToHalfScaled(
+    const uint8_t *src, void *dstHalf, int rows, int cols);
 // Requires dense, unrepacked weights on a single CUDA device.
 // Supports FP16/BF16, per-row FP8, INT4/INT4_NOZERO/INT4_GROUP, and contiguous
 // GGUF weights with a CUDA FP16 decoder. GGUF conversion uses bounded staging.

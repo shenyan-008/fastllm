@@ -167,11 +167,16 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     }
     const int device = input.dataDeviceIds.empty()
         ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+    bool hasFp8 = false;
     for (int i = 0; i < count; i++) {
         const Data *weight = weights[i];
+        const bool okType = weight != nullptr &&
+            (weight->dataType == DataType::FLOAT16 ||
+             (weight->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+              rows >= 1 && rows <= 4 && (columns & 127) == 0));
         if (weight == nullptr || outputs[i] == nullptr ||
             weight->dataDevice != DataDevice::CUDA ||
-            weight->dataType != DataType::FLOAT16 ||
+            !okType ||
             weight->cudaData == nullptr ||
             weight->multiDeviceData || weight->dims.size() != 2 ||
             weight->dims[0] <= 0 || weight->dims[1] != columns ||
@@ -179,7 +184,9 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
              weight->dataDeviceIds[0] != device)) {
             return false;
         }
+        if (weight->dataType == DataType::FP8_E4M3_BLOCK_128) hasFp8 = true;
     }
+    if (hasFp8 && FastllmCudaRuntimeArch() != 75) return false;
 
     CudaDeviceScope deviceGuard(input.dataDeviceIds);
     for (int i = 0; i < count; i++) {
@@ -318,8 +325,10 @@ bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int 
 #else
     if (normalized.dataDevice != CUDA || normalized.dataType != FLOAT32 ||
         normalized.dims.empty() || normalized.dims.back() <= 0 ||
-        lowRank.dataType != FLOAT32 || up.dataType != FLOAT16) return false;
+        lowRank.dataType != FLOAT32 ||
+        (up.dataType != FLOAT16 && up.dataType != FP8_E4M3_BLOCK_128)) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
+    if (up.dataType == FP8_E4M3_BLOCK_128 && (rows < 1 || rows > 8)) return false;
     if (rows < 8 && !(rows >= 1 && rows <= 8 && SupportsSingleProjectedMix(up, groups))) return false;
     Qwen4HyperMixProjected(normalized, lowRank, up, groups, mixed);
     return true;

@@ -5551,9 +5551,12 @@ namespace fastllm {
             const int rows = mixLogits.dims.empty() ||
                 mixLogits.dims.back() <= 0 ? 0 :
                 (int)(mixLogits.Count(0) / mixLogits.dims.back());
+            const bool okWeightType = weight.dataType == DataType::FLOAT16 ||
+                (weight.dataType == DataType::FP8_E4M3_BLOCK_128 && rows >= 1 && rows <= 8 &&
+                 weight.dims.size() == 2 && (weight.dims[1] % 128) == 0);
             return input.dataType == DataType::FLOAT32 &&
                    mixLogits.dataType == DataType::FLOAT32 &&
-                   weight.dataType == DataType::FLOAT16 &&
+                   okWeightType &&
                    !input.dims.empty() && !mixLogits.dims.empty() &&
                    weight.dims.size() == 2 && groups > 0 &&
                    input.dims.back() % groups == 0 &&
@@ -5604,8 +5607,14 @@ namespace fastllm {
         auto outputTypeIt = intParams.find("outputType");
         const DataType outputType = outputTypeIt == intParams.end()
             ? input.dataType : (DataType)outputTypeIt->second;
+        const int rows = input.dims.empty() || input.dims.back() <= 0
+            ? 0 : (int)(input.Count(0) / input.dims.back());
+        const bool okDownType = downWeight.dataType == DataType::FLOAT16 ||
+            (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+             rows >= 1 && rows <= 8 && (downWeight.dims.size() == 2) &&
+             (downWeight.dims[1] % 128) == 0 && input.dataType == DataType::FLOAT32);
         if (outputType != DataType::FLOAT32 ||
-            downWeight.dataType != DataType::FLOAT16 ||
+            !okDownType ||
             injectionWeight.dataType != DataType::FLOAT16 ||
             input.dims.empty() || downWeight.dims.size() != 2 ||
             injectionWeight.dims.size() != 2 || groups <= 0 ||
@@ -5614,7 +5623,6 @@ namespace fastllm {
             injectionWeight.dims[0] != groups) {
             return false;
         }
-        const int rows = (int)(input.Count(0) / input.dims.back());
         return input.dataType == DataType::FLOAT32 ||
                (input.dataType == DataType::FLOAT16 && rows >= 8);
     }

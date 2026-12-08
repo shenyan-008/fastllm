@@ -8,11 +8,13 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     const int arch = FastllmCudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
     const bool factoredBf16 = (scales != nullptr && halfNormalized != nullptr && normalized.dataType == BFLOAT16);
+    const bool fp8DownUp = (down.dataType == FP8_E4M3_BLOCK_128 && up.dataType == FP8_E4M3_BLOCK_128 &&
+                            inject.dataType == FLOAT16 && arch == 75);
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) ||
         (normalized.dataType != FLOAT32 && !factoredBf16) ||
         !DenseOn(down, devices) || !DenseOn(inject, devices) || !DenseOn(up, devices) ||
-        down.dataType != FLOAT16 || inject.dataType != FLOAT16 || up.dataType != FLOAT16 ||
+        (!fp8DownUp && (down.dataType != FLOAT16 || inject.dataType != FLOAT16 || up.dataType != FLOAT16)) ||
         down.dims.size() != 2 || (arch != 60 && arch < 70)) return false;
     const int width = normalized.dims.back(), rank = down.dims[0];
     const uint64_t count = normalized.Count(0) / width;
@@ -26,6 +28,31 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
         count == 0 || count > INT_MAX / std::max(width,rank+groups) ||
         (halfNormalized && (!DenseOn(*halfNormalized,devices) || halfNormalized->dataType != FLOAT16 ||
                             halfNormalized->dims != normalized.dims))) return false;
+    if (fp8DownUp && count <= 8 && !scales && !halfNormalized && groups == 4 &&
+        (width % 128) == 0 && (rank % 128) == 0 && normalized.dataType == FLOAT32) {
+        auto dims = normalized.dims;
+        dims.back() = groups;
+        if (!PrepareOutput(injection, FLOAT32, dims, FastllmCudaGetDevice())) return false;
+        dims.back() = width / groups;
+        if (!PrepareOutput(mixed, mixedType, dims, FastllmCudaGetDevice())) return false;
+        Data lowRank;
+        auto lrDims = normalized.dims;
+        lrDims.back() = rank;
+        if (!PrepareOutput(lowRank, FLOAT32, lrDims, FastllmCudaGetDevice())) return false;
+        AssertInFastLLM(Qwen4HyperProjectReference(normalized, down, inject, lowRank, injection, groups),
+                        "Qwen HC FP8B128 decode projection failed");
+        AssertInFastLLM(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
+                        "Qwen HC FP8B128 decode mix failed");
+        return true;
+    }
+    Data fp8DownScratch, fp8UpScratch;
+    if (fp8DownUp) {
+        const int dev = devices.front();
+        Data *dPtr = HyperPrefillWeight(down, fp8DownScratch, dev);
+        Data *uPtr = HyperPrefillWeight(up, fp8UpScratch, dev);
+        if (!dPtr || !uPtr) return false;
+        return RunHyperMix(normalized, halfNormalized, *dPtr, inject, *uPtr, groups, mixedType, mixed, injection, scales, affine);
+    }
     if (scales &&
         (groups != 4 || width % 16 || count < 32 ||
          !halfNormalized || !affine || !DenseOn(*scales, devices) || !DenseOn(*affine, devices) ||

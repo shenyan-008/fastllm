@@ -213,13 +213,17 @@ namespace fastllm {
         if (injectionWeights != nullptr) {
             Data &injectionWeight =
                 this->weight[prefix + "block_inject_weight.weight"];
+            const uint64_t normRows = (!normalized.dims.empty() && normalized.dims.back() > 0)
+                ? (normalized.Count(0) / normalized.dims.back()) : 0;
             const bool halfProjectionWeights =
-                downWeight.dataType == DataType::FLOAT16 &&
+                (downWeight.dataType == DataType::FLOAT16 ||
+                 (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 && normRows >= 1 && normRows <= 8)) &&
                 injectionWeight.dataType == DataType::FLOAT16;
             const bool useProjectionStorage =
                 projectionStorage != nullptr &&
                 projectionStorage->dataType == DataType::FLOAT16 &&
-                halfProjectionWeights;
+                downWeight.dataType == DataType::FLOAT16 &&
+                injectionWeight.dataType == DataType::FLOAT16;
             if (halfProjectionWeights &&
                 (normalized.dataType == DataType::FLOAT32 ||
                  useProjectionStorage)) {

@@ -12709,6 +12709,28 @@ __global__ void Qwen4Tp4LocalInt8Dequant1Kernel(
         *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
 }
 
+// M11A: Fused 3-peer INT8->FP16 dequant for SP-HC AllGatherFinish (eliminates 2x kernel launches & inter-peer gaps!)
+__global__ void Qwen4Tp4LocalInt8Dequant3Kernel(
+    const uint8_t * __restrict__ b0, half * __restrict__ d0,
+    const uint8_t * __restrict__ b1, half * __restrict__ d1,
+    const uint8_t * __restrict__ b2, half * __restrict__ d2,
+    size_t sliceQBytes, int nGroups) {
+    int g = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (g >= nGroups) return;
+    int lane = threadIdx.x & 31;
+    auto deq = [&](const uint8_t *buf, half *dst) {
+        float sc = __half2float(__ldg(reinterpret_cast<const half *>(buf + sliceQBytes) + g));
+        uint32_t p = __ldg(reinterpret_cast<const uint32_t *>(buf + size_t(g) * 128) + lane);
+        half2 h0 = __floats2half2_rn((int8_t)(p & 0xFF) * sc, (int8_t)((p >> 8) & 0xFF) * sc);
+        half2 h1 = __floats2half2_rn((int8_t)((p >> 16) & 0xFF) * sc, (int8_t)((p >> 24) & 0xFF) * sc);
+        reinterpret_cast<uint2 *>(dst + size_t(g) * 128)[lane] = make_uint2(
+            *reinterpret_cast<uint32_t *>(&h0), *reinterpret_cast<uint32_t *>(&h1));
+    };
+    deq(b0, d0);
+    deq(b1, d1);
+    deq(b2, d2);
+}
+
 struct Qwen4Tp4P2PState {
     std::mutex mu;
     bool inited = false;
@@ -13253,17 +13275,15 @@ bool FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
         const size_t sliceQBytes = size_t(sliceGroups) * 128;
         const int quantBlocks = (sliceGroups + 3) / 4;
         const int o0 = (rank + 1) & 3, o1 = (rank + 2) & 3, o2 = (rank + 3) & 3;
-        const int arr[3] = { o2, o1, o0 };
         half *dstBase = reinterpret_cast<half *>(mixedBase);
-        for (int k = 0; k < 3; ++k) {
-            const int src = arr[k];
-            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][src][rank], 0);
-            const size_t srcOff = (size_t(src) * spRows + subRowOff) * width;
-            Qwen4Tp4LocalInt8Dequant1Kernel<<<quantBlocks, 128, 0, stream>>>(
-                g_qwen4Tp4P2P.dSend[sl][rank][src],
-                dstBase + srcOff,
-                sliceQBytes, sliceGroups);
-        }
+        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o0][rank], 0);
+        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o1][rank], 0);
+        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o2][rank], 0);
+        Qwen4Tp4LocalInt8Dequant3Kernel<<<quantBlocks, 128, 0, stream>>>(
+            g_qwen4Tp4P2P.dSend[sl][rank][o0], dstBase + (size_t(o0) * spRows + subRowOff) * width,
+            g_qwen4Tp4P2P.dSend[sl][rank][o1], dstBase + (size_t(o1) * spRows + subRowOff) * width,
+            g_qwen4Tp4P2P.dSend[sl][rank][o2], dstBase + (size_t(o2) * spRows + subRowOff) * width,
+            sliceQBytes, sliceGroups);
         cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
         g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
         cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evDequantDone[sl][rank], 0);

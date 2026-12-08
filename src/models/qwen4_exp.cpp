@@ -10589,24 +10589,24 @@ namespace fastllm {
                     const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_AG_FP16");
                     return !(e && e[0] == '1');
                 }();
-                const bool canSub2 = (mixedType == DataType::FLOAT16 && block.dataType == DataType::FLOAT16 &&
-                                      (spHcRows % 2) == 0 && ((size_t(spHcRows / 2) * width) & 127u) == 0u);
-                const int halfRows = canSub2 ? (spHcRows / 2) : spHcRows;
-                const int prevInjBase = (prevInjection.Count(0) == size_t(rows) * model.hcCount) ? spHcOffset : 0;
-
-                if (needRs) {
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs),
-                                    "Qwen4 SP-HC overlap init failed.");
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                        rank, devs, block.cudaData, spHcRows, 0, halfRows, width, 0,
-                        barrierFn, barrierCtx), "Qwen4 SP-HC RS sub0 failed.");
-                    FastllmCudaQwen4Tp4P2PArWaitTile(rank, 0);
-                    if (canSub2) {
-                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                            rank, devs, block.cudaData, spHcRows, halfRows, halfRows, width, 1,
-                            barrierFn, barrierCtx), "Qwen4 SP-HC RS sub1 failed.");
+                static const int reqSubs = []() {
+                    const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_SUBS");
+                    int v = (e && e[0] != '\0') ? atoi(e) : 2;
+                    return (v == 4 || v == 2 || v == 1) ? v : 2;
+                }();
+                int numSubs = 1;
+                if (mixedType == DataType::FLOAT16 && block.dataType == DataType::FLOAT16) {
+                    if (reqSubs >= 4 && (spHcRows % 4) == 0 && (spHcRows / 4) >= 64 &&
+                        ((size_t(spHcRows / 4) * width) & 127u) == 0u) {
+                        numSubs = 4;
+                    } else if (reqSubs >= 2 && (spHcRows % 2) == 0 &&
+                               ((size_t(spHcRows / 2) * width) & 127u) == 0u) {
+                        numSubs = 2;
                     }
                 }
+                const int subRows = spHcRows / numSubs;
+                const int prevInjBase = (prevInjection.Count(0) == size_t(rows) * model.hcCount) ? spHcOffset : 0;
+
                 Data tileScales, tileProj;
                 auto runSubHc = [&](int subOff, int subCnt) {
                     Data inV, blkV, prevInjV, dstV, mixV, injV;
@@ -10624,27 +10624,36 @@ namespace fastllm {
                         ErrorInFastLLM("Qwen4 SP-HC sub-tile failed.");
                     }
                 };
-                runSubHc(0, halfRows);
-                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
-                    rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0,
-                    needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG0 begin failed.");
-                if (canSub2) {
-                    if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, 1);
-                    runSubHc(halfRows, halfRows);
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
-                        rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0, useInt8Ag),
-                        "Qwen4 SP-HC AG0 finish failed.");
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
-                        rank, devs, mixedOut.cudaData, spHcRows, halfRows, halfRows, width, 1,
-                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG1 begin failed.");
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
-                        rank, devs, mixedOut.cudaData, spHcRows, halfRows, halfRows, width, 1, useInt8Ag),
-                        "Qwen4 SP-HC AG1 finish failed.");
-                } else {
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
-                        rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0, useInt8Ag),
-                        "Qwen4 SP-HC AG0 finish failed.");
+
+                if (needRs) {
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs),
+                                    "Qwen4 SP-HC overlap init failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                        rank, devs, block.cudaData, spHcRows, 0, subRows, width, 0,
+                        barrierFn, barrierCtx), "Qwen4 SP-HC RS sub0 failed.");
                 }
+                for (int s = 0; s < numSubs; ++s) {
+                    const int sl = s & 1;
+                    if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, sl);
+                    if (s > 0) {
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                            rank, devs, mixedOut.cudaData, spHcRows, (s - 1) * subRows, subRows, width, (s - 1) & 1, useInt8Ag),
+                            "Qwen4 SP-HC AG finish failed.");
+                        if (needRs && s + 1 < numSubs) barrierFn(barrierCtx);
+                    }
+                    if (needRs && s + 1 < numSubs) {
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                            rank, devs, block.cudaData, spHcRows, (s + 1) * subRows, subRows, width, (s + 1) & 1,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC RS next failed.");
+                    }
+                    runSubHc(s * subRows, subRows);
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                        rank, devs, mixedOut.cudaData, spHcRows, s * subRows, subRows, width, sl,
+                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG begin failed.");
+                }
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                    rank, devs, mixedOut.cudaData, spHcRows, (numSubs - 1) * subRows, subRows, width, (numSubs - 1) & 1, useInt8Ag),
+                    "Qwen4 SP-HC AG last finish failed.");
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
             }

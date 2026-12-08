@@ -6699,12 +6699,13 @@ retryPoolAllocation:
         auto &bigBuffers = *view.bigBuffers;
         int selId = -1;
         for (int i = 0; i < bigBuffers.size(); i++) {
-            if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
-                FastllmCudaBufferReadyForReuseLocked(
-                    bigBuffers[i], captureIdentity.valid) &&
+            if (!bigBuffers[i].busy &&
+                FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size) &&
+                FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
                 FastllmCudaGraphPoolPointerReusableLocked(
                     bigBuffers[i].data, captureIdentity) &&
-                FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size)) {
+                FastllmCudaBufferReadyForReuseLocked(
+                    bigBuffers[i], captureIdentity.valid)) {
                 // Prefer a reusable block already pinned by this graph family.
                 // A closer-fitting eager block would stay pinned at every new shape.
                 const bool pinned = sharingScratch && bigBuffers[i].graphPins;
@@ -6726,12 +6727,13 @@ retryPoolAllocation:
         }
         if (useAnyFittingPooledBuffer) {
             for (int i = 0; i < bigBuffers.size(); i++) {
-                if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
-                    FastllmCudaBufferReadyForReuseLocked(
-                        bigBuffers[i], captureIdentity.valid) &&
+                if (!bigBuffers[i].busy &&
                     bigBuffers[i].size >= size &&
+                    FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
                     FastllmCudaGraphPoolPointerReusableLocked(
-                        bigBuffers[i].data, captureIdentity)) {
+                        bigBuffers[i].data, captureIdentity) &&
+                    FastllmCudaBufferReadyForReuseLocked(
+                        bigBuffers[i], captureIdentity.valid)) {
                     if (selId == -1 || bigBuffers[selId].size > bigBuffers[i].size) {
                         selId = i;
                     }
@@ -6837,12 +6839,13 @@ retryPoolAllocation:
         auto &bigBuffers = *view.bigBuffers;
         int selId = -1;
         for (int i = 0; i < bigBuffers.size(); i++) {
-            if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
-                FastllmCudaBufferReadyForReuseLocked(
-                    bigBuffers[i], captureIdentity.valid) &&
+            if (!bigBuffers[i].busy &&
                 bigBuffers[i].size >= size &&
+                FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
                 FastllmCudaGraphPoolPointerReusableLocked(
-                    bigBuffers[i].data, captureIdentity)) {
+                    bigBuffers[i].data, captureIdentity) &&
+                FastllmCudaBufferReadyForReuseLocked(
+                    bigBuffers[i], captureIdentity.valid)) {
                 if (selId == -1 || bigBuffers[selId].size > bigBuffers[i].size) {
                     selId = i;
                 }

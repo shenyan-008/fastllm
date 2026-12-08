@@ -1329,7 +1329,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #else
         Data &headInput = finalHidden, &output = logits;
 #endif
-        if (headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16) {
+        if (headInput.dataType == FLOAT32 &&
+            (weight["lm_head.weight"].dataType == FLOAT16 ||
+             weight["lm_head.weight"].dataType == FP8_E4M3_BLOCK_128)) {
             Linear(headInput, weight["lm_head.weight"], Data(), output);
         } else {
             Data projected;

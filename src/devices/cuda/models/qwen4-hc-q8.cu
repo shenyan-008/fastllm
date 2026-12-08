@@ -934,6 +934,15 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     return nullptr;
 #else
     if (FastllmCudaRuntimeArch() < 70) return nullptr;
+    if (w.dataType == FP8_E4M3_BLOCK_128 && w.dims.size() == 2 &&
+        w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0 &&
+        PrepareOutput(scratch, FLOAT16, w.dims, device)) {
+        FastllmCudaFP8E4M3Block128ToHalfScaled(
+            static_cast<const uint8_t *>(w.cudaData), scratch.cudaData,
+            w.dims[0], w.dims[1]);
+        checkCudaErrors("HC FP8B128 prefill weights", cudaGetLastError());
+        return &scratch;
+    }
     if (w.dataType != DATA_GGUF_FORMAT || w.ggmlType != GGML_TYPE_Q8_0 || w.dims.size() != 2 ||
         w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[1] % 32 ||
         !PrepareOutput(scratch, FLOAT16, w.dims, device)) return nullptr;
