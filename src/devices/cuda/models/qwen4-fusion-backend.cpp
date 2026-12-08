@@ -170,12 +170,10 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     bool hasFp8 = false;
     for (int i = 0; i < count; i++) {
         const Data *weight = weights[i];
-        const bool isQuant = weight != nullptr &&
-            (weight->dataType == DataType::FP8_E4M3_BLOCK_128 ||
-             weight->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED);
         const bool okType = weight != nullptr &&
             (weight->dataType == DataType::FLOAT16 ||
-             (isQuant && rows >= 1 && rows <= 4 && (columns & 127) == 0));
+             (weight->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+              rows >= 1 && rows <= 4 && (columns & 127) == 0));
         if (weight == nullptr || outputs[i] == nullptr ||
             weight->dataDevice != DataDevice::CUDA ||
             !okType ||
@@ -186,7 +184,7 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
              weight->dataDeviceIds[0] != device)) {
             return false;
         }
-        if (isQuant) hasFp8 = true;
+        if (weight->dataType == DataType::FP8_E4M3_BLOCK_128) hasFp8 = true;
     }
     if (hasFp8 && FastllmCudaRuntimeArch() != 75) return false;
 
@@ -325,13 +323,12 @@ bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int 
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
-    const bool isQuantUp = (up.dataType == FP8_E4M3_BLOCK_128 || up.dataType == NVFP4_BLOCK_16_E4M3_PACKED);
     if (normalized.dataDevice != CUDA || normalized.dataType != FLOAT32 ||
         normalized.dims.empty() || normalized.dims.back() <= 0 ||
         lowRank.dataType != FLOAT32 ||
-        (up.dataType != FLOAT16 && !isQuantUp)) return false;
+        (up.dataType != FLOAT16 && up.dataType != FP8_E4M3_BLOCK_128)) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
-    if (isQuantUp && (rows < 1 || rows > 8)) return false;
+    if (up.dataType == FP8_E4M3_BLOCK_128 && (rows < 1 || rows > 8)) return false;
     if (rows < 8 && !(rows >= 1 && rows <= 8 && SupportsSingleProjectedMix(up, groups))) return false;
     Qwen4HyperMixProjected(normalized, lowRank, up, groups, mixed);
     return true;
@@ -586,9 +583,7 @@ bool TrySelectExperts(const Data &logits, int topK, bool normalize, float scale,
     return true;
 }
 static bool SupportsPleProjection(const Data &weight, int inputWidth, bool allowFp8 = false) {
-    return (weight.dataType == FLOAT16 ||
-            (allowFp8 && (weight.dataType == FP8_E4M3_BLOCK_128 ||
-                          weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED))) &&
+    return (weight.dataType == FLOAT16 || (allowFp8 && weight.dataType == FP8_E4M3_BLOCK_128)) &&
            weight.dims.size() == 2 &&
            weight.dims[1] == inputWidth && inputWidth > 512 && inputWidth != 640;
 }

@@ -217,9 +217,7 @@ namespace fastllm {
                 ? (normalized.Count(0) / normalized.dims.back()) : 0;
             const bool halfProjectionWeights =
                 (downWeight.dataType == DataType::FLOAT16 ||
-                 ((downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 ||
-                   downWeight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
-                  normRows >= 1 && normRows <= 8)) &&
+                 (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 && normRows >= 1 && normRows <= 8)) &&
                 injectionWeight.dataType == DataType::FLOAT16;
             const bool useProjectionStorage =
                 projectionStorage != nullptr &&
