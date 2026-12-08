@@ -180,9 +180,9 @@ namespace fastllm {
         static const int limit = []() {
             const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC_LAYERS");
             if (env && env[0] != '\0') return std::max(0, atoi(env));
-            // Default: shard first 14 decoder layers (28/82 HC modules -> ~1.075M FP8 KV on --mtp 3)
-            // while keeping layers 14..39 + final + MTP draft HC unsharded (eliminates 66% of HC weight AG).
-            return 14;
+            // Default: shard first 13 decoder layers (26/82 HC modules -> ~1.068M FP8 KV on --mtp 3, safely >1M!)
+            // while keeping layers 13..39 + final + MTP draft HC unsharded (eliminates 68% of HC weight AG & decode HC syncs).
+            return 13;
         }();
         return limit;
     }

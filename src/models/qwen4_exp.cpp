@@ -11670,16 +11670,39 @@ namespace fastllm {
                     weight[finalHyperPrefix + "hc_norm.weight"], localFinalNorm);
 
                 if (f.targetMultiHidden != nullptr) {
-                    nextHiddenStates->FreeSpace();
-                    nextHiddenStates->dataType = DataType::FLOAT32;
-                    nextHiddenStates->UpdateUnitSize();
-                    nextHiddenStates->Resize({1, f.spHcTotalRows, fullW});
-                    nextHiddenStates->ToDevice(DataDevice::CUDA, {dev}, false);
-                    nextHiddenStates->Allocate(false);
-                    const size_t sliceBytes = size_t(f.spHcRows) * fullW * sizeof(float);
-                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
-                        rank, devs, hiddenStates->cudaData, nextHiddenStates->cudaData, sliceBytes,
-                        barrierFn, barrierCtx), "Qwen4 SP-HC final hidden AG failed.");
+                    static const bool finalFp32Ag = []() {
+                        const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_FINAL_FP32");
+                        return e && e[0] == '1';
+                    }();
+                    if (!finalFp32Ag) {
+                        Data localBf16, fullBf16;
+                        AssertInFastLLM(qwen4::ConvertFp32ToBf16(*hiddenStates, localBf16),
+                                        "Qwen4 SP-HC final hidden FP32->BF16 failed.");
+                        fullBf16.dataType = DataType::BFLOAT16;
+                        fullBf16.UpdateUnitSize();
+                        fullBf16.Resize({1, f.spHcTotalRows, fullW});
+                        fullBf16.ToDevice(DataDevice::CUDA, {dev}, false);
+                        fullBf16.Allocate(false);
+                        const size_t sliceBytes = size_t(f.spHcRows) * fullW * sizeof(uint16_t);
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
+                            rank, devs, localBf16.cudaData, fullBf16.cudaData, sliceBytes,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC final hidden BF16 AG failed.");
+                        localBf16.FreeSpace();
+                        AssertInFastLLM(qwen4::ConvertBf16ToFp32(fullBf16, *nextHiddenStates),
+                                        "Qwen4 SP-HC final hidden BF16->FP32 failed.");
+                        fullBf16.FreeSpace();
+                    } else {
+                        nextHiddenStates->FreeSpace();
+                        nextHiddenStates->dataType = DataType::FLOAT32;
+                        nextHiddenStates->UpdateUnitSize();
+                        nextHiddenStates->Resize({1, f.spHcTotalRows, fullW});
+                        nextHiddenStates->ToDevice(DataDevice::CUDA, {dev}, false);
+                        nextHiddenStates->Allocate(false);
+                        const size_t sliceBytes = size_t(f.spHcRows) * fullW * sizeof(float);
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
+                            rank, devs, hiddenStates->cudaData, nextHiddenStates->cudaData, sliceBytes,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC final hidden AG failed.");
+                    }
                     std::swap(hiddenStates, nextHiddenStates);
                     nextHiddenStates->FreeSpace();
                 }

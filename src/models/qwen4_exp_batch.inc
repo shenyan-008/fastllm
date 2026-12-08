@@ -2000,7 +2000,16 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             frames.back()->work->mtpVerifierSlot = &servingCache->nativeMtpVerifiers[i];
         }
     }
+    static const bool batchMtpProf = std::getenv("FASTLLM_QWEN4_MTP_PROFILE") != nullptr;
+    const bool doBatchMtpProf = batchMtpProf && (threadTpRank <= 0) &&
+        std::any_of(requests.begin(), requests.end(), [](const BatchedRequest *br) { return br && br->verify; });
+    auto bmNow = [&]() {
+        if (doBatchMtpProf) ForceDeviceSync();
+        return std::chrono::steady_clock::now();
+    };
+    const auto bmT0 = bmNow();
     auto outputs = ForwardTargetBatch(frames, publishKv);
+    const auto bmT1 = bmNow();
     // Restore the target's exact-projection/GDN scopes before draft execution,
     // just as the single-request ForwardTarget call does.
     frames.clear();
@@ -2340,11 +2349,66 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             drafts.push_back(&r);
         }
     }
+    const auto bmT2 = bmNow();
     if (threadTpOwner && executionMode != ExecutionMode::Gpu) {
         // Draft heads are vocabulary-sharded. Use the TP proposal chain on non-GPU paths.
         for (auto *r : drafts)
             GenerateMtpProposals(*r->state->mtpState, *r->config, r->hidden, r->tokens, r->positions);
-    } else if (!drafts.empty()) GenerateMtpProposalBatch(drafts);
+    } else if (!drafts.empty()) {
+        GenerateMtpProposalBatch(drafts);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // M10C: Prefetch next verify step's disk-backed PLE ngram rows asynchronously while
+        // the scheduler prepares the next batch (same overlap as DFlash!).
+        if (pleDiskReader != nullptr && pleLayer >= 0 &&
+            pleNgramDiskWeight.isDiskWeight && pleNgramDiskWeight.dataType == DataType::FP8_E4M3) {
+            std::vector<int32_t> prefetchRows;
+            size_t totalToks = 0;
+            for (auto *rp : drafts) totalToks += 1 + rp->state->mtpState->proposals.size();
+            prefetchRows.reserve(totalToks * ngramHeads);
+            auto batchPrefetch = std::make_shared<MtpRuntimeState::DiskPlePrefetchBatch>();
+            batchPrefetch->requests = drafts.size();
+            const int eosToken = this->eos_token_id;
+            for (size_t k = 0; k < drafts.size(); ++k) {
+                auto &r = *drafts[k];
+                auto &mtp = *r.state->mtpState;
+                mtp.plePrefetchTokens.clear();
+                mtp.plePrefetchTokens.reserve(1 + mtp.proposals.size());
+                mtp.plePrefetchTokens.push_back(r.output.back());
+                mtp.plePrefetchTokens.insert(mtp.plePrefetchTokens.end(),
+                    mtp.proposals.begin(), mtp.proposals.end());
+                int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
+                int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
+                mtp.plePrefetchP1 = p1;
+                mtp.plePrefetchP2 = p2;
+                mtp.plePrefetchSlot = k;
+                for (int tok : mtp.plePrefetchTokens) {
+                    AppendPLEDiskRows(tok, p1, p2, prefetchRows);
+                }
+                mtp.plePrefetchBatch = batchPrefetch;
+            }
+            batchPrefetch->ticket = pleDiskReader->ReadAsync(prefetchRows);
+        }
+#endif
+    }
+    if (doBatchMtpProf && !drafts.empty()) {
+        const auto bmT3 = bmNow();
+        auto bmMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        static int bmSteps = 0, bmToks = 0;
+        static double bmVer = 0, bmFin = 0, bmDrf = 0;
+        bmSteps++;
+        bmToks += int(drafts[0]->output.size());
+        bmVer += bmMs(bmT0, bmT1);
+        bmFin += bmMs(bmT1, bmT2);
+        bmDrf += bmMs(bmT2, bmT3);
+        if (bmSteps % 20 == 0) {
+            const double avgStep = (bmVer + bmFin + bmDrf) / bmSteps;
+            const double avgTok = double(bmToks) / bmSteps;
+            printf("[Qwen4BatchMtpProf] steps=%d avgAccept=%.2f | verify=%.2fms finish=%.2fms draft=%.2fms total=%.2fms => %.1f tok/s\n",
+                   bmSteps, avgTok, bmVer / bmSteps, bmFin / bmSteps, bmDrf / bmSteps, avgStep,
+                   avgStep > 0 ? (avgTok * 1000.0 / avgStep) : 0.0);
+            fflush(stdout);
+        }
+    }
 #ifdef USE_CUDA
     // Publish request state, including speculative rollback, without draining
     // the independent expert-admission stream. When async DFlash drafting is in
@@ -2402,8 +2466,13 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         if (PrepareBatchGraph(owned, {}, requests, hidden)) graph = owned.get();
     }
     if (threadTpRank >= 0) {
-        if (!ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
-        if (graph && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
+        const int gState = (graph == nullptr) ? 0 : (graph->changed ? 1 : 2);
+        if (!ThreadTpAllTrue(gState != 0)) {
+            graph = nullptr;
+        } else {
+            const bool allUnchanged = ThreadTpAllTrue(gState == 2);
+            if (gState == 2 && !allUnchanged) graph->Reset();
+        }
     }
     auto &targetHidden = graph ? graph->hidden : localHidden;
     auto &embeddings = graph ? graph->embeddings : localEmbeddings;
@@ -2442,8 +2511,12 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
     auto &multiHidden = localMultiHidden; auto &logits = localLogits;
 #endif
-    PrepareMtpDraftLmHeadWeight();
-    const bool useDraftLmHead = ThreadTpAllTrue(mtpDraftLmHeadReady);
+    if (!mtpDraftLmHeadReady) PrepareMtpDraftLmHeadWeight();
+    static bool cachedAllDraftHeadReady = false;
+    if (!cachedAllDraftHeadReady && mtpDraftLmHeadReady) {
+        cachedAllDraftHeadReady = ThreadTpAllTrue(mtpDraftLmHeadReady);
+    }
+    const bool useDraftLmHead = cachedAllDraftHeadReady || ThreadTpAllTrue(mtpDraftLmHeadReady);
     HybridMoeDecodeGroup expertStep;
 #ifdef USE_CUDA
     const bool flatDraft = graph && threadTpRank >= 0 && executionMode == ExecutionMode::Gpu;
