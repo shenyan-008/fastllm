@@ -1473,6 +1473,7 @@ namespace fastllm {
                     auto &state = model.requestStates[&cache.front().first];
                     state.hasMultimodalInput = true;
                     state.mtpDisabled = true;
+                    state.mtpState.reset();
                     if (precomputedEmbedding) {
                         state.prefixImages = prefixImages;
                         state.mediaEnd = mediaEnd;

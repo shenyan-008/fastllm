@@ -14842,3 +14842,143 @@ void FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(int rank, const int *devices4, int
     cudaEventRecord(g_qwen4Tp4HcAg.evWConsumed[rank][slot], cudaStreamPerThread);
     g_qwen4Tp4HcAg.wConsumedOnce[rank][slot] = true;
 }
+
+
+// M12C-4 Knife G1+G2: Fast BF16 Embedding gather + BF16->FP32 Repeat4 + No-Block Factored Norm for Layer 0/1 attn_hc.
+namespace {
+__global__ void Qwen4GatherBf16EmbedKernel(
+        const float * __restrict__ ids, const uint4 * __restrict__ weight,
+        uint4 * __restrict__ out, int vecs, int vocabSize) {
+    int tok = (int)(ids[blockIdx.x] + 1e-5f);
+    if (tok < 0 || tok >= vocabSize) tok = 0;
+    const uint4 *src = weight + int64_t(tok) * vecs;
+    uint4 *dst = out + int64_t(blockIdx.x) * vecs;
+    for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
+        dst[v] = src[v];
+    }
+}
+
+__global__ void Qwen4Bf16ToFp32Repeat4Kernel(
+        const uint4 * __restrict__ srcBf16, float4 * __restrict__ dstFp32,
+        int tokens, int vecs8) {
+    const int tok = blockIdx.x;
+    if (tok >= tokens) return;
+    const uint4 *s = srcBf16 + int64_t(tok) * vecs8;
+    const int dstGroupVecs4 = vecs8 * 2;
+    float4 *dBase = dstFp32 + int64_t(tok) * (dstGroupVecs4 * 4);
+    for (int v = threadIdx.x; v < vecs8; v += blockDim.x) {
+        const uint4 raw = s[v];
+        const float4 f0 = make_float4(
+            __uint_as_float((raw.x & 0xFFFFu) << 16), __uint_as_float(raw.x & 0xFFFF0000u),
+            __uint_as_float((raw.y & 0xFFFFu) << 16), __uint_as_float(raw.y & 0xFFFF0000u));
+        const float4 f1 = make_float4(
+            __uint_as_float((raw.z & 0xFFFFu) << 16), __uint_as_float(raw.z & 0xFFFF0000u),
+            __uint_as_float((raw.w & 0xFFFFu) << 16), __uint_as_float(raw.w & 0xFFFF0000u));
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            dBase[g * dstGroupVecs4 + v * 2 + 0] = f0;
+            dBase[g * dstGroupVecs4 + v * 2 + 1] = f1;
+        }
+    }
+}
+
+template<int Threads, int Tiles>
+__global__ void Qwen4FactoredPrefillNormNoBlockKernel(
+        const float4 * __restrict__ input, const float4 * __restrict__ weight,
+        float * __restrict__ scales, ushort4 * __restrict__ projection,
+        int vectors, int groups, float eps) {
+    const int item = blockIdx.x;
+    const int group = item % groups;
+    const uint64_t base = uint64_t(item) * vectors;
+    float4 retained[Tiles];
+    float sum = 0.0f;
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const int i = threadIdx.x + tile * Threads;
+        if (i >= vectors) continue;
+        const float4 y = input[base + i];
+        retained[tile] = y;
+        sum += y.x * y.x + y.y * y.y + y.z * y.z + y.w * y.w;
+    }
+    __shared__ float warps[Threads / 32], scale;
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0) warps[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        sum = lane < (Threads / 32) ? warps[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0) scales[item] = scale = rsqrtf(sum / float(vectors * 4) + eps);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const int i = threadIdx.x + tile * Threads;
+        if (i >= vectors) continue;
+        const float4 x = retained[tile];
+        const float4 w = weight[group * vectors + i];
+        projection[base + i] = make_ushort4(
+            __half_as_ushort(__float2half_rz(x.x * scale * w.x)),
+            __half_as_ushort(__float2half_rz(x.y * scale * w.y)),
+            __half_as_ushort(__float2half_rz(x.z * scale * w.z)),
+            __half_as_ushort(__float2half_rz(x.w * scale * w.w)));
+    }
+}
+} // namespace
+
+bool FastllmCudaQwen4GatherBf16Embed(const fastllm::Data &inputIds, const fastllm::Data &weight,
+                                     fastllm::Data &outBf16) {
+    using namespace fastllm;
+    if (weight.dataDevice != CUDA || weight.dataType != BFLOAT16 || !weight.cudaData ||
+        weight.dims.size() != 2 || (weight.dims[1] & 7) != 0 ||
+        inputIds.dataType != FLOAT32 || inputIds.Count(0) == 0) return false;
+    const int tokens = int(inputIds.Count(0));
+    const int vocab = weight.dims[0], dim = weight.dims[1];
+    const int dev = FastllmCudaGetDevice();
+    if (!qwen4::PrepareOutput(outBf16, BFLOAT16, {1, tokens, dim}, dev)) return false;
+    const float *idsPtr = static_cast<const float *>(FastllmCudaPrepareInput(inputIds));
+    if (!idsPtr) return false;
+    Qwen4GatherBf16EmbedKernel<<<tokens, 128, 0, cudaStreamPerThread>>>(
+        idsPtr, static_cast<const uint4 *>(weight.cudaData),
+        static_cast<uint4 *>(outBf16.cudaData), dim >> 3, vocab);
+    FastllmCudaFinishInput(inputIds, const_cast<float *>(idsPtr));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4Bf16ToFp32Repeat4(const fastllm::Data &srcBf16, fastllm::Data &dstFp32) {
+    using namespace fastllm;
+    if (srcBf16.dataDevice != CUDA || srcBf16.dataType != BFLOAT16 || !srcBf16.cudaData ||
+        srcBf16.dims.size() != 3 || srcBf16.dims[0] != 1 || (srcBf16.dims[2] & 7) != 0) return false;
+    const int tokens = srcBf16.dims[1], dim = srcBf16.dims[2];
+    const int dev = FastllmCudaGetDevice();
+    if (!qwen4::PrepareOutput(dstFp32, FLOAT32, {1, tokens, dim * 4}, dev)) return false;
+    Qwen4Bf16ToFp32Repeat4Kernel<<<tokens, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const uint4 *>(srcBf16.cudaData), static_cast<float4 *>(dstFp32.cudaData),
+        tokens, dim >> 3);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4FactoredNormNoBlock(const fastllm::Data &input, const fastllm::Data &weight,
+                                         int groups, float eps, fastllm::Data &scales, fastllm::Data &projection) {
+    using namespace fastllm;
+    constexpr int threads = 512, tiles = 2;
+    if (groups != 4 || input.dataDevice != CUDA || input.dataType != FLOAT32 || !input.cudaData ||
+        weight.dataDevice != CUDA || weight.dataType != FLOAT32 || !weight.cudaData ||
+        input.dims.empty() || input.dims.back() <= 0 || (input.dims.back() % (4 * groups)) != 0 ||
+        input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != FastllmCudaGetDevice()) return false;
+    const int width = input.dims.back() / groups;
+    const uint64_t n = input.Count(0) / input.dims.back();
+    if (n < 32 || n > INT_MAX / groups || width > tiles * threads * 4 ||
+        weight.Count(0) != size_t(input.dims.back()) ||
+        (uintptr_t(input.cudaData) & 15u) != 0u || (uintptr_t(weight.cudaData) & 15u) != 0u) return false;
+    const int dev = input.dataDeviceIds.front(), rows = int(n);
+    if (!qwen4::PrepareOutput(scales, FLOAT32, {rows, groups}, dev) ||
+        !qwen4::PrepareOutput(projection, FLOAT16, input.dims, dev)) return false;
+    Qwen4FactoredPrefillNormNoBlockKernel<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
+        static_cast<const float4 *>(input.cudaData), static_cast<const float4 *>(weight.cudaData),
+        static_cast<float *>(scales.cudaData), static_cast<ushort4 *>(projection.cudaData),
+        width / 4, groups, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
