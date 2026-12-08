@@ -6443,9 +6443,11 @@ __global__ void FastllmQwen4HyperMixDecodeKernel(
 #include "qwen4-hyper-decode.cuh"
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-// M10B-1 G5: SM75 Fused HC Up-GEMM (FP32 accum) + Sigmoid + 4-Group Weighted Mix.
-// Eliminates the 64 MiB projected[N, 8192] HBM write+read per HC call (10.24 GiB/chunk across 80 HC calls!).
-// Tile: BM=64, BN=64, BK=32, 8 warps (2x4), 16 KiB SMEM, 0 stack spills -> 2-3 CTAs/SM on 56-SM Tesla T10.
+// M13-D: SM75 Fused HC Up-GEMM + Sigmoid + 4-Group Weighted Mix (v2).
+// Key upgrades over M10B-1:
+// 1. Swapped grid (mTile=blockIdx.x, nTile=blockIdx.y) -> all mTiles share the same 128 KiB upWeight slice in 4 MiB L2 (32x less upWeight HBM traffic!).
+// 2. K-outer loop over all 4 groups -> loads lowRank ONCE instead of 4x (4x less lowRank traffic!).
+// 3. Aliased SMEM epilogue -> 100% coalesced 16-byte uint4 loads of halfNorm & uint4 stores of output (4x better bus efficiency!).
 template <typename OutT>
 __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
         const half * __restrict__ lowRank,    // [N, 256] FP16
@@ -6454,8 +6456,8 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
         OutT * __restrict__ output,           // [N, channels] OutT (half or float)
         int N, int channels) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    const int nBase = blockIdx.x * 64;
-    const int mBase = blockIdx.y * 64;
+    const int mBase = blockIdx.x * 64;
+    const int nBase = blockIdx.y * 64;
     if (mBase >= N || nBase >= channels) return;
 
     const int tid = threadIdx.x;
@@ -6464,8 +6466,13 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
     const int warpM = warp >> 2; // 0..1 (32 rows each)
     const int warpN = warp & 3;  // 0..3 (16 cols each)
 
-    __shared__ __align__(16) half sA[2][64][32];
-    __shared__ __align__(16) half sB[2][64][32];
+    __shared__ __align__(16) union {
+        struct {
+            half sA[2][64][32]; // 8,192 B
+            half sB[2][64][32]; // 8,192 B
+        } mma;
+        half sOut[64][64];      // 8,192 B (aliased for coalesced epilogue!)
+    } smem;
 
     const int ldRow = tid >> 2; // 0..63
     const int ldColC = tid & 3; // 0..3 (8 halfs = 16B)
@@ -6473,37 +6480,39 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
     const int globalRowA = mBase + ldRow;
     const bool validRowA = (globalRowA < N);
     const half *aRowPtr = validRowA ? (lowRank + size_t(globalRowA) * 256) : nullptr;
+    const size_t grpWeightStride = size_t(channels) * 256;
+    const half *bBasePtr = upWeight + size_t(nBase + ldRow) * 256;
 
     const int rA = lane & 15;
     const int cABit = lane >> 4;
     const int rB = (lane & 7) + ((lane >> 4) * 8);
     const int cBBit = (lane >> 3) & 1;
 
-    float mixAcc[2][2][4] = {};
+    // Preload ks=0 of A and (ks=0, grp=0) of B
+    *reinterpret_cast<uint4 *>(&smem.mma.sA[0][ldRow][ldSwiz * 8]) =
+        validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4 *>(&smem.mma.sB[0][ldRow][ldSwiz * 8]) =
+        __ldg(reinterpret_cast<const uint4 *>(bBasePtr + ldColC * 8));
+    __syncthreads();
 
-    const int gRow = lane >> 2;
-    const int gPair = 2 * (lane & 3);
+    uint32_t acc[4][2][2][2] = {};
+    int stageA = 0;
+    int stageB = 0;
 
-    for (int grp = 0; grp < 4; ++grp) {
-        const half *bRowPtr = upWeight + (size_t(grp) * channels + nBase + ldRow) * 256;
-
-        *reinterpret_cast<uint4 *>(&sA[0][ldRow][ldSwiz * 8]) =
-            validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + ldColC * 8)) : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&sB[0][ldRow][ldSwiz * 8]) =
-            __ldg(reinterpret_cast<const uint4 *>(bRowPtr + ldColC * 8));
-        __syncthreads();
-
-        uint32_t acc[2][2][2] = {};
-        int stage = 0;
+    for (int ks = 0; ks < 8; ++ks) {
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const bool hasNext = (ks < 7);
-            const int kNext = (ks + 1) * 32;
+        for (int grp = 0; grp < 4; ++grp) {
+            const bool lastStep = (ks == 7 && grp == 3);
+            const int nextGrp = (grp == 3) ? 0 : (grp + 1);
+            const int nextKs = (grp == 3) ? (ks + 1) : ks;
             uint4 aP, bP;
-            if (hasNext) {
-                aP = validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + kNext + ldColC * 8))
-                               : make_uint4(0, 0, 0, 0);
-                bP = __ldg(reinterpret_cast<const uint4 *>(bRowPtr + kNext + ldColC * 8));
+            if (!lastStep) {
+                bP = __ldg(reinterpret_cast<const uint4 *>(
+                    bBasePtr + size_t(nextGrp) * grpWeightStride + nextKs * 32 + ldColC * 8));
+                if (grp == 3) {
+                    aP = validRowA ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + nextKs * 32 + ldColC * 8))
+                                   : make_uint4(0, 0, 0, 0);
+                }
             }
 #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
@@ -6512,7 +6521,7 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
                 for (int wm = 0; wm < 2; ++wm) {
                     const int row = warpM * 32 + wm * 16 + rA;
                     const int chunk = (kh * 2 + cABit) ^ (row & 3);
-                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.mma.sA[stageA][row][chunk * 8]));
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                  : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
                                  : "r"(addr));
@@ -6521,7 +6530,7 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
                 {
                     const int row = warpN * 16 + rB;
                     const int chunk = (kh * 2 + cBBit) ^ (row & 3);
-                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][row][chunk * 8]));
+                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.mma.sB[stageB][row][chunk * 8]));
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                  : "=r"(bF[0]), "=r"(bF[1]), "=r"(bF[2]), "=r"(bF[3])
                                  : "r"(addr));
@@ -6531,48 +6540,67 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
                     asm volatile(
                         "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
                         "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
-                        : "+r"(acc[wm][0][0]), "+r"(acc[wm][0][1])
+                        : "+r"(acc[grp][wm][0][0]), "+r"(acc[grp][wm][0][1])
                         : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bF[0]),
                           "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bF[1]));
                     asm volatile(
                         "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
                         "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
-                        : "+r"(acc[wm][1][0]), "+r"(acc[wm][1][1])
+                        : "+r"(acc[grp][wm][1][0]), "+r"(acc[grp][wm][1][1])
                         : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bF[2]),
                           "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bF[3]));
                 }
             }
-            if (hasNext) {
-                const int nxt = stage ^ 1;
-                *reinterpret_cast<uint4 *>(&sA[nxt][ldRow][ldSwiz * 8]) = aP;
-                *reinterpret_cast<uint4 *>(&sB[nxt][ldRow][ldSwiz * 8]) = bP;
+            if (!lastStep) {
+                const int nxtB = stageB ^ 1;
+                *reinterpret_cast<uint4 *>(&smem.mma.sB[nxtB][ldRow][ldSwiz * 8]) = bP;
+                if (grp == 3) {
+                    const int nxtA = stageA ^ 1;
+                    *reinterpret_cast<uint4 *>(&smem.mma.sA[nxtA][ldRow][ldSwiz * 8]) = aP;
+                    stageA = nxtA;
+                }
                 __syncthreads();
-                stage = nxt;
+                stageB = nxtB;
             }
         }
+    }
+    __syncthreads();
+
+    const int gRow = lane >> 2;
+    const int gPair = 2 * (lane & 3);
+    const int eRow0 = tid >> 3;        // 0..31
+    const int eCol = (tid & 7) << 3;   // 0, 8, ..., 56
+    float mixOut[2][8] = {};
 
 #pragma unroll
+    for (int grp = 0; grp < 4; ++grp) {
+#pragma unroll
         for (int wm = 0; wm < 2; ++wm) {
-            const int r0 = mBase + warpM * 32 + wm * 16 + gRow;
+            const int r0 = warpM * 32 + wm * 16 + gRow;
             const int r1 = r0 + 8;
 #pragma unroll
             for (int wc = 0; wc < 2; ++wc) {
-                const int col = nBase + warpN * 16 + wc * 8 + gPair;
-                if (r0 < N) {
-                    const float2 p0 = __half22float2(*reinterpret_cast<const half2 *>(&acc[wm][wc][0]));
-                    const half2 h0 = __ldg(reinterpret_cast<const half2 *>(
-                        halfNorm + (size_t(r0) * 4 + grp) * channels + col));
-                    const float2 hf0 = __half22float2(h0);
-                    mixAcc[wm][wc][0] = __fmaf_rn(hf0.x, __frcp_rn(1.0f + __expf(-p0.x)), mixAcc[wm][wc][0]);
-                    mixAcc[wm][wc][1] = __fmaf_rn(hf0.y, __frcp_rn(1.0f + __expf(-p0.y)), mixAcc[wm][wc][1]);
-                }
-                if (r1 < N) {
-                    const float2 p1 = __half22float2(*reinterpret_cast<const half2 *>(&acc[wm][wc][1]));
-                    const half2 h1 = __ldg(reinterpret_cast<const half2 *>(
-                        halfNorm + (size_t(r1) * 4 + grp) * channels + col));
-                    const float2 hf1 = __half22float2(h1);
-                    mixAcc[wm][wc][2] = __fmaf_rn(hf1.x, __frcp_rn(1.0f + __expf(-p1.x)), mixAcc[wm][wc][2]);
-                    mixAcc[wm][wc][3] = __fmaf_rn(hf1.y, __frcp_rn(1.0f + __expf(-p1.y)), mixAcc[wm][wc][3]);
+                const int col = warpN * 16 + wc * 8 + gPair;
+                *reinterpret_cast<uint32_t *>(&smem.sOut[r0][col]) = acc[grp][wm][wc][0];
+                *reinterpret_cast<uint32_t *>(&smem.sOut[r1][col]) = acc[grp][wm][wc][1];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int er = eRow0 + s * 32;
+            const int gr = mBase + er;
+            if (gr < N) {
+                union { uint4 u4; half2 h2[4]; } pPack, hPack;
+                pPack.u4 = *reinterpret_cast<const uint4 *>(&smem.sOut[er][eCol]);
+                hPack.u4 = __ldg(reinterpret_cast<const uint4 *>(
+                    halfNorm + (size_t(gr) * 4 + grp) * channels + nBase + eCol));
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 pv = __half22float2(pPack.h2[k]);
+                    const float2 hv = __half22float2(hPack.h2[k]);
+                    mixOut[s][k * 2 + 0] = __fmaf_rn(hv.x, __frcp_rn(1.0f + __expf(-pv.x)), mixOut[s][k * 2 + 0]);
+                    mixOut[s][k * 2 + 1] = __fmaf_rn(hv.y, __frcp_rn(1.0f + __expf(-pv.y)), mixOut[s][k * 2 + 1]);
                 }
             }
         }
@@ -6580,29 +6608,22 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
     }
 
 #pragma unroll
-    for (int wm = 0; wm < 2; ++wm) {
-        const int r0 = mBase + warpM * 32 + wm * 16 + gRow;
-        const int r1 = r0 + 8;
+    for (int s = 0; s < 2; ++s) {
+        const int gr = mBase + eRow0 + s * 32;
+        if (gr < N) {
+            if constexpr (std::is_same_v<OutT, half>) {
+                union { uint4 u4; half2 h2[4]; } outPack;
 #pragma unroll
-        for (int wc = 0; wc < 2; ++wc) {
-            const int col = nBase + warpN * 16 + wc * 8 + gPair;
-            if (r0 < N) {
-                if constexpr (std::is_same_v<OutT, half>) {
-                    *reinterpret_cast<half2 *>(output + size_t(r0) * channels + col) =
-                        __floats2half2_rn(mixAcc[wm][wc][0] * 0.25f, mixAcc[wm][wc][1] * 0.25f);
-                } else {
-                    *reinterpret_cast<float2 *>(output + size_t(r0) * channels + col) =
-                        make_float2(mixAcc[wm][wc][0] * 0.25f, mixAcc[wm][wc][1] * 0.25f);
+                for (int k = 0; k < 4; ++k) {
+                    outPack.h2[k] = __floats2half2_rn(mixOut[s][k * 2 + 0] * 0.25f, mixOut[s][k * 2 + 1] * 0.25f);
                 }
-            }
-            if (r1 < N) {
-                if constexpr (std::is_same_v<OutT, half>) {
-                    *reinterpret_cast<half2 *>(output + size_t(r1) * channels + col) =
-                        __floats2half2_rn(mixAcc[wm][wc][2] * 0.25f, mixAcc[wm][wc][3] * 0.25f);
-                } else {
-                    *reinterpret_cast<float2 *>(output + size_t(r1) * channels + col) =
-                        make_float2(mixAcc[wm][wc][2] * 0.25f, mixAcc[wm][wc][3] * 0.25f);
-                }
+                *reinterpret_cast<uint4 *>(output + size_t(gr) * channels + nBase + eCol) = outPack.u4;
+            } else {
+                float4 f0 = make_float4(mixOut[s][0] * 0.25f, mixOut[s][1] * 0.25f, mixOut[s][2] * 0.25f, mixOut[s][3] * 0.25f);
+                float4 f1 = make_float4(mixOut[s][4] * 0.25f, mixOut[s][5] * 0.25f, mixOut[s][6] * 0.25f, mixOut[s][7] * 0.25f);
+                float *dst = output + size_t(gr) * channels + nBase + eCol;
+                *reinterpret_cast<float4 *>(dst) = f0;
+                *reinterpret_cast<float4 *>(dst + 4) = f1;
             }
         }
     }
@@ -7232,7 +7253,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         output.Allocate(false);
         if (output.cudaData != nullptr) {
             const int channels = k / 4;
-            const dim3 grid(channels / 64, (n + 63) / 64);
+            const dim3 grid((n + 63) / 64, channels / 64);
             if (output.dataType == fastllm::DataType::FLOAT16) {
                 FastllmQwen4FusedHyperUpMixSm75Kernel<half><<<grid, 256, 0, cudaStreamPerThread>>>(
                     cudaFp16Input, (const half *)upWeight.cudaData,
