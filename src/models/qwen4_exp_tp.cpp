@@ -1469,6 +1469,31 @@ namespace fastllm {
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }
+                if (r == 0) {
+                    // M13-A: Transfer pending outer HintPrefillTokens + async SSD ticket into rank 0 state!
+                    std::vector<int> hintToks;
+                    int hintChunk = 0;
+                    size_t hintCursor = 0;
+                    DiskEmbeddingRowReader::Ticket hintTicket;
+                    {
+                        std::lock_guard<std::mutex> outerGuard(this->stateMutex);
+                        auto itHint = this->requestStates.find(key);
+                        if (itHint != this->requestStates.end() && !itHint->second.prefillHintTokens.empty()) {
+                            hintToks = std::move(itHint->second.prefillHintTokens);
+                            hintChunk = itHint->second.prefillHintChunkSize;
+                            hintCursor = itHint->second.prefillHintCursor;
+                            hintTicket = std::move(itHint->second.nextChunkPlePrefetch);
+                        }
+                    }
+                    if (!hintToks.empty()) {
+                        std::lock_guard<std::mutex> rGuard(model.stateMutex);
+                        auto &rState = model.requestStates[&cache.front().first];
+                        rState.prefillHintTokens = std::move(hintToks);
+                        rState.prefillHintChunkSize = hintChunk;
+                        rState.prefillHintCursor = hintCursor;
+                        rState.nextChunkPlePrefetch = std::move(hintTicket);
+                    }
+                }
                 if (hasMultimodalInput) {
                     auto &state = model.requestStates[&cache.front().first];
                     state.hasMultimodalInput = true;

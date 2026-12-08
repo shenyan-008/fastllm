@@ -1846,6 +1846,193 @@ namespace fastllm {
             }
         }
 #endif
+#if !defined(USE_ROCM)
+        // M13-A: Pure-SSD 4-GPU parallel PLE prefill path!
+        // Instead of Rank-0-only RunPLEProjection (11ms idle on ranks 1..3) + 256 MiB FP32 NCCL Broadcast (23.5ms),
+        // Rank 0 uploads 16 MiB raw FP8 (from zero-stall cross-chunk nextChunkPlePrefetch), broadcasts 16 MiB FP8
+        // (16x smaller, ~1.3ms!) + 288 KiB convHistory (~0.02ms), and ALL 4 GPUs decode & run RunPLEProjection in parallel!
+        if (inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
+            inputIds.dims[1] > 1 && inputIds.dims[1] <= 65535 &&
+            hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            pleDiskReader != nullptr && pleNgramDiskWeight.isDiskWeight &&
+            pleNgramDiskWeight.dataType == DataType::FP8_E4M3 &&
+            int64_t(this->ngramHeads) * this->ngramHeadDim == this->pleEmbedDim &&
+            ((size_t(inputIds.dims[1]) * size_t(this->pleEmbedDim)) & 3u) == 0u &&
+            size_t(inputIds.dims[1]) * size_t(this->pleEmbedDim) <= size_t(INT_MAX)) {
+            const std::string embPrefix = languagePrefix + "layers." + std::to_string(this->pleLayer) + ".ple.ple_embedding.ngram_embedding.";
+            auto scaleIt = this->weight.weight.find(embPrefix + "weight_scale");
+            if (scaleIt != this->weight.weight.end()) {
+                scaleIt->second.ToDevice(DataDevice::CPU);
+                if (scaleIt->second.dataType != DataType::FLOAT32) ToDataType(scaleIt->second, DataType::FLOAT32);
+            }
+            const bool canDiskPar = (scaleIt != this->weight.weight.end() && scaleIt->second.cpuData != nullptr);
+            if (ThreadTpAllTrue(canDiskPar)) {
+                const int seq = inputIds.dims[1];
+                const int dev0 = threadTpOwner->devices.front();
+                const int myDev = threadTpOwner->devices[threadTpRank];
+                const size_t rawBytes = size_t(seq) * size_t(this->pleEmbedDim);
+                const float pleScaleVal = *reinterpret_cast<const float *>(scaleIt->second.cpuData);
+
+                std::vector<int> extractedTokens;
+                const std::vector<int> *tokPtr = hostInputTokens;
+                if ((!tokPtr || int(tokPtr->size()) < seq) && threadTpRank == 0 &&
+                    !state.prefillHintTokens.empty() &&
+                    state.prefillHintCursor == state.processedTokens.size() &&
+                    state.prefillHintCursor + size_t(seq) <= state.prefillHintTokens.size()) {
+                    extractedTokens.assign(
+                        state.prefillHintTokens.begin() + state.prefillHintCursor,
+                        state.prefillHintTokens.begin() + state.prefillHintCursor + seq);
+                    tokPtr = &extractedTokens;
+                }
+                if (!tokPtr || int(tokPtr->size()) < seq) {
+                    Data idsCpu;
+                    const Data *srcIds = &inputIds;
+                    if (inputIds.dataDevice != DataDevice::CPU || inputIds.dataType != DataType::FLOAT32) {
+                        ToDataType(inputIds, idsCpu, DataType::FLOAT32);
+                        idsCpu.ToDevice(DataDevice::CPU);
+                        srcIds = &idsCpu;
+                    }
+                    if (srcIds->cpuData) {
+                        const float *vals = reinterpret_cast<const float *>(srcIds->cpuData);
+                        extractedTokens.resize(seq);
+                        for (int i = 0; i < seq; ++i) extractedTokens[i] = int(vals[i] + 0.01f);
+                        tokPtr = &extractedTokens;
+                    }
+                }
+
+                FastllmCudaSetDevice(myDev);
+                Data rawFp8Dev;
+                Qwen4PrefillTemporaries({&rawFp8Dev});
+                rawFp8Dev.dataType = DataType::INT8;
+                rawFp8Dev.UpdateUnitSize();
+                rawFp8Dev.Resize({int(rawBytes)});
+                rawFp8Dev.ToDevice(DataDevice::CUDA, std::vector<int>{myDev}, false);
+                rawFp8Dev.Allocate(false);
+
+                const int channels = this->hcCount * this->embed_dim;
+                const int historyLength = (this->pleConvKernel - 1) * this->ngramSize;
+                if ((int)state.convHistory.size() != historyLength * channels) {
+                    state.convHistory.assign(size_t(historyLength) * channels, 0.0f);
+                }
+                const int curHistIdx = state.pleConvHistoryIndex;
+                auto &curHistPtr = state.pleConvHistoryTensors[curHistIdx];
+                const bool histValid = (curHistPtr != nullptr &&
+                    curHistPtr->dataDevice == DataDevice::CUDA &&
+                    curHistPtr->dataDeviceIds == std::vector<int>{myDev} &&
+                    curHistPtr->dataType == DataType::FLOAT32 &&
+                    curHistPtr->dims == std::vector<int>({historyLength, channels}) &&
+                    curHistPtr->cudaData != nullptr);
+                if (!histValid) {
+                    if (threadTpRank == 0) {
+                        curHistPtr = std::make_shared<Data>(DataType::FLOAT32,
+                            std::vector<int>({historyLength, channels}), state.convHistory);
+                        curHistPtr->ToDevice(DataDevice::CUDA, std::vector<int>{myDev});
+                    } else {
+                        curHistPtr = std::make_shared<Data>(DataType::FLOAT32,
+                            std::vector<int>({historyLength, channels}));
+                        curHistPtr->ToDevice(DataDevice::CUDA, std::vector<int>{myDev}, false);
+                        curHistPtr->Allocate(false);
+                    }
+                }
+
+                if (threadTpRank == 0) {
+                    int p1 = state.previousToken1 < 0 ? this->eosToken : state.previousToken1;
+                    int p2 = state.previousToken2 < 0 ? this->eosToken : state.previousToken2;
+                    std::vector<int32_t> diskRows;
+                    diskRows.reserve(size_t(seq) * this->ngramHeads);
+                    for (int i = 0; i < seq; ++i) {
+                        AppendPLEDiskRows((*tokPtr)[i], p1, p2, diskRows);
+                    }
+                    state.previousToken1 = p1;
+                    state.previousToken2 = p2;
+                    state.processedTokens.insert(state.processedTokens.end(), tokPtr->begin(), tokPtr->begin() + seq);
+
+                    DiskEmbeddingRowReader::Ticket lookup;
+                    if (prefetched && prefetched->values.valid() && prefetched->rows == diskRows) {
+                        lookup = *prefetched;
+                    } else if (state.nextChunkPlePrefetch.values.valid() && state.nextChunkPlePrefetch.rows == diskRows) {
+                        lookup = std::move(state.nextChunkPlePrefetch);
+                    } else {
+                        lookup = pleDiskReader->ReadAsync(diskRows);
+                    }
+                    const auto &raw = lookup.values.get();
+
+                    // Kick off NEXT chunk's SSD read immediately while layers 2..39 compute (~800ms overlap)!
+                    if (!state.prefillHintTokens.empty()) {
+                        const size_t end = state.prefillHintCursor + size_t(seq);
+                        if (end < state.prefillHintTokens.size() &&
+                            std::equal(tokPtr->begin(), tokPtr->begin() + seq,
+                                       state.prefillHintTokens.begin() + state.prefillHintCursor)) {
+                            state.prefillHintCursor = end;
+                            const size_t nextLen = std::min(size_t(state.prefillHintChunkSize),
+                                                            state.prefillHintTokens.size() - end);
+                            int np1 = p1, np2 = p2;
+                            std::vector<int32_t> nextRows;
+                            nextRows.reserve(nextLen * ngramHeads);
+                            for (size_t i = 0; i < nextLen; ++i) {
+                                AppendPLEDiskRows(state.prefillHintTokens[end + i], np1, np2, nextRows);
+                            }
+                            state.nextChunkPlePrefetch = pleDiskReader->ReadAsync(nextRows);
+                        } else {
+                            state.prefillHintTokens.clear();
+                            state.prefillHintCursor = 0;
+                        }
+                    }
+
+                    AssertInFastLLM(raw.size() == rawBytes, "Qwen4 TP4 FP8 disk PLE byte count mismatch.");
+                    auto &rawStage = state.pleRawFp8Staging;
+                    if (!rawStage || rawStage->device != dev0) {
+                        rawStage = std::make_shared<PinnedInputStaging>();
+                        rawStage->device = dev0;
+                    }
+                    rawStage->Upload(rawFp8Dev, raw.data(), rawBytes);
+                } else {
+                    int p1 = state.previousToken1 < 0 ? this->eosToken : state.previousToken1;
+                    int p2 = state.previousToken2 < 0 ? this->eosToken : state.previousToken2;
+                    for (int i = 0; i < seq; ++i) AdvancePLEHistory((*tokPtr)[i], this->eosToken, p1, p2);
+                    state.previousToken1 = p1;
+                    state.previousToken2 = p2;
+                    state.processedTokens.insert(state.processedTokens.end(), tokPtr->begin(), tokPtr->begin() + seq);
+                }
+
+                // 16 MiB FP8 raw broadcast (16x smaller than 256 MiB FP32 output!)
+                if (!FastllmCudaCustomP2PBroadcast4(rawFp8Dev.cudaData, int(rawBytes >> 2),
+                                                    DataType::FLOAT32, dev0, myDev)) {
+                    threadTpOwner->Barrier();
+                    FastllmNcclBroadcast(rawFp8Dev.cudaData, int(rawBytes >> 2),
+                                         DataType::FLOAT32, dev0, myDev);
+                    threadTpOwner->Barrier();
+                }
+                // Sync 288 KiB convHistory from Rank 0 so multi-turn/prefix-restore stays 100% bit-exact!
+                if (!FastllmCudaCustomP2PBroadcast4(curHistPtr->cudaData, int(curHistPtr->Count(0)),
+                                                    DataType::FLOAT32, dev0, myDev)) {
+                    threadTpOwner->Barrier();
+                    FastllmNcclBroadcast(curHistPtr->cudaData, int(curHistPtr->Count(0)),
+                                         DataType::FLOAT32, dev0, myDev);
+                    threadTpOwner->Barrier();
+                }
+
+                Data embedding;
+                Qwen4PrefillTemporaries({&embedding});
+                embedding.dataType = DataType::FLOAT32;
+                embedding.UpdateUnitSize();
+                embedding.Resize({1, seq, this->pleEmbedDim});
+                embedding.ToDevice(DataDevice::CUDA, std::vector<int>{myDev}, false);
+                embedding.Allocate(false);
+                static const FP8E4M3ToFP32Manager decoder;
+                float table[256];
+                for (int i = 0; i < 256; ++i) table[i] = decoder.dict[i] * pleScaleVal;
+                AssertInFastLLM(FastllmCudaDecodeFp8Lookup(static_cast<uint8_t *>(rawFp8Dev.cudaData),
+                    static_cast<float *>(embedding.cudaData), int(rawBytes), table),
+                    "Qwen4 TP4 parallel PLE FP8 lookup failed");
+                rawFp8Dev.FreeSpace();
+
+                RunPLEProjection(embedding, hyperInput, state, output, nullptr);
+                return;
+            }
+        }
+#endif
         // PLE consumes replicated residuals. One lookup/projection/convolution
         // followed by a broadcast avoids four identical host reads and pool use.
         if (threadTpRank == 0) {
@@ -13683,12 +13870,51 @@ namespace fastllm {
             allInputIds.dataType != DataType::FLOAT32) {
             return;
         }
-        std::lock_guard<std::mutex> guard(this->stateMutex);
-        auto &st = this->requestStates[cacheKey];
         const int total = allInputIds.dims[1];
         const float *vals = reinterpret_cast<const float *>(allInputIds.cpuData);
-        st.prefillHintTokens.resize(total);
-        for (int i = 0; i < total; ++i) st.prefillHintTokens[i] = int(vals[i] + 0.01f);
+        std::vector<int> tokens(total);
+        for (int i = 0; i < total; ++i) tokens[i] = int(vals[i] + 0.01f);
+
+        // M13-A: On TP4, basellm calls HintPrefillTokens on the outer model, whereas PLE runs on ranks[0].
+        // If ranks[0] already has a cache entry (multi-turn / prefix-cache restore), install directly with its exact p1/p2;
+        // otherwise store on outer model and ForwardThreadTp moves it into ranks[0] on Chunk 0 entry!
+#ifdef USE_CUDA
+        if (threadTpState && !threadTpState->ranks.empty()) {
+            Qwen4ExpModel &rank0 = *threadTpState->ranks[0];
+            const Data *rank0Key = nullptr;
+            {
+                std::lock_guard<std::mutex> tpGuard(threadTpState->forwardMutex);
+                auto it = threadTpState->caches.find(cacheKey);
+                if (it != threadTpState->caches.end() && it->second) {
+                    if (it->second->ownsRankZero && !it->second->ranks.empty() && !it->second->ranks[0].empty()) {
+                        rank0Key = &it->second->ranks[0].front().first;
+                    } else {
+                        rank0Key = cacheKey;
+                    }
+                }
+            }
+            if (rank0Key != nullptr) {
+                std::lock_guard<std::mutex> guard(rank0.stateMutex);
+                auto &st = rank0.requestStates[rank0Key];
+                st.prefillHintTokens = std::move(tokens);
+                st.prefillHintChunkSize = chunkSize;
+                st.prefillHintCursor = 0;
+                const int firstLen = std::min(total, chunkSize);
+                int p1 = st.previousToken1 < 0 ? rank0.eosToken : st.previousToken1;
+                int p2 = st.previousToken2 < 0 ? rank0.eosToken : st.previousToken2;
+                std::vector<int32_t> firstRows;
+                firstRows.reserve(size_t(firstLen) * rank0.ngramHeads);
+                for (int i = 0; i < firstLen; ++i) {
+                    rank0.AppendPLEDiskRows(st.prefillHintTokens[i], p1, p2, firstRows);
+                }
+                st.nextChunkPlePrefetch = rank0.pleDiskReader->ReadAsync(firstRows);
+                return;
+            }
+        }
+#endif
+        std::lock_guard<std::mutex> guard(this->stateMutex);
+        auto &st = this->requestStates[cacheKey];
+        st.prefillHintTokens = std::move(tokens);
         st.prefillHintChunkSize = chunkSize;
         st.prefillHintCursor = 0;
         // Start the first disk read before the embedding layer.
