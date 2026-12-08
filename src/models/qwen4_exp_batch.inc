@@ -2746,12 +2746,18 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     Data sampleHidden, halfHeadInput, headLogits;
     HyperRead(afterAttention,"mtp.hyper_connection_mixer.",sampleHidden,nullptr,
         &mlpOutput,&mlpInjection,&multiHidden);
-    Data *headInput = &sampleHidden;
-    if (useDraftLmHead && sampleHidden.dataType == FLOAT32) {
-        ToDataType(sampleHidden, halfHeadInput, FLOAT16); headInput = &halfHeadInput;
+    if (!useDraftLmHead && sampleHidden.dataType == FLOAT32 &&
+        (weight["lm_head.weight"].dataType == FLOAT16 ||
+         weight["lm_head.weight"].dataType == FP8_E4M3_BLOCK_128)) {
+        Linear(sampleHidden, weight["lm_head.weight"], Data(), logits);
+    } else {
+        Data *headInput = &sampleHidden;
+        if (useDraftLmHead && sampleHidden.dataType == FLOAT32) {
+            ToDataType(sampleHidden, halfHeadInput, FLOAT16); headInput = &halfHeadInput;
+        }
+        Linear(*headInput, useDraftLmHead ? mtpDraftLmHeadWeight : weight["lm_head.weight"], Data(), headLogits);
+        ToDataType(headLogits, logits, FLOAT32);
     }
-    Linear(*headInput, useDraftLmHead ? mtpDraftLmHeadWeight : weight["lm_head.weight"], Data(), headLogits);
-    ToDataType(headLogits, logits, FLOAT32);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     if (useDc) {
         Data row;

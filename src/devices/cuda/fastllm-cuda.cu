@@ -8201,6 +8201,10 @@ void FastllmCudaCopyFromDeviceToDevice(void *dst, void *src, size_t size) {
 
     cudaError_t state = cudaSuccess;
     if (FastllmCudaGraphIsCapturingFast()) {
+        // Match FastllmCudaMemcpy2DDeviceToDevice: a failed managed capture can
+        // carry 256B allocation-failure placeholders until TP ranks reach the
+        // abort barrier. Do not submit an out-of-bounds copy against them.
+        if (FastllmCudaGetThreadError()) return;
         state = cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice,
                                 cudaStreamPerThread);
         checkCudaErrors("Error: CUDA error when async copy on GPU!", state);

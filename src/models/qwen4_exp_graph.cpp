@@ -1124,7 +1124,10 @@ namespace fastllm {
             }
             ++capturesAttempted;
 
-            FastllmCudaGraphScratchGroup scratchGroup(graphState);
+            FastllmCudaGraphScratchGroup scratchGroup(
+                threadTpOwner
+                    ? static_cast<const void *>(threadTpOwner)
+                    : static_cast<const void *>(graphState));
             void *capturedGraph = nullptr;
             void *capturedExec = nullptr;
             bool poolActive = false;

@@ -1631,7 +1631,12 @@ namespace fastllm {
             }
             // These dense children are chained by the complete graph. The
             // separate native MoE factory stays outside this scratch group.
-            FastllmCudaGraphScratchGroup scratchGroup(this);
+            // On TP4, MemoryPoolEnd pins all 4 devices under Rank 0's scratchGroup key,
+            // so all ranks must share threadTpOwner to allow cross-capture scratch reuse on GPUs 1..3.
+            FastllmCudaGraphScratchGroup scratchGroup(
+                (tpModel && tpModel->threadTpOwner)
+                    ? static_cast<const void *>(tpModel->threadTpOwner)
+                    : static_cast<const void *>(this));
             void *graph = nullptr, *exec = nullptr;
             bool pool = false;
             const bool parallel = !segment.parallelRegionsUnavailable;
