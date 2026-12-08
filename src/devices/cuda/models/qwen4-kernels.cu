@@ -12259,6 +12259,12 @@ struct Qwen4Tp4P2PState {
     cudaEvent_t evPush2Peer[4][4] = {};
     cudaEvent_t evDequantDone[2][4] = {};
     int largeGen[4] = {0, 0, 0, 0};
+    bool largeSlotUsed[2][4] = {};
+    // M10B-4 Sequence-Parallel HC (SP-HC) events & peer pointers
+    cudaEvent_t evSpHcReady[2][4] = {};
+    cudaEvent_t evSpPush1[2][4] = {};
+    cudaEvent_t evSpPush2Peer[2][4][4] = {};
+    void *spPeerDst[2][4] = {};
     // TP4 QSA Select shared buffers
     size_t qsaSelCap = 0;
     int32_t *dQsaSel[4] = {};
@@ -12321,7 +12327,15 @@ static bool EnsureQwen4Tp4P2PInit(const int *devices4) {
             ok = false;
         }
         for (int j = 0; j < 4 && ok; ++j) {
-            if (cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPush2Peer[i][j], cudaEventDisableTiming) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPush2Peer[i][j], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evSpPush2Peer[0][i][j], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evSpPush2Peer[1][i][j], cudaEventDisableTiming) != cudaSuccess) {
+                ok = false;
+            }
+        }
+        for (int s = 0; s < 2 && ok; ++s) {
+            if (cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evSpHcReady[s][i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evSpPush1[s][i], cudaEventDisableTiming) != cudaSuccess) {
                 ok = false;
             }
         }
@@ -12365,7 +12379,11 @@ static bool EnsureQwen4Tp4LargeBuffers(size_t needSliceBytes) {
     if (prevDev >= 0) cudaSetDevice(prevDev);
     if (ok) {
         g_qwen4Tp4P2P.largeSliceCap = needSliceBytes;
-        for (int r = 0; r < 4; ++r) g_qwen4Tp4P2P.largeGen[r] = 0;
+        for (int r = 0; r < 4; ++r) {
+            g_qwen4Tp4P2P.largeGen[r] = 0;
+            g_qwen4Tp4P2P.largeSlotUsed[0][r] = false;
+            g_qwen4Tp4P2P.largeSlotUsed[1][r] = false;
+        }
     }
     return ok;
 }
@@ -12457,8 +12475,8 @@ bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, 
     const int gen = g_qwen4Tp4P2P.largeGen[rank]++;
     const int sl = gen & 1;
     cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
-    if (gen >= 2) {
-        for (int o = 0; o < 4; ++o) {
+    for (int o = 0; o < 4; ++o) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
         }
     }
@@ -12512,6 +12530,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, 
             sliceQBytes, sliceGroups);
     }
     cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -12545,8 +12564,8 @@ bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void 
 
     const int gen = g_qwen4Tp4P2P.largeGen[rank]++;
     const int sl = gen & 1;
-    if (gen >= 2) {
-        for (int o = 0; o < 4; ++o) {
+    for (int o = 0; o < 4; ++o) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
         }
     }
@@ -12599,6 +12618,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void 
             sliceQBytes, sliceGroups);
     }
     cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
     cudaEventRecord(g_qwen4Tp4P2P.evArTileDone[sl][rank], stream);
     *outSlot = sl;
     return cudaPeekAtLastError() == cudaSuccess;
@@ -12608,6 +12628,238 @@ void FastllmCudaQwen4Tp4P2PArWaitTile(int rank, int slot) {
     if (rank >= 0 && rank < 4 && (slot == 0 || slot == 1)) {
         cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evArTileDone[slot][rank], 0);
     }
+}
+
+// M10B-4 Sequence-Parallel HC (SP-HC) P2P Primitives:
+// Reduces 80x HC compute & HBM by 4x (each TP4 rank owns spRows = totalRows/4 rows of hiddenStates),
+// replacing AllReduce(4096) + HC(4096) with overlapped ReduceScatter(512) || HC(512) || AllGather(512).
+bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+        int rank, const int *devices4, void *blockBase,
+        int spRows, int subRowOff, int subRows, int width, int slot,
+        void (*barrierFn)(void *), void *barrierCtx) {
+    if (!devices4 || !blockBase || !barrierFn || rank < 0 || rank >= 4 ||
+        subRows <= 0 || width <= 0 || ((size_t(subRows) * width) & 127u) != 0u) {
+        return false;
+    }
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int sliceElems = subRows * width;
+    const int sliceGroups = sliceElems >> 7;
+    const size_t sliceQBytes = size_t(sliceGroups) * 128;
+    const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
+    const size_t slicePackBytes = sliceQBytes + sliceSBytes;
+    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+
+    const int sl = slot & 1;
+    const int myDev = devices4[rank];
+    cudaSetDevice(myDev);
+    cudaStream_t stream = g_qwen4Tp4P2P.arCompStream[rank];
+    cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+
+    for (int o = 0; o < 4; ++o) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
+        }
+    }
+    const half *srcBase = reinterpret_cast<const half *>(blockBase);
+    half *dstBase = reinterpret_cast<half *>(blockBase);
+    const int quantBlocks = (sliceGroups + 3) / 4;
+    for (int step = 1; step < 4; ++step) {
+        const int dst = (rank + step) & 3;
+        uint8_t *buf = g_qwen4Tp4P2P.dSend[sl][rank][dst];
+        const size_t rowOff = size_t(dst) * spRows + subRowOff;
+        Qwen4Tp4QuantGroup128Kernel<<<quantBlocks, 128, 0, stream>>>(
+            srcBase + rowOff * width,
+            reinterpret_cast<int8_t *>(buf), reinterpret_cast<half *>(buf + sliceQBytes), sliceGroups);
+        cudaEventRecord(g_qwen4Tp4P2P.evQuantReady[rank][step - 1], stream);
+        cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evQuantReady[rank][step - 1], 0);
+        cudaMemcpyPeerAsync(g_qwen4Tp4P2P.dRecv[sl][dst][rank], devices4[dst],
+                            buf, myDev, slicePackBytes, dmaStream);
+    }
+    cudaEventRecord(g_qwen4Tp4P2P.evSpPush1[sl][rank], dmaStream);
+    barrierFn(barrierCtx);
+
+    for (int o = 0; o < 4; ++o) {
+        if (o != rank) cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush1[sl][o], 0);
+    }
+    const int o0 = (rank + 1) & 3, o1 = (rank + 2) & 3, o2 = (rank + 3) & 3;
+    const size_t myOff = (size_t(rank) * spRows + subRowOff) * width;
+    Qwen4Tp4LocalInt8Reduce4Fp16LocalKernel<<<quantBlocks, 128, 0, stream>>>(
+        srcBase + myOff,
+        g_qwen4Tp4P2P.dRecv[sl][rank][o0],
+        g_qwen4Tp4P2P.dRecv[sl][rank][o1],
+        g_qwen4Tp4P2P.dRecv[sl][rank][o2],
+        g_qwen4Tp4P2P.dRed[sl][rank],
+        dstBase + myOff,
+        sliceQBytes, sliceGroups);
+    cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+    cudaEventRecord(g_qwen4Tp4P2P.evArTileDone[sl][rank], stream);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+        int rank, const int *devices4, void *mixedBase,
+        int spRows, int subRowOff, int subRows, int width, int slot,
+        bool hadRs, bool useInt8,
+        void (*barrierFn)(void *), void *barrierCtx) {
+    if (!devices4 || !mixedBase || !barrierFn || rank < 0 || rank >= 4 ||
+        subRows <= 0 || width <= 0 || ((size_t(subRows) * width) & 127u) != 0u) {
+        return false;
+    }
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int sl = slot & 1;
+    const int myDev = devices4[rank];
+    cudaSetDevice(myDev);
+    cudaStream_t stream = g_qwen4Tp4P2P.arCompStream[rank];
+    cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+
+    cudaEventRecord(g_qwen4Tp4P2P.evSpHcReady[sl][rank], cudaStreamPerThread);
+
+    const size_t sliceElems = size_t(subRows) * width;
+    const size_t myOffElems = (size_t(rank) * spRows + subRowOff) * width;
+
+    if (useInt8) {
+        const int sliceGroups = int(sliceElems >> 7);
+        const size_t sliceQBytes = size_t(sliceGroups) * 128;
+        const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
+        const size_t slicePackBytes = sliceQBytes + sliceSBytes;
+        if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+
+        if (!hadRs) {
+            for (int o = 0; o < 4; ++o) {
+                if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+                    cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
+                }
+            }
+        }
+        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpHcReady[sl][rank], 0);
+        const int quantBlocks = (sliceGroups + 3) / 4;
+        uint8_t *qBuf = g_qwen4Tp4P2P.dRed[sl][rank];
+        Qwen4Tp4QuantGroup128Kernel<<<quantBlocks, 128, 0, stream>>>(
+            reinterpret_cast<const half *>(mixedBase) + myOffElems,
+            reinterpret_cast<int8_t *>(qBuf), reinterpret_cast<half *>(qBuf + sliceQBytes), sliceGroups);
+        cudaEventRecord(g_qwen4Tp4P2P.evRedReady[rank], stream);
+        cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evRedReady[rank], 0);
+        for (int step = 1; step < 4; ++step) {
+            const int dst = (rank + step) & 3;
+            cudaMemcpyPeerAsync(g_qwen4Tp4P2P.dSend[sl][dst][rank], devices4[dst],
+                                qBuf, myDev, slicePackBytes, dmaStream);
+            cudaEventRecord(g_qwen4Tp4P2P.evSpPush2Peer[sl][rank][dst], dmaStream);
+        }
+        barrierFn(barrierCtx);
+    } else {
+        g_qwen4Tp4P2P.spPeerDst[sl][rank] = mixedBase;
+        barrierFn(barrierCtx);
+        cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evSpHcReady[sl][rank], 0);
+        const size_t sliceBytes = sliceElems * sizeof(half);
+        const size_t myOffBytes = myOffElems * sizeof(half);
+        for (int step = 1; step < 4; ++step) {
+            const int dst = (rank + step) & 3;
+            cudaMemcpyPeerAsync(static_cast<uint8_t *>(g_qwen4Tp4P2P.spPeerDst[sl][dst]) + myOffBytes, devices4[dst],
+                                static_cast<const uint8_t *>(mixedBase) + myOffBytes, myDev,
+                                sliceBytes, dmaStream);
+            cudaEventRecord(g_qwen4Tp4P2P.evSpPush2Peer[sl][rank][dst], dmaStream);
+        }
+        barrierFn(barrierCtx);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+        int rank, const int *devices4, void *mixedBase,
+        int spRows, int subRowOff, int subRows, int width, int slot, bool useInt8) {
+    if (!devices4 || !mixedBase || rank < 0 || rank >= 4) return false;
+    const int sl = slot & 1;
+    cudaSetDevice(devices4[rank]);
+    if (useInt8) {
+        cudaStream_t stream = g_qwen4Tp4P2P.arCompStream[rank];
+        const size_t sliceElems = size_t(subRows) * width;
+        const int sliceGroups = int(sliceElems >> 7);
+        const size_t sliceQBytes = size_t(sliceGroups) * 128;
+        const int quantBlocks = (sliceGroups + 3) / 4;
+        const int o0 = (rank + 1) & 3, o1 = (rank + 2) & 3, o2 = (rank + 3) & 3;
+        const int arr[3] = { o2, o1, o0 };
+        half *dstBase = reinterpret_cast<half *>(mixedBase);
+        for (int k = 0; k < 3; ++k) {
+            const int src = arr[k];
+            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][src][rank], 0);
+            const size_t srcOff = (size_t(src) * spRows + subRowOff) * width;
+            Qwen4Tp4LocalInt8Dequant1Kernel<<<quantBlocks, 128, 0, stream>>>(
+                g_qwen4Tp4P2P.dSend[sl][rank][src],
+                dstBase + srcOff,
+                sliceQBytes, sliceGroups);
+        }
+        cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
+        g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+        cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evDequantDone[sl][rank], 0);
+    } else {
+        for (int o = 0; o < 4; ++o) {
+            if (o != rank) cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evSpPush2Peer[sl][o][rank], 0);
+        }
+        cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], cudaStreamPerThread);
+        g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4Tp4P2PAllGatherRaw(
+        int rank, const int *devices4, const void *localSrc, void *fullDst, size_t sliceBytes,
+        void (*barrierFn)(void *), void *barrierCtx) {
+    if (!devices4 || !localSrc || !fullDst || sliceBytes == 0 || !barrierFn || rank < 0 || rank >= 4) return false;
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int myDev = devices4[rank];
+    cudaSetDevice(myDev);
+    g_qwen4Tp4P2P.spPeerDst[0][rank] = fullDst;
+    cudaEventRecord(g_qwen4Tp4P2P.evSpHcReady[0][rank], cudaStreamPerThread);
+    barrierFn(barrierCtx);
+
+    cudaMemcpyAsync(static_cast<uint8_t *>(fullDst) + size_t(rank) * sliceBytes,
+                    localSrc, sliceBytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+    cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+    cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evSpHcReady[0][rank], 0);
+    for (int step = 1; step < 4; ++step) {
+        const int dst = (rank + step) & 3;
+        cudaMemcpyPeerAsync(static_cast<uint8_t *>(g_qwen4Tp4P2P.spPeerDst[0][dst]) + size_t(rank) * sliceBytes,
+                            devices4[dst], localSrc, myDev, sliceBytes, dmaStream);
+        cudaEventRecord(g_qwen4Tp4P2P.evSpPush2Peer[0][rank][dst], dmaStream);
+    }
+    barrierFn(barrierCtx);
+    for (int o = 0; o < 4; ++o) {
+        if (o != rank) cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evSpPush2Peer[0][o][rank], 0);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4Tp4P2PBroadcastFromRank(
+        int rank, int srcRank, const int *devices4, const void *srcPtr, void *dstPtr, size_t bytes,
+        void (*barrierFn)(void *), void *barrierCtx) {
+    if (!devices4 || !dstPtr || bytes == 0 || !barrierFn || rank < 0 || rank >= 4 || srcRank < 0 || srcRank >= 4) return false;
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int myDev = devices4[rank];
+    cudaSetDevice(myDev);
+    g_qwen4Tp4P2P.spPeerDst[1][rank] = dstPtr;
+    if (rank == srcRank) {
+        cudaEventRecord(g_qwen4Tp4P2P.evSpHcReady[1][rank], cudaStreamPerThread);
+    }
+    barrierFn(barrierCtx);
+    if (rank == srcRank) {
+        if (srcPtr != dstPtr) {
+            cudaMemcpyAsync(dstPtr, srcPtr, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        }
+        cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+        cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evSpHcReady[1][rank], 0);
+        for (int dst = 0; dst < 4; ++dst) {
+            if (dst == srcRank) continue;
+            cudaMemcpyPeerAsync(g_qwen4Tp4P2P.spPeerDst[1][dst], devices4[dst],
+                                srcPtr, myDev, bytes, dmaStream);
+            cudaEventRecord(g_qwen4Tp4P2P.evSpPush2Peer[1][srcRank][dst], dmaStream);
+        }
+    }
+    barrierFn(barrierCtx);
+    if (rank != srcRank) {
+        cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evSpPush2Peer[1][srcRank][rank], 0);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmCudaQwen4QSASelectTp4(

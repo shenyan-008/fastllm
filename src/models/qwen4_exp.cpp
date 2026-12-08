@@ -4,6 +4,24 @@ bool FastllmCudaQwen4Tp4P2PArBeginOverlap(int rank, const int *devices4);
 bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void *data, int count, int dataType,
                                              void (*barrierFn)(void *), void *barrierCtx, int *outSlot);
 void FastllmCudaQwen4Tp4P2PArWaitTile(int rank, int slot);
+bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+        int rank, const int *devices4, void *blockBase,
+        int spRows, int subRowOff, int subRows, int width, int slot,
+        void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+        int rank, const int *devices4, void *mixedBase,
+        int spRows, int subRowOff, int subRows, int width, int slot,
+        bool hadRs, bool useInt8,
+        void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+        int rank, const int *devices4, void *mixedBase,
+        int spRows, int subRowOff, int subRows, int width, int slot, bool useInt8);
+bool FastllmCudaQwen4Tp4P2PAllGatherRaw(
+        int rank, const int *devices4, const void *localSrc, void *fullDst, size_t sliceBytes,
+        void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4Tp4P2PBroadcastFromRank(
+        int rank, int srcRank, const int *devices4, const void *srcPtr, void *dstPtr, size_t bytes,
+        void (*barrierFn)(void *), void *barrierCtx);
 bool FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
         int rank, const int *devices4, int slot, const char *key,
         const void *wDownLocal, const void *wUpLocal, const void *wInjLocal,
@@ -10344,6 +10362,10 @@ namespace fastllm {
         std::optional<HybridExecutionScope> hybridStep;
 #ifdef USE_CUDA
         int previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();
+        bool spHcActive = false;
+        int spHcTotalRows = 0;
+        int spHcRows = 0;
+        int spHcOffset = 0;
 #endif
         ForwardWorkspace(Qwen4ExpModel &model, ExecutionMode graphMode,
             int batch,
@@ -10451,15 +10473,20 @@ namespace fastllm {
                 hiddenStates->dims.size() != 3 || hiddenStates->dims[0] != 1) {
                 return false;
             }
-            const int rows = hiddenStates->dims[1];
+            const int rows = spHcActive ? spHcTotalRows : hiddenStates->dims[1];
+            const int localRows = hiddenStates->dims[1];
             const int fullWidth = hiddenStates->dims[2];
-            if (rows < 512 || model.hcCount != 4 || (fullWidth % 16) != 0) {
+            if ((!spHcActive && rows < 512) || (spHcActive && (localRows != spHcRows || spHcRows < 256)) ||
+                model.hcCount != 4 || (fullWidth % 16) != 0) {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
+            const bool validPrevInj = spHcActive
+                ? (prevInjection.Count(0) == size_t(spHcRows) * model.hcCount ||
+                   prevInjection.Count(0) == size_t(rows) * model.hcCount)
+                : (prevInjection.Count(0) == size_t(rows) * model.hcCount);
             if (block.dataDevice != DataDevice::CUDA || prevInjection.dataDevice != DataDevice::CUDA ||
-                block.Count(0) != size_t(rows) * width ||
-                prevInjection.Count(0) != size_t(rows) * model.hcCount ||
+                block.Count(0) != size_t(rows) * width || !validPrevInj ||
                 hiddenStates->dataDeviceIds.size() != 1) {
                 return false;
             }
@@ -10529,7 +10556,7 @@ namespace fastllm {
                 }
             };
             prepFull(mixedOut, mixedType, {1, rows, width});
-            prepFull(injectionOut, DataType::FLOAT32, {1, rows, model.hcCount});
+            prepFull(injectionOut, DataType::FLOAT32, {1, spHcActive ? spHcRows : rows, model.hcCount});
 
             auto makeRowView = [&](Data &v, const Data &src, int firstRow, int cnt, int cols) {
                 const size_t elemBytes = (src.dataType == DataType::FLOAT32) ? 4 : 2;
@@ -10547,6 +10574,77 @@ namespace fastllm {
                 v.expansionBytes = v.expansionSize * elemBytes;
                 v.cudaData = static_cast<uint8_t *>(src.cudaData) + size_t(firstRow) * cols * elemBytes;
             };
+
+            if (spHcActive) {
+                const bool needRs = (model.deferredPrefillAllReduceData == &block);
+                if (needRs) model.deferredPrefillAllReduceData = nullptr;
+                const int rank = model.threadTpRank;
+                const int *devs = model.threadTpOwner->devices.data();
+                auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
+                void *barrierCtx = model.threadTpOwner;
+                static const bool useInt8Ag = []() {
+                    const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_AG_FP16");
+                    return !(e && e[0] == '1');
+                }();
+                const bool canSub2 = (mixedType == DataType::FLOAT16 && block.dataType == DataType::FLOAT16 &&
+                                      (spHcRows % 2) == 0 && ((size_t(spHcRows / 2) * width) & 127u) == 0u);
+                const int halfRows = canSub2 ? (spHcRows / 2) : spHcRows;
+                const int prevInjBase = (prevInjection.Count(0) == size_t(rows) * model.hcCount) ? spHcOffset : 0;
+
+                if (needRs) {
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs),
+                                    "Qwen4 SP-HC overlap init failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                        rank, devs, block.cudaData, spHcRows, 0, halfRows, width, 0,
+                        barrierFn, barrierCtx), "Qwen4 SP-HC RS sub0 failed.");
+                    FastllmCudaQwen4Tp4P2PArWaitTile(rank, 0);
+                    if (canSub2) {
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                            rank, devs, block.cudaData, spHcRows, halfRows, halfRows, width, 1,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC RS sub1 failed.");
+                    }
+                }
+                Data tileScales, tileProj;
+                auto runSubHc = [&](int subOff, int subCnt) {
+                    Data inV, blkV, prevInjV, dstV, mixV, injV;
+                    makeRowView(inV, *hiddenStates, subOff, subCnt, fullWidth);
+                    makeRowView(blkV, block, spHcOffset + subOff, subCnt, width);
+                    makeRowView(prevInjV, prevInjection, prevInjBase + subOff, subCnt, model.hcCount);
+                    makeRowView(dstV, dest, subOff, subCnt, fullWidth);
+                    makeRowView(mixV, mixedOut, spHcOffset + subOff, subCnt, width);
+                    makeRowView(injV, injectionOut, subOff, subCnt, model.hcCount);
+                    if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
+                                                model.rms_norm_eps, dstV, tileScales, tileProj) ||
+                        !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
+                                                    *down, *inject, *up, model.hcCount,
+                                                    mixV, injV, mixedType)) {
+                        ErrorInFastLLM("Qwen4 SP-HC sub-tile failed.");
+                    }
+                };
+                runSubHc(0, halfRows);
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                    rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0,
+                    needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG0 begin failed.");
+                if (canSub2) {
+                    if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, 1);
+                    runSubHc(halfRows, halfRows);
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0, useInt8Ag),
+                        "Qwen4 SP-HC AG0 finish failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                        rank, devs, mixedOut.cudaData, spHcRows, halfRows, halfRows, width, 1,
+                        needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG1 begin failed.");
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, halfRows, halfRows, width, 1, useInt8Ag),
+                        "Qwen4 SP-HC AG1 finish failed.");
+                } else {
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
+                        rank, devs, mixedOut.cudaData, spHcRows, 0, halfRows, width, 0, useInt8Ag),
+                        "Qwen4 SP-HC AG0 finish failed.");
+                }
+                if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                return true;
+            }
 
             const bool doOverlapAr = (model.deferredPrefillAllReduceData == &block &&
                                       model.threadTpRank >= 0 && model.threadTpOwner != nullptr &&
@@ -10585,6 +10683,13 @@ namespace fastllm {
                     const int first = tiles[t].first;
                     const int cnt = tiles[t].second;
                     FastllmCudaQwen4Tp4P2PArWaitTile(rank, curSlot);
+                    int nextSlot = curSlot;
+                    if (t + 1 < tiles.size()) {
+                        void *ptrN = static_cast<uint8_t *>(block.cudaData) + size_t(tiles[t + 1].first) * width * 2;
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllReduceTileAux(
+                            rank, devs, ptrN, tiles[t + 1].second * width, int(DataType::FLOAT16),
+                            barrierFn, barrierCtx, &nextSlot), "Qwen4 TP4 AR+HC next tile failed.");
+                    }
                     Data inV, blkV, prevInjV, dstV, mixV, injV;
                     makeRowView(inV, *hiddenStates, first, cnt, fullWidth);
                     makeRowView(blkV, block, first, cnt, width);
@@ -10599,12 +10704,7 @@ namespace fastllm {
                                                     mixV, injV, mixedType)) {
                         ErrorInFastLLM("Qwen4 overlapped AR+HC failed mid-sequence.");
                     }
-                    if (t + 1 < tiles.size()) {
-                        void *ptrN = static_cast<uint8_t *>(block.cudaData) + size_t(tiles[t + 1].first) * width * 2;
-                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllReduceTileAux(
-                            rank, devs, ptrN, tiles[t + 1].second * width, int(DataType::FLOAT16),
-                            barrierFn, barrierCtx, &curSlot), "Qwen4 TP4 AR+HC next tile failed.");
-                    }
+                    curSlot = nextSlot;
                 }
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
@@ -11415,7 +11515,45 @@ namespace fastllm {
             hiddenStates->dataType == DataType::FLOAT32 &&
             hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
             hiddenStates->dims[1] >= 512) {
-            if (qwen4::ConvertFp32ToBf16(*hiddenStates, *f.nextHiddenStates)) {
+            static const bool enableSpHc = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_SP_HC");
+                return !(e && e[0] == '0');
+            }();
+            const int totalRows = hiddenStates->dims[1];
+            const bool canEnterSpHc = enableSpHc && !f.prefill && !f.generationConfig.output_logits &&
+                f.allVerificationTokens == nullptr &&
+                threadTpRank >= 0 && threadTpOwner != nullptr && threadTpOwner->devices.size() == 4 &&
+                totalRows >= 1024 && (totalRows % 256) == 0 &&
+                attentionOutput.dataDevice == DataDevice::CUDA && attentionOutput.dataType == DataType::FLOAT16 &&
+                mlpPrefillType == DataType::FLOAT16;
+            if (canEnterSpHc) {
+                const int spRows = totalRows / 4;
+                const int spOff = threadTpRank * spRows;
+                const int fullW = hiddenStates->dims[2];
+                Data localSlice;
+                localSlice.isFake = false;
+                localSlice.cudaDataBorrowed = true;
+                localSlice.multiDeviceData = false;
+                localSlice.dataDevice = DataDevice::CUDA;
+                localSlice.dataDeviceIds = hiddenStates->dataDeviceIds;
+                localSlice.dataType = DataType::FLOAT32;
+                localSlice.UpdateUnitSize();
+                localSlice.dims = {1, spRows, fullW};
+                localSlice.strides = {size_t(spRows) * fullW, size_t(fullW), 1};
+                localSlice.expansionDims = localSlice.dims;
+                localSlice.expansionSize = size_t(spRows) * fullW;
+                localSlice.expansionBytes = localSlice.expansionSize * sizeof(float);
+                localSlice.cudaData = static_cast<uint8_t *>(hiddenStates->cudaData) +
+                    size_t(spOff) * fullW * sizeof(float);
+                if (qwen4::ConvertFp32ToBf16(localSlice, *f.nextHiddenStates)) {
+                    std::swap(f.hiddenStates, f.nextHiddenStates);
+                    f.nextHiddenStates->FreeSpace();
+                    f.spHcActive = true;
+                    f.spHcTotalRows = totalRows;
+                    f.spHcRows = spRows;
+                    f.spHcOffset = spOff;
+                }
+            } else if (qwen4::ConvertFp32ToBf16(*hiddenStates, *f.nextHiddenStates)) {
                 std::swap(f.hiddenStates, f.nextHiddenStates);
                 f.nextHiddenStates->FreeSpace();
             }
@@ -11489,17 +11627,100 @@ namespace fastllm {
         auto &mlpOutput = f.mlpBlock->output;
         bool carryMlpBlock = false;
         if (layer + 1 == this->block_cnt) {
-            if (deferredPrefillAllReduceData != nullptr) {
-                Data *pending = deferredPrefillAllReduceData;
-                deferredPrefillAllReduceData = nullptr;
-                ThreadTpAllReduce(*pending);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (f.spHcActive) {
+                const int rank = threadTpRank;
+                const int *devs = threadTpOwner->devices.data();
+                auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
+                void *barrierCtx = threadTpOwner;
+                const int width = mlpOutput.dims.back();
+                const int fullW = hiddenStates->dims.back();
+                const int dev = hiddenStates->dataDeviceIds.front();
+                if (deferredPrefillAllReduceData == &mlpOutput) {
+                    deferredPrefillAllReduceData = nullptr;
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs) &&
+                        FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                            rank, devs, mlpOutput.cudaData, f.spHcRows, 0, f.spHcRows, width, 0,
+                            barrierFn, barrierCtx), "Qwen4 SP-HC final RS failed.");
+                    FastllmCudaQwen4Tp4P2PArWaitTile(rank, 0);
+                } else if (deferredPrefillAllReduceData != nullptr) {
+                    Data *pending = deferredPrefillAllReduceData;
+                    deferredPrefillAllReduceData = nullptr;
+                    ThreadTpAllReduce(*pending);
+                }
+                Data localMlp;
+                localMlp.isFake = false;
+                localMlp.cudaDataBorrowed = true;
+                localMlp.multiDeviceData = false;
+                localMlp.dataDevice = DataDevice::CUDA;
+                localMlp.dataDeviceIds = {dev};
+                localMlp.dataType = mlpOutput.dataType;
+                localMlp.UpdateUnitSize();
+                localMlp.dims = {1, f.spHcRows, width};
+                localMlp.strides = {size_t(f.spHcRows) * width, size_t(width), 1};
+                localMlp.expansionDims = localMlp.dims;
+                localMlp.expansionSize = size_t(f.spHcRows) * width;
+                localMlp.expansionBytes = localMlp.expansionSize * (mlpOutput.dataType == DataType::FLOAT32 ? 4 : 2);
+                localMlp.cudaData = static_cast<uint8_t *>(mlpOutput.cudaData) +
+                    size_t(f.spHcOffset) * width * (mlpOutput.dataType == DataType::FLOAT32 ? 4 : 2);
+
+                const std::string finalHyperPrefix = languagePrefix + "hyper_connection_mixer.";
+                Data localFinalNorm;
+                f.AdvanceHyperResidual(localMlp, mlpInjection,
+                    weight[finalHyperPrefix + "hc_norm.weight"], localFinalNorm);
+
+                if (f.targetMultiHidden != nullptr) {
+                    nextHiddenStates->FreeSpace();
+                    nextHiddenStates->dataType = DataType::FLOAT32;
+                    nextHiddenStates->UpdateUnitSize();
+                    nextHiddenStates->Resize({1, f.spHcTotalRows, fullW});
+                    nextHiddenStates->ToDevice(DataDevice::CUDA, {dev}, false);
+                    nextHiddenStates->Allocate(false);
+                    const size_t sliceBytes = size_t(f.spHcRows) * fullW * sizeof(float);
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
+                        rank, devs, hiddenStates->cudaData, nextHiddenStates->cudaData, sliceBytes,
+                        barrierFn, barrierCtx), "Qwen4 SP-HC final hidden AG failed.");
+                    std::swap(hiddenStates, nextHiddenStates);
+                    nextHiddenStates->FreeSpace();
+                }
+
+                const bool isInterm = this->isIntermediateChunkedPrefill ||
+                    (f.generationConfig.input_token_length > 0 &&
+                     (f.qsaPreviousLength + f.inputIds.dims[1]) < f.generationConfig.input_token_length &&
+                     int(f.requestState->processedTokens.size()) < f.generationConfig.input_token_length);
+                if (!isInterm) {
+                    f.finalHyperNorm.FreeSpace();
+                    f.finalHyperNorm.dataType = DataType::FLOAT32;
+                    f.finalHyperNorm.UpdateUnitSize();
+                    f.finalHyperNorm.Resize({1, 1, fullW});
+                    f.finalHyperNorm.ToDevice(DataDevice::CUDA, {dev}, false);
+                    f.finalHyperNorm.Allocate(false);
+                    const uint8_t *lastRowSrc = static_cast<const uint8_t *>(localFinalNorm.cudaData) +
+                        size_t(f.spHcRows - 1) * fullW * sizeof(float);
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PBroadcastFromRank(
+                        rank, 3, devs, lastRowSrc, f.finalHyperNorm.cudaData,
+                        size_t(fullW) * sizeof(float), barrierFn, barrierCtx),
+                        "Qwen4 SP-HC final norm last-row broadcast failed.");
+                }
+                localFinalNorm.FreeSpace();
+                f.hasFinalHyperNorm = true;
+                hasCarriedAttentionNorm = false;
+                f.spHcActive = false;
+            } else
+#endif
+            {
+                if (deferredPrefillAllReduceData != nullptr) {
+                    Data *pending = deferredPrefillAllReduceData;
+                    deferredPrefillAllReduceData = nullptr;
+                    ThreadTpAllReduce(*pending);
+                }
+                const std::string finalHyperPrefix =
+                    languagePrefix + "hyper_connection_mixer.";
+                f.AdvanceHyperResidual(mlpOutput, mlpInjection,
+                    weight[finalHyperPrefix + "hc_norm.weight"], f.finalHyperNorm);
+                f.hasFinalHyperNorm = true;
+                hasCarriedAttentionNorm = false;
             }
-            const std::string finalHyperPrefix =
-                languagePrefix + "hyper_connection_mixer.";
-            f.AdvanceHyperResidual(mlpOutput, mlpInjection,
-                weight[finalHyperPrefix + "hc_norm.weight"], f.finalHyperNorm);
-            f.hasFinalHyperNorm = true;
-            hasCarriedAttentionNorm = false;
         } else if (layer + 1 != this->pleLayer &&
                    SelectDeviceFromMap(this->deviceMap, layer + 1,
                                        this->block_cnt) ==
@@ -11511,7 +11732,7 @@ namespace fastllm {
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 (hiddenStates->dataType == DataType::FLOAT32 || hiddenStates->dataType == DataType::BFLOAT16) &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                hiddenStates->dims[1] >= 512) {
+                (hiddenStates->dims[1] >= 512 || (f.spHcActive && hiddenStates->dims[1] >= 256))) {
                 carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;
