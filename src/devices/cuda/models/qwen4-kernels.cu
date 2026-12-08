@@ -13393,9 +13393,28 @@ bool FastllmCudaQwen4QSASelectTp4(
     const int myDev = devices4[rank];
     cudaSetDevice(myDev);
     cudaStream_t stream = cudaStreamPerThread;
-    const int sliceStart = (rows * rank) / 4;
-    const int sliceEnd = (rows * (rank + 1)) / 4;
-    const int myRows = sliceEnd - sliceStart;
+    // Upstream 5f873f95a: balance causal work across 4 TP ranks: work(0..m) ~ m*(2*prev + m).
+    int rowStarts[4], rowCounts[4];
+    {
+        const double p = double(queryStart);
+        const double totalWork = double(rows) * (2.0 * p + double(rows));
+        int prevCut = 0;
+        for (int r = 0; r < 4; ++r) {
+            int cut = rows;
+            if (r + 1 < 4) {
+                const double frac = double(r + 1) / 4.0;
+                double m = std::sqrt(p * p + frac * totalWork) - p;
+                cut = int(std::llround(m));
+                if (rows >= 256) cut = ((cut + 8) / 16) * 16;
+                cut = std::max(prevCut + 1, std::min(rows - (3 - r), cut));
+            }
+            rowStarts[r] = prevCut;
+            rowCounts[r] = cut - prevCut;
+            prevCut = cut;
+        }
+    }
+    const int sliceStart = rowStarts[rank];
+    const int myRows = rowCounts[rank];
 
     if (g_qwen4Tp4P2P.qsaUsedOnce[rank]) {
         for (int o = 0; o < 4; ++o) {
@@ -13541,9 +13560,20 @@ bool FastllmCudaQwen4QSASelectTp2(
     const int peerDev = devices4[peerRank];
     cudaSetDevice(myDev);
     cudaStream_t stream = cudaStreamPerThread;
-    const int sliceStart = (rows * localRank) / 2;
-    const int sliceEnd = (rows * (localRank + 1)) / 2;
-    const int myRows = sliceEnd - sliceStart;
+    // Upstream 5f873f95a: balance causal work across 2 TP ranks: work(0..m) ~ m*(2*prev + m).
+    int rowStarts2[2], rowCounts2[2];
+    {
+        const double p = double(queryStart);
+        const double totalWork = double(rows) * (2.0 * p + double(rows));
+        double m = std::sqrt(p * p + 0.5 * totalWork) - p;
+        int cut = int(std::llround(m));
+        if (rows >= 128) cut = ((cut + 8) / 16) * 16;
+        cut = std::max(1, std::min(rows - 1, cut));
+        rowStarts2[0] = 0; rowCounts2[0] = cut;
+        rowStarts2[1] = cut; rowCounts2[1] = rows - cut;
+    }
+    const int sliceStart = rowStarts2[localRank];
+    const int myRows = rowCounts2[localRank];
 
     if (g_qwen4Tp4P2P.qsaUsedOnce[rank]) {
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evQsaDone[peerRank], 0);

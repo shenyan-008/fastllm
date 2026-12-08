@@ -565,19 +565,23 @@ namespace fastllm {
             return false;
         }
 
-        int kvCapacity =
-            std::min(Qwen4AxisCapacity(pastKey, 1), Qwen4AxisCapacity(pastValue, 1));
-        // Paged KV advertises the pool for all serving slots. This index is
-        // private to one request; its address only needs to cover one context.
-        if (Qwen4IsPagedKV(pastKey) && max_positions > 0) {
-            kvCapacity = std::min(kvCapacity, std::max(max_positions, previousLength + graphSequence));
-        }
-        const int blockCapacity = std::max(oldBlocks, kvCapacity / ratio + int(kvCapacity % ratio != 0));
-        if (Qwen4AxisCapacity(*blockCache, 0) < blockCapacity) {
-            blockCache->Expansion({blockCapacity, this->indexerHeadDim});
-        }
+        if (Qwen4IsPagedIndex(*blockCache)) {
+            // Upstream 8ba63a7b3: the view points to a page table whose auxiliary rows are already reserved.
+            if (int64_t(previousLength) + graphSequence > int64_t(Qwen4AxisCapacity(*blockCache, 0)) * ratio)
+                return false;
+        } else {
+            int kvCapacity =
+                std::min(Qwen4AxisCapacity(pastKey, 1), Qwen4AxisCapacity(pastValue, 1));
+            // Paged KV advertises the pool for all serving slots. This index is
+            // private to one request; its address only needs to cover one context.
+            if (Qwen4IsPagedKV(pastKey) && max_positions > 0) {
+                kvCapacity = std::min(kvCapacity, std::max(max_positions, previousLength + graphSequence));
+            }
+            const int blockCapacity = std::max(oldBlocks, kvCapacity / ratio + int(kvCapacity % ratio != 0));
+            if (Qwen4AxisCapacity(*blockCache, 0) < blockCapacity) {
+                blockCache->Expansion({blockCapacity, this->indexerHeadDim});
+            }
 
-        if (!Qwen4IsPagedIndex(*blockCache)) {
             std::vector<float> &rawKeys = requestState.indexerRawKeys[layer];
             std::vector<float> &positions = requestState.indexerPositions[layer];
             std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =

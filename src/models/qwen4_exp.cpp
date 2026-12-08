@@ -5676,7 +5676,9 @@ namespace fastllm {
             return nullptr;
         }
         if (paged)
-            Qwen4BindPagedIndex(cloned->key, cloned->key.dims[1], max_positions, clonedAttention.indexerBlockKeyTensors[block_cnt]);
+            Qwen4BindPagedIndex(cloned->key, cloned->key.dims[1],
+                int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0),
+                clonedAttention.indexerBlockKeyTensors[block_cnt]);
         return cloned;
     }
 
@@ -7566,13 +7568,11 @@ namespace fastllm {
         Data emptyAttentionMask;
         std::unique_ptr<Data> denseAttentionMask;
         const Data *mtpAttentionMask = &emptyAttentionMask;
-        // Above the QSA budget, selection already enforces causality and
-        // supplies its own mask or sparse indices. Avoid building a redundant
-        // chunk-by-history CPU mask on the hybrid CUDA path. Short attention
-        // still needs the explicit mask because its maskType is non-causal.
+        // Upstream 1ae99a80b: CUDA QSA enforces causality through its selected indices above the
+        // budget, including on each TP rank. Short dense attention still consumes the explicit
+        // mask for multi-row input.
         const bool kvOnly = (!sampleToken && nextMultiHidden == nullptr);
-        const bool implicitQsaMask = (executionMode == ExecutionMode::Hybrid || executionMode == ExecutionMode::Gpu) &&
-            attentionInput.dataDevice == DataDevice::CUDA &&
+        const bool implicitQsaMask = attentionInput.dataDevice == DataDevice::CUDA &&
             mtpPositionIds.dataDevice == DataDevice::CUDA &&
             previousMtpLength + sequence > this->indexerBudget;
         if (sequence > 1 && !implicitQsaMask && !kvOnly) {
@@ -8962,7 +8962,8 @@ namespace fastllm {
                     tailPositions;
             }
             if (layerSnapshot.pagedIndex) {
-                Qwen4BindPagedIndex(pastKeyValues[layer].first, snapshot->cachedLen, max_positions, blockKeys);
+                Qwen4BindPagedIndex(pastKeyValues[layer].first, snapshot->cachedLen,
+                    int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0), blockKeys);
             }
             if (blockKeys != nullptr) {
                 restored.indexerBlockKeyTensors[layer] =
@@ -12846,6 +12847,7 @@ namespace fastllm {
             const int device = shapes[rank].front().first.device;
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
+            reserved->verifyLookahead = lookahead;
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
             reserved->prefixTails.resize(shapes[rank].size());
@@ -12938,7 +12940,6 @@ namespace fastllm {
         }
 #endif
         admission->requestOwners.resize(linearSlots);
-        admission->verifyLookahead = lookahead;
         maxBatch = linearSlots;
         if (executionMode == ExecutionMode::Hybrid) FinishHybridKvMemWarmup();
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
@@ -13017,7 +13018,9 @@ namespace fastllm {
                                rows, indexerHeadDim, indexerCompressRatio, true);
             Qwen4BindIndexTail(owner.indexerTailPositionTensors[layer], raw + indexerCompressRatio * indexerHeadDim,
                                *meta, rows, axes, indexerCompressRatio, true);
-            Qwen4BindPagedIndex(key, key.dims[1], max_positions, owner.indexerBlockKeyTensors[layer]);
+            Qwen4BindPagedIndex(key, key.dims[1],
+                int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0),
+                owner.indexerBlockKeyTensors[layer]);
         };
         for (int layer = 0; layer < block_cnt; ++layer) {
             if (!IsLinearAttentionLayer(layer)) continue;

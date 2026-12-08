@@ -1492,7 +1492,9 @@ namespace fastllm {
         if (state.causalServingCache && qsaDeviceCompatibleMask && Qwen4IsPagedKV(pastKey) &&
             pastKey.pagedKVCacheData->auxiliaryPages && typedInput.dataDevice == CUDA) {
             Qwen4ReservePagedAppend(pastKey, previousLength + sequence);
-            Qwen4BindPagedIndex(pastKey, previousLength, max_positions, state.indexerBlockKeyTensors[stateLayer]);
+            Qwen4BindPagedIndex(pastKey, previousLength,
+                int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0),
+                state.indexerBlockKeyTensors[stateLayer]);
         }
 #endif
         BuildQSAMask(stateLayer, attention, typedInput,
@@ -1635,6 +1637,9 @@ namespace fastllm {
         if (sequence == 1) {
             state.geometricCacheGrowthReadyLayers.insert(stateLayer);
         }
+        qGate.FreeSpace();
+        key.FreeSpace();
+        value.FreeSpace();
         if (skipOutput) {
             return;
         }
@@ -1709,6 +1714,10 @@ namespace fastllm {
             PermuteSelf(context, {1, 0, 2});
             SigmoidMulTo(context, gate);
         }
+        qsaIndices.FreeSpace();
+        qsaMask.FreeSpace();
+        query.FreeSpace();
+        gate.FreeSpace();
         if (outputProjectionInput) {
             outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);
             return;
