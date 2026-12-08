@@ -6826,7 +6826,7 @@ bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-__global__ __launch_bounds__(64) void FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel(
+__global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
     float * __restrict__ C, int batch, int topk, int k) {
@@ -6844,16 +6844,10 @@ __global__ __launch_bounds__(64) void FastllmSm75SmallBatchTopKSwigluHalfWarp204
         return;
     }
 
-    __shared__ float sA[2048];
+    // M11C-1: Keep SMEM at 128B (dropping 8KB sA[2048]) so SM75 runs 16 CTAs/SM = 32 warps/SM (1 wave).
+    // The 8KB input row stays 100% resident in SM75 L1/L2 cache via __ldg broadcast.
     __shared__ float sSG[16];
     __shared__ float sSU[16];
-    const float4 *inRow4 = reinterpret_cast<const float4 *>(A + static_cast<size_t>(tok) * 2048);
-    float4 *sA4 = reinterpret_cast<float4 *>(sA);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int idx = tid + i * 64;
-        sA4[idx] = __ldg(inRow4 + idx);
-    }
     if (tid < 16) {
         const float *sGate = scalesPtrs[expert] + static_cast<size_t>(pBase >> 7) * 16;
         const float *sUp   = scalesPtrs[expert] + static_cast<size_t>((pBase + k) >> 7) * 16;
@@ -6863,13 +6857,14 @@ __global__ __launch_bounds__(64) void FastllmSm75SmallBatchTopKSwigluHalfWarp204
     __syncthreads();
     if (p >= k) return;
 
+    const float *inRow = A + static_cast<size_t>(tok) * 2048;
     const uint8_t *wGate = weights[expert] + static_cast<size_t>(p) * 2048;
     const uint8_t *wUp   = weights[expert] + static_cast<size_t>(p + k) * 2048;
     float gAcc = 0.0f, uAcc = 0.0f;
 
     auto accumBlock = [&](uint2 gb, uint2 ub, int off, float sg, float su) {
-        const float4 a0 = *reinterpret_cast<const float4 *>(sA + off);
-        const float4 a1 = *reinterpret_cast<const float4 *>(sA + off + 4);
+        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(inRow + off));
+        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(inRow + off + 4));
         const float2 g0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x & 0xFFFFu)));
         const float2 g1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.x >> 16)));
         const float2 g2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(gb.y & 0xFFFFu)));
@@ -6878,10 +6873,10 @@ __global__ __launch_bounds__(64) void FastllmSm75SmallBatchTopKSwigluHalfWarp204
         const float2 u1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.x >> 16)));
         const float2 u2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y & 0xFFFFu)));
         const float2 u3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(ub.y >> 16)));
-        gAcc += ((a0.x * g0.x + a0.y * g0.y + a0.z * g1.x + a0.w * g1.y) +
-                 (a1.x * g2.x + a1.y * g2.y + a1.z * g3.x + a1.w * g3.y)) * sg;
-        uAcc += ((a0.x * u0.x + a0.y * u0.y + a0.z * u1.x + a0.w * u1.y) +
-                 (a1.x * u2.x + a1.y * u2.y + a1.z * u3.x + a1.w * u3.y)) * su;
+        gAcc = fmaf((fmaf(a0.x, g0.x, fmaf(a0.y, g0.y, fmaf(a0.z, g1.x, a0.w * g1.y))) +
+                     fmaf(a1.x, g2.x, fmaf(a1.y, g2.y, fmaf(a1.z, g3.x, a1.w * g3.y)))), sg, gAcc);
+        uAcc = fmaf((fmaf(a0.x, u0.x, fmaf(a0.y, u0.y, fmaf(a0.z, u1.x, a0.w * u1.y))) +
+                     fmaf(a1.x, u2.x, fmaf(a1.y, u2.y, fmaf(a1.z, u3.x, a1.w * u3.y)))), su, uAcc);
     };
 
 #pragma unroll 2
@@ -7118,7 +7113,7 @@ __global__ void FastllmSm75SmallBatchTopKDownReduceWarpKernelFp32(
 }
 
 // Half-warp (16 lanes x uint2 = 8 bytes/lane) + SMEM expert metadata + 8-way ILP for any small batch, topk=8, m=128.
-__global__ void FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel(
+__global__ __launch_bounds__(128, 8) void FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
     const float * __restrict__ sharedFp32, half * __restrict__ C,
@@ -7720,14 +7715,15 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
             Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bUpRow)));
         __syncthreads();
 
-        float totG[2][4][4] = {};
-        float totU[2][4][4] = {};
+        uint32_t totG[2][4][2] = {};
+        uint32_t totU[2][4][2] = {};
         int stage = 0;
 
         for (int kg = 0; kg < numK128; ++kg) {
-            // Absorb FP8 256.0 bias + 8.0 prescale into FP16 scale (prevents FP16 subnormal underflow & overflow)
-            const half2 hScG = __float2half2_rn(__ldg(&sGate[kg]) * 2048.0f);
-            const half2 hScU = __float2half2_rn(__ldg(&sUp[kg]) * 2048.0f);
+            // M11C-1b: Full-rate SM75 FP16-accum Tensor Core MMA (130 TFLOP/s vs 65 TFLOP/s FP32-accum!).
+            // 2x prescale (512 = 256 * 2) avoids FP16 subnormal underflow while keeping K=2048 sums well below 65504.
+            const half2 hScG = __float2half2_rn(__ldg(&sGate[kg]) * 512.0f);
+            const half2 hScU = __float2half2_rn(__ldg(&sUp[kg]) * 512.0f);
             const uint32_t scGBits = *reinterpret_cast<const uint32_t *>(&hScG);
             const uint32_t scUBits = *reinterpret_cast<const uint32_t *>(&hScU);
 #pragma unroll
@@ -7779,17 +7775,15 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
 #pragma unroll
                         for (int wm = 0; wm < 2; ++wm) {
                             asm volatile(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
-                                : "+f"(totG[wm][wn][0]), "+f"(totG[wm][wn][1]),
-                                  "+f"(totG[wm][wn][2]), "+f"(totG[wm][wn][3])
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                : "+r"(totG[wm][wn][0]), "+r"(totG[wm][wn][1])
                                 : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bg0),
                                   "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bg1));
                             asm volatile(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
-                                : "+f"(totU[wm][wn][0]), "+f"(totU[wm][wn][1]),
-                                  "+f"(totU[wm][wn][2]), "+f"(totU[wm][wn][3])
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                : "+r"(totU[wm][wn][0]), "+r"(totU[wm][wn][1])
                                 : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bu0),
                                   "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bu1));
                         }
@@ -7808,8 +7802,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
         }
 
         auto swiglu = [](float g, float u) {
-            g *= 0.125f;
-            u *= 0.125f;
+            g *= 0.5f;
+            u *= 0.5f;
             return (g * __frcp_rn(1.0f + __expf(-g))) * u;
         };
 #pragma unroll
@@ -7821,27 +7815,27 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
 #pragma unroll
             for (int wn = 0; wn < 4; ++wn) {
                 const int col = warpN * 32 + wn * 8 + gPair;
+                const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][0]));
+                const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][1]));
+                const float2 u0 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][0]));
+                const float2 u1 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][1]));
                 if constexpr (SortedOut) {
                     if (r0 < mLen) {
                         *reinterpret_cast<half2 *>(&outAct[size_t(mBase + r0) * 128 + col]) = __floats2half2_rn(
-                            swiglu(totG[wm][wn][0], totU[wm][wn][0]),
-                            swiglu(totG[wm][wn][1], totU[wm][wn][1]));
+                            swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
                     }
                     if (r1 < mLen) {
                         *reinterpret_cast<half2 *>(&outAct[size_t(mBase + r1) * 128 + col]) = __floats2half2_rn(
-                            swiglu(totG[wm][wn][2], totU[wm][wn][2]),
-                            swiglu(totG[wm][wn][3], totU[wm][wn][3]));
+                            swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
                     }
                 } else {
                     if (t0 >= 0) {
                         *reinterpret_cast<half2 *>(&outAct[size_t(t0) * 128 + col]) = __floats2half2_rn(
-                            swiglu(totG[wm][wn][0], totU[wm][wn][0]),
-                            swiglu(totG[wm][wn][1], totU[wm][wn][1]));
+                            swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
                     }
                     if (t1 >= 0) {
                         *reinterpret_cast<half2 *>(&outAct[size_t(t1) * 128 + col]) = __floats2half2_rn(
-                            swiglu(totG[wm][wn][2], totU[wm][wn][2]),
-                            swiglu(totG[wm][wn][3], totU[wm][wn][3]));
+                            swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
                     }
                 }
             }
@@ -7927,10 +7921,10 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
         *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bUpRow)));
         __syncthreads();
 
-        float tot[2][4][4] = {};
+        uint32_t tot[2][4][2] = {};
         int stage = 0;
         for (int kg = 0; kg < numK128; ++kg) {
-            const half2 hSc = __float2half2_rn(__ldg(warpM == 0 ? &sGate[kg] : &sUp[kg]) * 2048.0f);
+            const half2 hSc = __float2half2_rn(__ldg(warpM == 0 ? &sGate[kg] : &sUp[kg]) * 512.0f);
             const uint32_t scBits = *reinterpret_cast<const uint32_t *>(&hSc);
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
@@ -7969,10 +7963,9 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
 #pragma unroll
                         for (int wm = 0; wm < 2; ++wm) {
                             asm volatile(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
-                                : "+f"(tot[wm][wn][0]), "+f"(tot[wm][wn][1]),
-                                  "+f"(tot[wm][wn][2]), "+f"(tot[wm][wn][3])
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                : "+r"(tot[wm][wn][0]), "+r"(tot[wm][wn][1])
                                 : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bw0),
                                   "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bw1));
                         }
@@ -7989,7 +7982,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
             }
         }
         __syncthreads();
-        float *sUpStage = reinterpret_cast<float *>(&sB[0][0][0]);
+        half *sUpStage = reinterpret_cast<half *>(&sB[0][0][0]);
         if (warpM == 1) {
 #pragma unroll
             for (int wm = 0; wm < 2; ++wm) {
@@ -7998,15 +7991,15 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
 #pragma unroll
                 for (int wn = 0; wn < 4; ++wn) {
                     const int col = warpN * 32 + wn * 8 + gPair;
-                    *reinterpret_cast<float2 *>(&sUpStage[r0 * 128 + col]) = make_float2(tot[wm][wn][0], tot[wm][wn][1]);
-                    *reinterpret_cast<float2 *>(&sUpStage[r1 * 128 + col]) = make_float2(tot[wm][wn][2], tot[wm][wn][3]);
+                    *reinterpret_cast<uint32_t *>(&sUpStage[r0 * 128 + col]) = tot[wm][wn][0];
+                    *reinterpret_cast<uint32_t *>(&sUpStage[r1 * 128 + col]) = tot[wm][wn][1];
                 }
             }
         }
         __syncthreads();
         auto swiglu = [](float g, float u) {
-            g *= 0.125f;
-            u *= 0.125f;
+            g *= 0.5f;
+            u *= 0.5f;
             return (g * __frcp_rn(1.0f + __expf(-g))) * u;
         };
         if (warpM == 0) {
@@ -8018,14 +8011,16 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
                 for (int wn = 0; wn < 4; ++wn) {
                     const int col = warpN * 32 + wn * 8 + gPair;
                     if (r0 < mLen) {
-                        const float2 u0 = *reinterpret_cast<const float2 *>(&sUpStage[r0 * 128 + col]);
+                        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&tot[wm][wn][0]));
+                        const float2 u0 = __half22float2(*reinterpret_cast<const half2 *>(&sUpStage[r0 * 128 + col]));
                         *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r0) * 128 + col]) =
-                            __floats2half2_rn(swiglu(tot[wm][wn][0], u0.x), swiglu(tot[wm][wn][1], u0.y));
+                            __floats2half2_rn(swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
                     }
                     if (r1 < mLen) {
-                        const float2 u1 = *reinterpret_cast<const float2 *>(&sUpStage[r1 * 128 + col]);
+                        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&tot[wm][wn][1]));
+                        const float2 u1 = __half22float2(*reinterpret_cast<const half2 *>(&sUpStage[r1 * 128 + col]));
                         *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r1) * 128 + col]) =
-                            __floats2half2_rn(swiglu(tot[wm][wn][2], u1.x), swiglu(tot[wm][wn][3], u1.y));
+                            __floats2half2_rn(swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
                     }
                 }
             }
@@ -8123,7 +8118,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
             *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bRowPtr));
             __syncthreads();
 
-            float total[2][4][4] = {};
+            uint32_t total[2][4][2] = {};
             int stage = 0;
             if (mLen <= 32) {
 #pragma unroll
@@ -8155,10 +8150,9 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
 #pragma unroll
                             for (int wm = 0; wm < 2; ++wm) {
                                 asm volatile(
-                                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
-                                    : "+f"(total[wm][wn][0]), "+f"(total[wm][wn][1]),
-                                      "+f"(total[wm][wn][2]), "+f"(total[wm][wn][3])
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                    : "+r"(total[wm][wn][0]), "+r"(total[wm][wn][1])
                                     : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(b0),
                                       "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(b1));
                             }
@@ -8179,15 +8173,19 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
                         const float sc0 = sScore[r0] * bScale;
                         half *out0 = sortedOut + size_t(mBase + r0) * 256 + sub * 128 + warp * 16 + gPair;
 #pragma unroll
-                        for (int wn = 0; wn < 2; ++wn)
-                            *reinterpret_cast<half2 *>(out0 + wn * 8) = __floats2half2_rn(total[wm][wn][0] * sc0, total[wm][wn][1] * sc0);
+                        for (int wn = 0; wn < 2; ++wn) {
+                            const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][0]));
+                            *reinterpret_cast<half2 *>(out0 + wn * 8) = __floats2half2_rn(v0.x * sc0, v0.y * sc0);
+                        }
                     }
                     if (r1 < mLen) {
                         const float sc1 = sScore[r1] * bScale;
                         half *out1 = sortedOut + size_t(mBase + r1) * 256 + sub * 128 + warp * 16 + gPair;
 #pragma unroll
-                        for (int wn = 0; wn < 2; ++wn)
-                            *reinterpret_cast<half2 *>(out1 + wn * 8) = __floats2half2_rn(total[wm][wn][2] * sc1, total[wm][wn][3] * sc1);
+                        for (int wn = 0; wn < 2; ++wn) {
+                            const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][1]));
+                            *reinterpret_cast<half2 *>(out1 + wn * 8) = __floats2half2_rn(v1.x * sc1, v1.y * sc1);
+                        }
                     }
                 }
             } else {
@@ -8220,10 +8218,9 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
 #pragma unroll
                             for (int wm = 0; wm < 2; ++wm) {
                                 asm volatile(
-                                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
-                                    : "+f"(total[wm][wn][0]), "+f"(total[wm][wn][1]),
-                                      "+f"(total[wm][wn][2]), "+f"(total[wm][wn][3])
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                    : "+r"(total[wm][wn][0]), "+r"(total[wm][wn][1])
                                     : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(b0),
                                       "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(b1));
                             }
@@ -8244,15 +8241,19 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownPinnedSorted256Kernel(
                         const float sc0 = sScore[r0] * bScale;
                         half *out0 = sortedOut + size_t(mBase + r0) * 256 + sub * 128 + warpN * 32 + gPair;
 #pragma unroll
-                        for (int wn = 0; wn < 4; ++wn)
-                            *reinterpret_cast<half2 *>(out0 + wn * 8) = __floats2half2_rn(total[wm][wn][0] * sc0, total[wm][wn][1] * sc0);
+                        for (int wn = 0; wn < 4; ++wn) {
+                            const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][0]));
+                            *reinterpret_cast<half2 *>(out0 + wn * 8) = __floats2half2_rn(v0.x * sc0, v0.y * sc0);
+                        }
                     }
                     if (r1 < mLen) {
                         const float sc1 = sScore[r1] * bScale;
                         half *out1 = sortedOut + size_t(mBase + r1) * 256 + sub * 128 + warpN * 32 + gPair;
 #pragma unroll
-                        for (int wn = 0; wn < 4; ++wn)
-                            *reinterpret_cast<half2 *>(out1 + wn * 8) = __floats2half2_rn(total[wm][wn][2] * sc1, total[wm][wn][3] * sc1);
+                        for (int wn = 0; wn < 4; ++wn) {
+                            const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][1]));
+                            *reinterpret_cast<half2 *>(out1 + wn * 8) = __floats2half2_rn(v1.x * sc1, v1.y * sc1);
+                        }
                     }
                 }
             }

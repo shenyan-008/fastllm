@@ -147,7 +147,9 @@ namespace fastllm {
                name.find(".input_mix_weight_down.weight") != std::string::npos ||
                name.find(".input_mix_weight_up.weight") != std::string::npos ||
                name.find(".shared_expert.gateup_proj.weight") != std::string::npos ||
-               name.find(".shared_expert.down_proj.weight") != std::string::npos;
+               name.find(".shared_expert.down_proj.weight") != std::string::npos ||
+               name.find(".ple.key_proj.weight") != std::string::npos ||
+               name.find(".ple.value_proj.weight") != std::string::npos;
     }
 
     static void Qwen4CopyTpReplica(const Data &source, Data &local, int device, bool directMem = false) {
@@ -813,8 +815,10 @@ namespace fastllm {
                 source.dataType != DataType::DATA_GGUF_FORMAT) {
                 const char *pinEmbEnv = std::getenv("FASTLLM_QWEN4_PINNED_EMBED");
                 const char *peerEnv = std::getenv("FASTLLM_QWEN4_NGRAM_PEER_DEVICE");
+                const bool defaultPinEmb = (count == 4 && FastllmCudaRuntimeArch() == 75) ||
+                    (peerEnv && peerEnv[0] != '\0');
                 const bool wantPinnedEmb = (pinEmbEnv && pinEmbEnv[0] == '1') ||
-                    ((!pinEmbEnv || pinEmbEnv[0] != '0') && peerEnv && peerEnv[0] != '\0');
+                    ((!pinEmbEnv || pinEmbEnv[0] != '0') && defaultPinEmb);
                 if (wantPinnedEmb) {
                     source.ToDevice(DataDevice::CPU);
                     void *dEmb = FastllmCudaQwen4PinSharedHostBuffer(source.cpuData, source.GetBytes());

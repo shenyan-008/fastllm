@@ -1,12 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <vector>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace fastllm {
 class CudaWorkspaceExhausted : public std::runtime_error {
@@ -41,7 +43,15 @@ private:
     size_t capacity;
     void *base = nullptr;
     std::function<void()> release;
-    std::vector<std::pair<void *, void *>> pending;
+    struct StreamFence {
+        bool isCurrentThread = false;
+        std::thread::id threadId{};
+        void *stream = nullptr;
+        void *event = nullptr;
+        uint64_t seq = 0;
+    };
+    std::vector<StreamFence> streamFences;
+    std::map<std::thread::id, std::vector<uint64_t>> waitedFenceSeq;
     void FreeLocked(void *pointer);
     mutable std::mutex mutex;
     std::map<size_t, size_t> available, allocated;

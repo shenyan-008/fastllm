@@ -582,13 +582,14 @@ bool TrySelectExperts(const Data &logits, int topK, bool normalize, float scale,
     FusedSoftmaxSelectExpert(logits, ids, scores, topK, normalize, scale, nullptr);
     return true;
 }
-static bool SupportsPleProjection(const Data &weight, int inputWidth) {
-    return weight.dataType == FLOAT16 && weight.dims.size() == 2 &&
+static bool SupportsPleProjection(const Data &weight, int inputWidth, bool allowFp8 = false) {
+    return (weight.dataType == FLOAT16 || (allowFp8 && weight.dataType == FP8_E4M3_BLOCK_128)) &&
+           weight.dims.size() == 2 &&
            weight.dims[1] == inputWidth && inputWidth > 512 && inputWidth != 640;
 }
 bool TryPleProjection(const Data &input, Data &weight, Data &out) {
     if (input.dataDevice != CUDA || input.dataType != FLOAT32 || input.dims.size() < 2 ||
-        input.dims[1] <= 1 || !SupportsPleProjection(weight, input.dims.back())) return false;
+        input.dims[1] <= 1 || !SupportsPleProjection(weight, input.dims.back(), false)) return false;
     CudaDeviceScope guard(input.dataDeviceIds);
     auto dims = input.dims;
     dims.back() = weight.dims.front();
@@ -604,7 +605,7 @@ bool TryBatchPle(Data &residual, const Data &key, const Data &value, const Data 
         kernel < 2 || dilation <= 0) return false;
     const int channels = residual.dims.back();
     if (residual.dataType != FLOAT32 || residual.dataDevice != CUDA ||
-        !SupportsPleProjection(key, embed) || !SupportsPleProjection(value, embed) ||
+        !SupportsPleProjection(key, embed, true) || !SupportsPleProjection(value, embed, true) ||
         conv.dataDevice != CUDA || conv.dataDeviceIds != residual.dataDeviceIds ||
         conv.dataType != FLOAT32 || !conv.cudaData || conv.Count(0) != size_t(channels)*kernel)
         return false;

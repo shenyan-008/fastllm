@@ -197,10 +197,11 @@ CudaWorkspace::~CudaWorkspace() {
         if (GetFastllmEnv().printProfile) std::fprintf(stderr,
             "[Fastllm] Borrowed workspace cuda:%d: peak %.2f MiB / %.2f MiB.\n",
             device, peakBytes / 1048576.0, capacity / 1048576.0);
-        for (auto &item : pending) {
-            FastllmCudaEventSynchronize(item.second);
-            FastllmCudaEventDestroy(item.second);
+        for (auto &fence : streamFences) {
+            if (fence.seq > 0 && fence.event) FastllmCudaEventSynchronize(fence.event);
+            if (fence.event) FastllmCudaEventDestroy(fence.event);
         }
+        streamFences.clear();
         release();
     } else {
         ForceDeviceSync();
@@ -222,24 +223,23 @@ void *CudaWorkspace::Allocate(size_t bytes) {
     if (bytes > std::numeric_limits<size_t>::max() - alignment + 1) return nullptr;
     bytes = std::max(alignment, (bytes + alignment - 1) / alignment * alignment);
     std::lock_guard<std::mutex> guard(mutex);
-    // Reuse across host/GPU worker streams with device-side dependencies;
-    // do not put a host synchronization on every temporary tensor release.
-    size_t pendingCount = 0;
-    for (auto item : pending) {
-        if (item.first) {
-            FreeLocked(item.first);
-            item.first = nullptr;
-        }
-        if (FastllmCudaEventComplete(item.second)) {
-            FastllmCudaEventDestroy(item.second);
-        } else {
-            // A later allocation may use a different stream and another slice
-            // of this released range. Keep the fence until it completes.
-            FastllmCudaCurrentThreadStreamWaitEvent(item.second);
-            pending[pendingCount++] = item;
+    // Reuse across host/GPU worker streams with O(streams) device-side fences;
+    // same-thread per-thread default stream is FIFO so no redundant self-waits
+    // or per-free event creation/query storms occur.
+    if (!streamFences.empty()) {
+        const std::thread::id callerTid = std::this_thread::get_id();
+        auto &waited = waitedFenceSeq[callerTid];
+        if (waited.size() < streamFences.size()) waited.resize(streamFences.size(), 0);
+        for (size_t i = 0; i < streamFences.size(); ++i) {
+            const auto &fence = streamFences[i];
+            if (fence.seq == 0) continue;
+            if (fence.isCurrentThread && fence.threadId == callerTid) continue;
+            if (waited[i] < fence.seq) {
+                FastllmCudaCurrentThreadStreamWaitEvent(fence.event);
+                waited[i] = fence.seq;
+            }
         }
     }
-    pending.resize(pendingCount);
     auto best = available.end();
     for (auto it = available.begin(); it != available.end(); ++it) {
         if (it->second >= bytes && (best == available.end() || it->second < best->second)) best = it;
@@ -260,11 +260,34 @@ void CudaWorkspace::Free(void *pointer) {
 }
 
 void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThread) {
-    void *event = FastllmCudaEventCreate();
-    if (currentThread) FastllmCudaEventRecordCurrentThread(event);
-    else FastllmCudaEventRecord(event, stream);
     std::lock_guard<std::mutex> guard(mutex);
-    pending.emplace_back(pointer, event);
+    FreeLocked(pointer);
+    const std::thread::id tid = currentThread ? std::this_thread::get_id() : std::thread::id{};
+    void *keyStream = currentThread ? nullptr : stream;
+    size_t idx = streamFences.size();
+    for (size_t i = 0; i < streamFences.size(); ++i) {
+        if (streamFences[i].isCurrentThread == currentThread &&
+            streamFences[i].threadId == tid &&
+            streamFences[i].stream == keyStream) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == streamFences.size()) {
+        const int previous = FastllmCudaGetDevice();
+        if (previous != device) FastllmCudaSetDevice(device);
+        StreamFence fence;
+        fence.isCurrentThread = currentThread;
+        fence.threadId = tid;
+        fence.stream = keyStream;
+        fence.event = FastllmCudaEventCreate();
+        if (previous != device) FastllmCudaSetDevice(previous);
+        streamFences.push_back(fence);
+    }
+    StreamFence &fence = streamFences[idx];
+    if (currentThread) FastllmCudaEventRecordCurrentThread(fence.event);
+    else FastllmCudaEventRecord(fence.event, stream);
+    ++fence.seq;
 }
 
 void CudaWorkspace::FreeLocked(void *pointer) {
