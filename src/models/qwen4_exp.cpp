@@ -545,6 +545,9 @@ namespace fastllm {
             }
             device = nextDevice;
             FastllmCudaSetDevice(device);
+            if (completion && completion->device != device) {
+                completion.reset();
+            }
             if (batch && rowCapacity < previousRows + rowCount) batch->Flush();
             EnsureCapacity(previousRows + rowCount, rowWidth);
             if (batch && mappedRaw && mappedPositions) {
@@ -1327,6 +1330,8 @@ namespace fastllm {
 
     struct Qwen4ExpModel::PinnedInputStaging {
         int device = -1;
+        int readyDevice = -1;
+        int rawConsumedDevice = -1;
         Data storage;
         void *host = nullptr;
         void *ready = nullptr;
@@ -1338,12 +1343,41 @@ namespace fastllm {
         const Data *pleScale = nullptr;
 
 #ifdef USE_CUDA
+        void EnsureReadyEventOnDevice(int targetDev) {
+            if (ready && readyDevice != targetDev) {
+                const int prev = FastllmCudaGetDevice();
+                if (readyDevice >= 0) FastllmCudaSetDevice(readyDevice);
+                FastllmCudaEventSynchronize(ready);
+                FastllmCudaEventDestroy(ready);
+                ready = nullptr;
+                readyDevice = -1;
+                if (prev >= 0) FastllmCudaSetDevice(prev);
+            }
+            if (!ready) {
+                const int prev = FastllmCudaGetDevice();
+                if (targetDev >= 0 && prev != targetDev) FastllmCudaSetDevice(targetDev);
+                ready = FastllmCudaEventCreate();
+                readyDevice = FastllmCudaGetDevice();
+                if (prev >= 0 && prev != readyDevice) FastllmCudaSetDevice(prev);
+            }
+        }
         void ReserveHost(size_t bytes) {
             // This storage can be reused after request migration or rollback,
             // so protect the host buffer explicitly instead of relying on a
             // particular caller's stream synchronization.
-            if (ready) FastllmCudaEventSynchronize(ready);
-            else ready = FastllmCudaEventCreate();
+            const int targetDev = (device >= 0) ? device : FastllmCudaGetDevice();
+            if (ready) {
+                const int prev = FastllmCudaGetDevice();
+                if (readyDevice >= 0 && readyDevice != prev) FastllmCudaSetDevice(readyDevice);
+                FastllmCudaEventSynchronize(ready);
+                if (readyDevice != targetDev) {
+                    FastllmCudaEventDestroy(ready);
+                    ready = nullptr;
+                    readyDevice = -1;
+                }
+                if (prev >= 0 && FastllmCudaGetDevice() != prev) FastllmCudaSetDevice(prev);
+            }
+            EnsureReadyEventOnDevice(targetDev);
             if (hostBytes < bytes) {
                 if (host) FastllmCudaHostFree(host);
                 host = FastllmCudaHostMalloc(bytes);
@@ -1357,6 +1391,8 @@ namespace fastllm {
             Submit(destination, bytes);
         }
         void Submit(Data &destination, size_t bytes) {
+            const int curDev = FastllmCudaGetDevice();
+            EnsureReadyEventOnDevice(curDev);
             AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                 destination.cudaData, host, bytes), "Qwen4 input staging copy failed.");
             FastllmCudaEventRecordCurrentThread(ready);
@@ -1365,10 +1401,23 @@ namespace fastllm {
             // A cold or growing buffer is acquired on the compute stream. Upload
             // there once. Subsequent transfers can reuse it on the copy stream as
             // soon as the previous lookup kernel has finished reading it.
+            FastllmCudaSetDevice(device);
             const bool reuseRaw = overlapUpload && rawConsumed && this->device == device &&
-                                  storage.expansionBytes >= bytes;
-            if (overlapUpload && !reuseRaw && rawConsumed) FastllmCudaEventSynchronize(rawConsumed);
+                                  rawConsumedDevice == device && storage.expansionBytes >= bytes;
+            if (overlapUpload && !reuseRaw && rawConsumed) {
+                if (rawConsumedDevice >= 0 && rawConsumedDevice != device) {
+                    FastllmCudaSetDevice(rawConsumedDevice);
+                    FastllmCudaEventSynchronize(rawConsumed);
+                    FastllmCudaEventDestroy(rawConsumed);
+                    rawConsumed = nullptr;
+                    rawConsumedDevice = -1;
+                    FastllmCudaSetDevice(device);
+                } else {
+                    FastllmCudaEventSynchronize(rawConsumed);
+                }
+            }
             this->device = device;
+            EnsureReadyEventOnDevice(device);
             if (!Qwen4PrepareDecodeGraphWorkspace(storage, INT8, {int(bytes)}, device)) return false;
             if (reuseRaw) {
                 if (!uploadStream) uploadStream = FastllmCudaStreamCreate();
@@ -1385,7 +1434,10 @@ namespace fastllm {
             AssertInFastLLM(FastllmCudaDecodeFp8Lookup(static_cast<uint8_t*>(storage.cudaData),
                 static_cast<float*>(destination.cudaData), int(bytes), table), "Qwen PLE lookup failed");
             if (overlapUpload) {
-                if (!rawConsumed) rawConsumed = FastllmCudaEventCreate();
+                if (!rawConsumed) {
+                    rawConsumed = FastllmCudaEventCreate();
+                    rawConsumedDevice = device;
+                }
                 FastllmCudaEventRecordCurrentThread(rawConsumed);
             }
             return true;
@@ -1395,13 +1447,19 @@ namespace fastllm {
         ~PinnedInputStaging() {
 #ifdef USE_CUDA
             const int previousDevice = FastllmCudaGetDevice();
-            if (device >= 0) FastllmCudaSetDevice(device);
             if (rawConsumed) {
+                if (rawConsumedDevice >= 0) FastllmCudaSetDevice(rawConsumedDevice);
+                else if (device >= 0) FastllmCudaSetDevice(device);
                 FastllmCudaEventSynchronize(rawConsumed);
                 FastllmCudaEventDestroy(rawConsumed);
             }
-            if (uploadStream) FastllmCudaStreamDestroy(uploadStream);
+            if (uploadStream) {
+                if (device >= 0) FastllmCudaSetDevice(device);
+                FastllmCudaStreamDestroy(uploadStream);
+            }
             if (ready) {
+                if (readyDevice >= 0) FastllmCudaSetDevice(readyDevice);
+                else if (device >= 0) FastllmCudaSetDevice(device);
                 FastllmCudaEventSynchronize(ready);
                 FastllmCudaEventDestroy(ready);
             }
@@ -7054,6 +7112,7 @@ namespace fastllm {
                 !Qwen4PrepareDecodeGraphWorkspace(attention.positionIds, FLOAT32, {1, sequence}, device)) return false;
             // The pinned buffer outlives async uploads and is reused only after
             // its producer event, including a subsequent scheduler worker.
+            FastllmCudaSetDevice(device);
             if (full.inputCopied) FastllmCudaEventSynchronize(full.inputCopied);
             const size_t controlCount = (size_t)sequence * 2 + 1;
             if (full.pinnedCapacity < controlCount) {
@@ -10660,26 +10719,21 @@ namespace fastllm {
                     for (int s = 0; s < numSubs; ++s) {
                         const int sl = s & 1;
                         if (needRs) FastllmCudaQwen4Tp4P2PArWaitTile(rank, sl);
-                        if (needRs && s == 0 && s + 1 < numSubs) {
+                        if (needRs && s + 1 < numSubs) {
+                            if (s >= 1) barrierFn(barrierCtx);
                             AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                                rank, devs, block.cudaData, spHcRows, subRows, subRows, width, 1,
-                                barrierFn, barrierCtx), "Qwen4 SP-HC RS sub1 failed.");
+                                rank, devs, block.cudaData, spHcRows, (s + 1) * subRows, subRows, width, (s + 1) & 1,
+                                barrierFn, barrierCtx), "Qwen4 SP-HC RS next failed.");
                         }
                         runSubHc(s * subRows, subRows);
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                            rank, devs, mixedOut.cudaData, spHcRows, s * subRows, subRows, width, sl,
+                            needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG begin failed.");
                         if (s > 0) {
                             AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
                                 rank, devs, mixedOut.cudaData, spHcRows, (s - 1) * subRows, subRows, width, (s - 1) & 1, useInt8Ag),
                                 "Qwen4 SP-HC AG finish failed.");
-                            if (needRs && s + 1 < numSubs) {
-                                barrierFn(barrierCtx);
-                                AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                                    rank, devs, block.cudaData, spHcRows, (s + 1) * subRows, subRows, width, (s + 1) & 1,
-                                    barrierFn, barrierCtx), "Qwen4 SP-HC RS next failed.");
-                            }
                         }
-                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
-                            rank, devs, mixedOut.cudaData, spHcRows, s * subRows, subRows, width, sl,
-                            needRs, useInt8Ag, barrierFn, barrierCtx), "Qwen4 SP-HC AG begin failed.");
                     }
                     AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherFinish(
                         rank, devs, mixedOut.cudaData, spHcRows, (numSubs - 1) * subRows, subRows, width, (numSubs - 1) & 1, useInt8Ag),

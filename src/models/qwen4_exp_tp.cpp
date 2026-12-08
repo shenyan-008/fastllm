@@ -37,13 +37,23 @@ namespace fastllm {
                                                     std::unique_ptr<RequestCache> &cache) {
         if (!cache)
             return;
+#ifdef USE_CUDA
+        const int prevDevice = FastllmCudaGetDevice();
+#endif
         for (size_t r = 0; r < ranks.size(); ++r) {
+#ifdef USE_CUDA
+            if (r < devices.size()) FastllmCudaSetDevice(devices[r]);
+#endif
             const Data *localKey =
                 r == 0 && !cache->ownsRankZero ? key : &cache->ranks[r].front().first;
             ranks[r]->InvalidateServingBatchGraphs(localKey);
             ranks[r]->decodeCudaGraphStates.erase(localKey);
             ranks[r]->requestStates.erase(localKey);
+            if (r < cache->ranks.size()) cache->ranks[r].clear();
         }
+#ifdef USE_CUDA
+        if (prevDevice >= 0) FastllmCudaSetDevice(prevDevice);
+#endif
         cache.reset();
         if (caches.empty()) {
             for (auto &rankModel : ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
@@ -145,6 +155,7 @@ namespace fastllm {
                name.find("self_attn.k_proj.weight") != std::string::npos ||
                name.find("self_attn.v_proj.weight") != std::string::npos ||
                name.find("self_attn.o_proj.weight") != std::string::npos ||
+               name.find("self_attn.indexer.index_qk_proj.weight") != std::string::npos ||
                name.find(".input_mix_weight_down.weight") != std::string::npos ||
                name.find(".input_mix_weight_up.weight") != std::string::npos ||
                name.find(".shared_expert.gateup_proj.weight") != std::string::npos ||

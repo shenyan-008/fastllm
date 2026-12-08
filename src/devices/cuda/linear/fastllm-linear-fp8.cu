@@ -1798,7 +1798,8 @@ static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(fastllm::Data &weight, 
 
 bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
 #if !defined(USE_ROCM)
-    if (FastllmCudaRuntimeArch() == 75 && n >= 1 && n <= 4 && (m & 127) == 0) {
+    if (FastllmCudaRuntimeArch() == 75 && (m & 127) == 0 &&
+        (n >= 1 && (n <= 8 || (FastllmCudaGraphIsCapturingFast() && n <= 64)))) {
         const float *cudaBiasPtr = nullptr;
         if (bias.dims.size() > 0) {
             FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
@@ -1809,11 +1810,16 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
         if ((reinterpret_cast<uintptr_t>(cudaInput) & 15u) == 0u) {
             const int perRow = m + (m >> 7) * (int)sizeof(float);
             const int grid8 = (k + 7) >> 3;
-            switch (n) {
-                case 1: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<1><<<grid8, 128, 0, cudaStreamPerThread>>>(cudaInput, (const uint8_t *)weight.cudaData, cudaOutput, cudaBiasPtr, m, k, perRow); break;
-                case 2: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<2><<<grid8, 128, 0, cudaStreamPerThread>>>(cudaInput, (const uint8_t *)weight.cudaData, cudaOutput, cudaBiasPtr, m, k, perRow); break;
-                case 3: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<3><<<grid8, 128, 0, cudaStreamPerThread>>>(cudaInput, (const uint8_t *)weight.cudaData, cudaOutput, cudaBiasPtr, m, k, perRow); break;
-                case 4: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<4><<<grid8, 128, 0, cudaStreamPerThread>>>(cudaInput, (const uint8_t *)weight.cudaData, cudaOutput, cudaBiasPtr, m, k, perRow); break;
+            for (int off = 0; off < n; off += 4) {
+                const int chunk = std::min(4, n - off);
+                const float *inP = cudaInput + (size_t)off * m;
+                float *outP = cudaOutput + (size_t)off * k;
+                switch (chunk) {
+                    case 1: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<1><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 2: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<2><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 3: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<3><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 4: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<4><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                }
             }
             FastllmCudaFinishInput(input, cudaInput);
             FastllmCudaFinishOutput(output, cudaOutput);
@@ -2256,7 +2262,7 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
         return true;
     }
 
-    if (n >= 16) {
+    if (n >= 16 && !FastllmCudaGraphIsCapturingFast()) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
         half *cudaFp16Input, *cudaFp16Output;
 
@@ -3806,7 +3812,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
         return true;
     }
 
-    if (n >= 32) {
+    if (n >= 32 && !FastllmCudaGraphIsCapturingFast()) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
 
         size_t wsBytes = 0;
@@ -3915,7 +3921,7 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
 
     size_t perRow = m + ((m - 1) / 128 + 1) * sizeof(float);
 
-    if (n >= 32) {
+    if (n >= 32 && !FastllmCudaGraphIsCapturingFast()) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
 
         size_t wsBytes = 0;
@@ -4301,7 +4307,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128(const fastllm::Data &input, fastll
 
     size_t perRow = m + ((m - 1) / 128 + 1) * sizeof(float);
 
-    if (n >= 32) {
+    if (n >= 32 && !FastllmCudaGraphIsCapturingFast()) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
 
         size_t wsBytes = 0;
@@ -4369,7 +4375,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128ToFloat(
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
     const size_t perRow =
         m + ((m - 1) / 128 + 1) * sizeof(float);
-    if (n >= 32) {
+    if (n >= 32 && !FastllmCudaGraphIsCapturingFast()) {
         // The warp kernel below is tuned for GEMV-sized batches.  NUMA hybrid
         // prefill deliberately keeps FP32 projection outputs for accuracy, so
         // use the same dequantize-plus-GEMM strategy as the BF16-output path

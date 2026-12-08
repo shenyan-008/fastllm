@@ -475,8 +475,14 @@ struct CustomArPush16BFlag4 {
     alignas(128) uint32_t arrive[3][4][4];
     alignas(128) uint32_t step[4];
 };
+struct CustomArCombineFlag4 {
+    alignas(128) uint32_t arrive[3][4][4];
+    alignas(128) uint32_t localReady[3][4];
+    alignas(128) uint32_t step[4][4];
+};
 struct CustomArPush16BPtrs4 { char *buf[4]; };
 struct CustomArPush16BFlagPtrs4 { CustomArPush16BFlag4 *flag[4]; };
+struct CustomArCombineFlagPtrs4 { CustomArCombineFlag4 *flag[4]; };
 constexpr size_t kCustomArPush16BSlotBytes = 16384 + 128;
 constexpr size_t kCustomArPush16BFrameBytes = kCustomArPush16BSlotBytes * 4;
 
@@ -599,8 +605,9 @@ void FastllmCustomPush16BFp16Kernel4(
     }
 }
 
-// M12A: Fused 4-GPU FP16 Push16B AllReduce + 4-Group HyperCombine + RMSNorm (kills 79 launches + 79 HBM round-trips!).
-// Supports rows=1..4 (grid=rows, block=256), groupChannels=2048, groups=4, optional FP16 normalizedHalf, optional TP4 HC sharding.
+// M12A-v2: 4-CTA parallel HC-group Push16B FP16 AllReduce + HyperCombine + RMSNorm (STACK:0 LOCAL:0).
+// Grid: dim3(4, rows), block: 256. CTA (0, row) pushes & syncs across 4 GPUs, signals localReady[frame][row],
+// then all 4 CTAs (g=0..3) compute their HC group in parallel on 4 SMs!
 __global__ __launch_bounds__(256, 2)
 void FastllmCustomPush16BFp16CombineRmsNormKernel4(
         const half * __restrict__ blockIn,
@@ -611,37 +618,63 @@ void FastllmCustomPush16BFp16CombineRmsNormKernel4(
         float * __restrict__ normalizedOut,
         half * __restrict__ normalizedHalfOut,
         float eps, int shardRank,
-        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
-        CustomArPush16BFlag4 * __restrict__ selfFlag,
-        int rank, CustomArPush16BPtrs4 peers) {
+        char * __restrict__ localBuf,
+        char * __restrict__ peerA, char * __restrict__ peerB, char * __restrict__ peerC,
+        CustomArCombineFlag4 * __restrict__ flagA,
+        CustomArCombineFlag4 * __restrict__ flagB,
+        CustomArCombineFlag4 * __restrict__ flagC,
+        CustomArCombineFlag4 * __restrict__ selfFlag,
+        int rank) {
     __shared__ uint32_t sStep;
     __shared__ float sWarp[8];
-    const int row = blockIdx.x;
+    const int g = blockIdx.x;
+    const int row = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     if (tid == 0) {
-        sStep = selfFlag->step[row] + 1;
-        selfFlag->step[row] = sStep;
+        sStep = selfFlag->step[row][g] + 1;
+        selfFlag->step[row][g] = sStep;
     }
     __syncthreads();
     const uint32_t tag = sStep;
     const int frame = int(tag % 3);
     const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
     const int idx = row * 256 + tid;
-    const uint4 myVal = reinterpret_cast<const uint4 *>(blockIn)[idx];
-    {
+    uint4 myVal;
+    if (g == 0) {
+        myVal = reinterpret_cast<const uint4 *>(blockIn)[idx];
         const size_t off = base + size_t(rank) * kCustomArPush16BSlotBytes + size_t(idx) * 16;
-        *reinterpret_cast<uint4 *>(peers.buf[(rank + 1) & 3] + off) = myVal;
-        *reinterpret_cast<uint4 *>(peers.buf[(rank + 2) & 3] + off) = myVal;
-        *reinterpret_cast<uint4 *>(peers.buf[(rank + 3) & 3] + off) = myVal;
+        *reinterpret_cast<uint4 *>(peerA + off) = myVal;
+        *reinterpret_cast<uint4 *>(peerB + off) = myVal;
+        *reinterpret_cast<uint4 *>(peerC + off) = myVal;
+        __syncthreads();
+        if (tid == 0) {
+            CustomArStoreRelease(&flagA->arrive[frame][row][rank], tag);
+            while (CustomArLoadAcquire(&selfFlag->arrive[frame][row][(rank + 1) & 3]) != tag) {}
+        } else if (tid == 1) {
+            CustomArStoreRelease(&flagB->arrive[frame][row][rank], tag);
+            while (CustomArLoadAcquire(&selfFlag->arrive[frame][row][(rank + 2) & 3]) != tag) {}
+        } else if (tid == 2) {
+            CustomArStoreRelease(&flagC->arrive[frame][row][rank], tag);
+            while (CustomArLoadAcquire(&selfFlag->arrive[frame][row][(rank + 3) & 3]) != tag) {}
+        }
+        __syncthreads();
+        if (tid == 0) {
+            asm volatile("st.release.gpu.global.u32 [%0], %1;\n"
+                         :: "l"(&selfFlag->localReady[frame][row]), "r"(tag) : "memory");
+        }
+    } else {
+        if (tid == 0) {
+            uint32_t cur = 0;
+            do {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n"
+                             : "=r"(cur) : "l"(&selfFlag->localReady[frame][row]) : "memory");
+            } while (cur != tag);
+        }
+        __syncthreads();
+        myVal = reinterpret_cast<const uint4 *>(blockIn)[idx];
     }
-    __syncthreads();
-    if (tid < 4 && tid != rank) {
-        CustomArStoreRelease(&allFlags.flag[tid]->arrive[frame][row][rank], tag);
-        while (CustomArLoadAcquire(&selfFlag->arrive[frame][row][tid]) != tag) {}
-    }
-    __syncthreads();
 
     const uint4 v0 = (rank == 0) ? myVal : __ldcg(reinterpret_cast<const uint4 *>(localBuf + base + 0 * kCustomArPush16BSlotBytes) + idx);
     const uint4 v1 = (rank == 1) ? myVal : __ldcg(reinterpret_cast<const uint4 *>(localBuf + base + 1 * kCustomArPush16BSlotBytes) + idx);
@@ -662,54 +695,50 @@ void FastllmCustomPush16BFp16CombineRmsNormKernel4(
     const int colOff = tid * 8;
     const bool inShard = (shardRank < 0) || (tid >= shardRank * 64 && tid < (shardRank + 1) * 64);
     const int shardLocalCol = (shardRank >= 0) ? ((tid - shardRank * 64) * 8) : colOff;
+    const float inj = __ldg(injection + size_t(row) * 4 + g);
+    const size_t gOff = size_t(row) * 8192 + size_t(g) * 2048 + colOff;
+    const size_t wOff = size_t(g) * 2048 + colOff;
+    const float4 hi0 = *reinterpret_cast<const float4 *>(hyperInput + gOff);
+    const float4 hi1 = *reinterpret_cast<const float4 *>(hyperInput + gOff + 4);
+    const float4 r0 = make_float4(fmaf(rp0.x, inj, hi0.x), fmaf(rp0.y, inj, hi0.y),
+                                  fmaf(rp1.x, inj, hi0.z), fmaf(rp1.y, inj, hi0.w));
+    const float4 r1 = make_float4(fmaf(rp2.x, inj, hi1.x), fmaf(rp2.y, inj, hi1.y),
+                                  fmaf(rp3.x, inj, hi1.z), fmaf(rp3.y, inj, hi1.w));
+    *reinterpret_cast<float4 *>(residualOut + gOff) = r0;
+    *reinterpret_cast<float4 *>(residualOut + gOff + 4) = r1;
+    float sq = r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w +
+               r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const float inj = __ldg(injection + size_t(row) * 4 + g);
-        const size_t gOff = size_t(row) * 8192 + size_t(g) * 2048 + colOff;
-        const size_t wOff = size_t(g) * 2048 + colOff;
-        const float4 hi0 = *reinterpret_cast<const float4 *>(hyperInput + gOff);
-        const float4 hi1 = *reinterpret_cast<const float4 *>(hyperInput + gOff + 4);
-        const float4 r0 = make_float4(fmaf(rp0.x, inj, hi0.x), fmaf(rp0.y, inj, hi0.y),
-                                      fmaf(rp1.x, inj, hi0.z), fmaf(rp1.y, inj, hi0.w));
-        const float4 r1 = make_float4(fmaf(rp2.x, inj, hi1.x), fmaf(rp2.y, inj, hi1.y),
-                                      fmaf(rp3.x, inj, hi1.z), fmaf(rp3.y, inj, hi1.w));
-        *reinterpret_cast<float4 *>(residualOut + gOff) = r0;
-        *reinterpret_cast<float4 *>(residualOut + gOff + 4) = r1;
-        float sq = r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w +
-                   r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
-        if (lane == 0) sWarp[warp] = sq;
-        __syncthreads();
-        const float totSq = (sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3]) +
-                            (sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]);
-        const float invRms = rsqrtf(totSq * (1.0f / 2048.0f) + eps);
-        if (inShard) {
-            const float4 w0 = __ldg(reinterpret_cast<const float4 *>(normWeight + wOff));
-            const float4 w1 = __ldg(reinterpret_cast<const float4 *>(normWeight + wOff + 4));
-            const float4 n0 = make_float4(r0.x * invRms * w0.x, r0.y * invRms * w0.y,
-                                          r0.z * invRms * w0.z, r0.w * invRms * w0.w);
-            const float4 n1 = make_float4(r1.x * invRms * w1.x, r1.y * invRms * w1.y,
-                                          r1.z * invRms * w1.z, r1.w * invRms * w1.w);
-            const size_t nOff = (shardRank < 0)
-                ? gOff
-                : (size_t(row) * 2048 + size_t(g) * 512 + shardLocalCol);
-            *reinterpret_cast<float4 *>(normalizedOut + nOff) = n0;
-            *reinterpret_cast<float4 *>(normalizedOut + nOff + 4) = n1;
-            if (normalizedHalfOut && shardRank < 0) {
-                const half2 q0 = __floats2half2_rn(n0.x, n0.y);
-                const half2 q1 = __floats2half2_rn(n0.z, n0.w);
-                const half2 q2 = __floats2half2_rn(n1.x, n1.y);
-                const half2 q3 = __floats2half2_rn(n1.z, n1.w);
-                const uint4 hp = make_uint4(
-                    *reinterpret_cast<const uint32_t *>(&q0),
-                    *reinterpret_cast<const uint32_t *>(&q1),
-                    *reinterpret_cast<const uint32_t *>(&q2),
-                    *reinterpret_cast<const uint32_t *>(&q3));
-                *reinterpret_cast<uint4 *>(normalizedHalfOut + gOff) = hp;
-            }
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
+    if (lane == 0) sWarp[warp] = sq;
+    __syncthreads();
+    const float totSq = (sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3]) +
+                        (sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]);
+    const float invRms = rsqrtf(totSq * (1.0f / 2048.0f) + eps);
+    if (inShard) {
+        const float4 w0 = __ldg(reinterpret_cast<const float4 *>(normWeight + wOff));
+        const float4 w1 = __ldg(reinterpret_cast<const float4 *>(normWeight + wOff + 4));
+        const float4 n0 = make_float4(r0.x * invRms * w0.x, r0.y * invRms * w0.y,
+                                      r0.z * invRms * w0.z, r0.w * invRms * w0.w);
+        const float4 n1 = make_float4(r1.x * invRms * w1.x, r1.y * invRms * w1.y,
+                                      r1.z * invRms * w1.z, r1.w * invRms * w1.w);
+        const size_t nOff = (shardRank < 0)
+            ? gOff
+            : (size_t(row) * 2048 + size_t(g) * 512 + shardLocalCol);
+        *reinterpret_cast<float4 *>(normalizedOut + nOff) = n0;
+        *reinterpret_cast<float4 *>(normalizedOut + nOff + 4) = n1;
+        if (normalizedHalfOut && shardRank < 0) {
+            const half2 q0 = __floats2half2_rn(n0.x, n0.y);
+            const half2 q1 = __floats2half2_rn(n0.z, n0.w);
+            const half2 q2 = __floats2half2_rn(n1.x, n1.y);
+            const half2 q3 = __floats2half2_rn(n1.z, n1.w);
+            const uint4 hp = make_uint4(
+                *reinterpret_cast<const uint32_t *>(&q0),
+                *reinterpret_cast<const uint32_t *>(&q1),
+                *reinterpret_cast<const uint32_t *>(&q2),
+                *reinterpret_cast<const uint32_t *>(&q3));
+            *reinterpret_cast<uint4 *>(normalizedHalfOut + gOff) = hp;
         }
-        if (g < 3) __syncthreads();
     }
 }
 
@@ -2015,6 +2044,9 @@ struct CustomArState {
     CustomArPush16BPtrs4 push16BPtrs{};
     CustomArPush16BFlagPtrs4 push16BFlags{};
     bool push16BReady = false;
+    CustomArPush16BPtrs4 combinePushPtrs{};
+    CustomArCombineFlagPtrs4 combinePushFlags{};
+    bool combinePushReady = false;
     CustomArPush16BPtrs4 hcPushPtrs{};
     CustomArPush16BFlagPtrs4 hcPushFlags{};
     bool hcPushReady = false;
@@ -2101,6 +2133,8 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
         if (rank < 4) {
             collect(rank, state.push16BPtrs.buf[rank]);
             collect(rank, state.push16BFlags.flag[rank]);
+            collect(rank, state.combinePushPtrs.buf[rank]);
+            collect(rank, state.combinePushFlags.flag[rank]);
             collect(rank, state.hcPushPtrs.buf[rank]);
             collect(rank, state.hcPushFlags.flag[rank]);
             collect(rank, state.bcastPtrs.buf[rank]);
@@ -2110,6 +2144,9 @@ std::vector<CustomArAllocation> DetachCustomArAllocationsLocked(
     state.push16BPtrs = CustomArPush16BPtrs4{};
     state.push16BFlags = CustomArPush16BFlagPtrs4{};
     state.push16BReady = false;
+    state.combinePushPtrs = CustomArPush16BPtrs4{};
+    state.combinePushFlags = CustomArCombineFlagPtrs4{};
+    state.combinePushReady = false;
     state.hcPushPtrs = CustomArPush16BPtrs4{};
     state.hcPushFlags = CustomArPush16BFlagPtrs4{};
     state.hcPushReady = false;
@@ -4508,6 +4545,32 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
                 if (state.push16BFlags.flag[rank]) { FastllmCudaFree(state.push16BFlags.flag[rank]); state.push16BFlags.flag[rank] = nullptr; }
             }
         }
+        bool cbOk = true;
+        for (int rank = 0; rank < 4 && cbOk; ++rank) {
+            FastllmCudaSetDevice(devices[rank]);
+            void *b = FastllmCudaMalloc(p16BufBytes);
+            void *f = FastllmCudaMalloc(sizeof(CustomArCombineFlag4));
+            if (!b || !f ||
+                cudaMemset(b, 0, p16BufBytes) != cudaSuccess ||
+                cudaMemset(f, 0, sizeof(CustomArCombineFlag4)) != cudaSuccess) {
+                cudaGetLastError();
+                if (b) FastllmCudaFree(b);
+                if (f) FastllmCudaFree(f);
+                cbOk = false;
+                break;
+            }
+            state.combinePushPtrs.buf[rank] = static_cast<char *>(b);
+            state.combinePushFlags.flag[rank] = static_cast<CustomArCombineFlag4 *>(f);
+        }
+        if (cbOk) {
+            state.combinePushReady = true;
+        } else {
+            for (int rank = 0; rank < 4; ++rank) {
+                FastllmCudaSetDevice(devices[rank]);
+                if (state.combinePushPtrs.buf[rank]) { FastllmCudaFree(state.combinePushPtrs.buf[rank]); state.combinePushPtrs.buf[rank] = nullptr; }
+                if (state.combinePushFlags.flag[rank]) { FastllmCudaFree(state.combinePushFlags.flag[rank]); state.combinePushFlags.flag[rank] = nullptr; }
+            }
+        }
         bool hcOk = true;
         for (int rank = 0; rank < 4 && hcOk; ++rank) {
             FastllmCudaSetDevice(devices[rank]);
@@ -4733,12 +4796,12 @@ bool FastllmCudaCustomPush16BReady4(int deviceId) {
         return !(e && e[0] == '1');
     }();
     static const bool allowFuse = []() {
-        const char *e = std::getenv("FASTLLM_DISABLE_FUSED_PUSH16B_NORM");
-        return !(e && e[0] == '1');
+        const char *e = std::getenv("FASTLLM_ENABLE_FUSED_PUSH16B_NORM");
+        return (e && e[0] == '1');
     }();
     if (!allowPush16B || !allowFuse) return false;
     CustomArState &state = GetCustomArState();
-    if (!state.initialized || !state.push16BReady || state.devices.size() != 4) return false;
+    if (!state.initialized || !state.combinePushReady || state.devices.size() != 4) return false;
     for (int i = 0; i < 4; ++i) {
         if (state.devices[i] == deviceId) return true;
     }
@@ -4760,13 +4823,16 @@ bool FastllmCudaCustomPush16BCombineRmsNorm4(
         return false;
     }
     CustomArState &state = GetCustomArState();
-    if (!state.initialized || !state.push16BReady || state.devices.size() != 4) return false;
+    if (!state.initialized || !state.combinePushReady || state.devices.size() != 4) return false;
     int rank = -1;
     for (int i = 0; i < 4; ++i) {
         if (state.devices[i] == deviceId) { rank = i; break; }
     }
     if (rank < 0) return false;
-    FastllmCustomPush16BFp16CombineRmsNormKernel4<<<rows, 256, 0, cudaStreamPerThread>>>(
+    const int rA = (rank + 1) & 3;
+    const int rB = (rank + 2) & 3;
+    const int rC = (rank + 3) & 3;
+    FastllmCustomPush16BFp16CombineRmsNormKernel4<<<dim3(4, rows), 256, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const half *>(blockIn),
         reinterpret_cast<const float *>(hyperInput),
         reinterpret_cast<const float *>(injection),
@@ -4775,10 +4841,15 @@ bool FastllmCudaCustomPush16BCombineRmsNorm4(
         reinterpret_cast<float *>(normalizedOut),
         reinterpret_cast<half *>(normalizedHalfOut),
         eps, shardRank,
-        state.push16BPtrs.buf[rank],
-        state.push16BFlags,
-        state.push16BFlags.flag[rank],
-        rank, state.push16BPtrs);
+        state.combinePushPtrs.buf[rank],
+        state.combinePushPtrs.buf[rA],
+        state.combinePushPtrs.buf[rB],
+        state.combinePushPtrs.buf[rC],
+        state.combinePushFlags.flag[rA],
+        state.combinePushFlags.flag[rB],
+        state.combinePushFlags.flag[rC],
+        state.combinePushFlags.flag[rank],
+        rank);
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

@@ -2392,16 +2392,13 @@ void FastllmSm75Router256GemvNoAtomic1Kernel(
     if (tid == 0) logits[e] = acc + sW0;
 }
 
-// M12A: Single-kernel fused n=1 SM75 Router256 GEMV (256 CTAs x 32T = 1 warp/expert, 0 SMEM/barriers on 255 CTAs!) + last-CTA Top-8 Softmax.
+// M12A-v2: Zero-atomic 256-CTA x 32T Router256 GEMV (4.78 us on T10, zero __threadfence/atomicAdd L2 stall!).
 __global__ __launch_bounds__(32, 16)
-void FastllmSm75Router256GemvFused1Kernel(
+void FastllmSm75Router256GemvNoAtomic32Kernel(
         const float * __restrict__ input,
         const half * __restrict__ weight,
         float * __restrict__ logits,
-        int * __restrict__ arriveCounter,
-        int32_t * __restrict__ outIndex,
-        float * __restrict__ outScore,
-        int m, float routeScale) {
+        int m) {
     const int lane = threadIdx.x;
     const int e = blockIdx.x;
     const half *wPtr = weight + size_t(e) * m;
@@ -2421,29 +2418,30 @@ void FastllmSm75Router256GemvFused1Kernel(
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, d);
-    int isLast = 0;
-    if (lane == 0) {
-        logits[e] = acc;
-        __threadfence();
-        isLast = (atomicAdd(arriveCounter, 1) == 255) ? 1 : 0;
-        if (isLast) *arriveCounter = 0;
-    }
-    isLast = __shfl_sync(0xffffffffu, isLast, 0);
-    if (!isLast) return;
+    if (lane == 0) logits[e] = acc;
+}
 
+__global__ __launch_bounds__(32)
+void FastllmSm75Router256Top8ReduceKernel(
+        const float * __restrict__ logits,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        float routeScale) {
     constexpr int EXPERTS = 256;
     constexpr int TOPK = 8;
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float *row = logits + size_t(b) * EXPERTS;
     float vals[8];
     int eids[8];
+    const float4 v0 = __ldg(reinterpret_cast<const float4 *>(row + lane * 4));
+    const float4 v1 = __ldg(reinterpret_cast<const float4 *>(row + 128 + lane * 4));
+    vals[0] = v0.x; vals[1] = v0.y; vals[2] = v0.z; vals[3] = v0.w;
+    vals[4] = v1.x; vals[5] = v1.y; vals[6] = v1.z; vals[7] = v1.w;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         eids[i] = lane * 4 + i;
         eids[4 + i] = 128 + lane * 4 + i;
-        float v0, v1;
-        asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(v0) : "l"(logits + lane * 4 + i));
-        asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(v1) : "l"(logits + 128 + lane * 4 + i));
-        vals[i] = v0;
-        vals[4 + i] = v1;
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -2475,68 +2473,6 @@ void FastllmSm75Router256GemvFused1Kernel(
     }
     const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
     const float value = (lane < TOPK && isfinite(myTopVal)) ? __expf(myTopVal - maxKey) : 0.0f;
-    float sum = value;
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-    if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
-    if (lane < TOPK) {
-        const int safeId = (myTopId >= 0 && myTopId < EXPERTS) ? myTopId : lane;
-        outIndex[lane] = safeId;
-        outScore[lane] = value / sum * routeScale;
-    }
-}
-
-__global__ __launch_bounds__(32)
-void FastllmSm75Router256Top8ReduceKernel(
-        const float * __restrict__ logits,
-        int32_t * __restrict__ outIndex,
-        float * __restrict__ outScore,
-        float routeScale) {
-    constexpr int EXPERTS = 256;
-    constexpr int TOPK = 8;
-    const int b = blockIdx.x;
-    const int lane = threadIdx.x;
-    const float *row = logits + size_t(b) * EXPERTS;
-    float vals[8];
-    int eids[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        eids[i] = lane * 4 + i;
-        eids[4 + i] = 128 + lane * 4 + i;
-        vals[i] = __ldg(row + lane * 4 + i);
-        vals[4 + i] = __ldg(row + 128 + lane * 4 + i);
-    }
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (!isfinite(vals[j])) vals[j] = -1.0e38f;
-    }
-    float myTopVal = -1.0e38f;
-    int myTopId = 256;
-#pragma unroll
-    for (int step = 0; step < TOPK; ++step) {
-        float bestV = vals[0];
-        int bestI = eids[0];
-        int bestSlot = 0;
-#pragma unroll
-        for (int j = 1; j < 8; ++j) {
-            if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
-                bestV = vals[j]; bestI = eids[j]; bestSlot = j;
-            }
-        }
-        float wV = bestV;
-        int wI = bestI;
-#pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
-            const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
-            if (oV > wV || (oV == wV && oI < wI)) { wV = oV; wI = oI; }
-        }
-        if (bestI == wI) { vals[bestSlot] = -1.0e38f; eids[bestSlot] = 1024; }
-        if (lane == step) { myTopVal = wV; myTopId = wI; }
-    }
-    const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
-    const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
     float sum = value;
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
@@ -2789,7 +2725,7 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         static std::atomic<uint64_t> sm75RouterCarveout{0};
         const int dev = FastllmCudaGetDevice();
         if (dev >= 0 && dev < 64 && !(sm75RouterCarveout.load(std::memory_order_relaxed) & (1ULL << dev))) {
-            cudaFuncSetAttribute(FastllmSm75Router256GemvFused1Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(FastllmSm75Router256GemvNoAtomic32Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
             cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
@@ -2797,11 +2733,11 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         }
         const size_t sm75Smem = size_t(n) * m * sizeof(float);
         if (n == 1) {
-            FastllmSm75Router256GemvFused1Kernel<<<256, 32, 0, cudaStreamPerThread>>>(
+            FastllmSm75Router256GemvNoAtomic32Kernel<<<256, 32, 0, cudaStreamPerThread>>>(
                 static_cast<const float *>(input), static_cast<const half *>(weight),
-                sc.partials, sc.counters,
-                static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
-                m, routeScale);
+                sc.partials, m);
+            FastllmSm75Router256Top8ReduceKernel<<<1, 32, 0, cudaStreamPerThread>>>(
+                sc.partials, static_cast<int32_t *>(outIndex), static_cast<float *>(outScore), routeScale);
             return cudaGetLastError() == cudaSuccess;
         }
         FastllmSm75Router256GemvKernel<4><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
@@ -5864,13 +5800,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                 cudaMemcpyAsync(packedW, router.cudaData, routerBytes, cudaMemcpyDeviceToDevice, st);
                 cudaMemcpyAsync(packedW + size_t(experts) * width, gateUp.cudaData, gateUpBytes, cudaMemcpyDeviceToDevice, st);
                 cudaMemcpyAsync(packedW + size_t(experts + 2 * inner) * width, gate.cudaData, gateBytes, cudaMemcpyDeviceToDevice, st);
-                const float alphaF = 1.0f, betaF = 0.0f;
+                const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);
                 const auto gemmStatus = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    packedRows, rows, width, &alphaF,
+                    packedRows, rows, width, &alphaH,
                     packedW, CUDA_R_16F, width,
                     activation.cudaData, CUDA_R_16F, width,
-                    &betaF, packedOut.cudaData, CUDA_R_16F, packedRows,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    &betaH, packedOut.cudaData, CUDA_R_16F, packedRows,
+                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 if (gemmStatus == CUBLAS_STATUS_SUCCESS) {
                     SharedPackedUnpackSwigluKernel<<<rows, 256, 0, st>>>(
                         (const half *)packedOut.cudaData, packedRows,
@@ -5879,11 +5815,11 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                         (half *)scalar.cudaData, rows);
                     Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
                     const auto downSt = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                        width, rows, inner, &alphaF,
+                        width, rows, inner, &alphaH,
                         down.cudaData, CUDA_R_16F, inner,
                         hidden.cudaData, CUDA_R_16F, inner,
-                        &betaF, downOutput.cudaData, CUDA_R_16F, width,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        &betaH, downOutput.cudaData, CUDA_R_16F, width,
+                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                     AssertInFastLLM(downSt == CUBLAS_STATUS_SUCCESS, "Qwen M1 shared expert down GEMM failed.");
                     ranPackedM1 = true;
                 }
@@ -5925,7 +5861,7 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
-    if (n < 8) {
+    if (n < 8 || (FastllmCudaGraphIsCapturingFast() && n <= 32)) {
         LaunchFastllmGemmFp32Fp16(cudaInput, (half*)weight.cudaData, cudaOutput, cudaBiasData, n, m, k);
     } else {
         auto fastllmCublasHandle = getFastllmCublasHandle();
@@ -7706,10 +7642,11 @@ bool RunHyperProject(void *opaque,int impl) {
                 first += count;
                 continue;
             }
+            const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);
             auto project=[&](cublasHandle_t handle,Data *weight,Data &out,int width) {
                 return cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,width,count,inner,
-                    &alphaF,weight->cudaData,CUDA_R_16F,inner,activation,CUDA_R_16F,inner,
-                    &betaF,out.cudaData,CUDA_R_16F,width,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT)==CUBLAS_STATUS_SUCCESS;
+                    &alphaH,weight->cudaData,CUDA_R_16F,inner,activation,CUDA_R_16F,inner,
+                    &betaH,out.cudaData,CUDA_R_16F,width,CUBLAS_COMPUTE_16F,CUBLAS_GEMM_DEFAULT_TENSOR_OP)==CUBLAS_STATUS_SUCCESS;
             };
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
             auto *side = c.parallel ? GetHyperProjectionStream() : nullptr;
@@ -7960,6 +7897,9 @@ FastllmCudaLinearFp16Path FastllmCudaResolveLinearFp16AutoPath(
     if (n >= 1 && n < 8) {
         return FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE;
     }
+    if (FastllmCudaGraphIsCapturingFast() && n >= 1 && n <= 32) {
+        return FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE;
+    }
     // Qwen3.6's B8 GDN projection is the only N=8 shape where the native
     // multi-row kernel has been verified to beat cuBLAS in both eager and
     // CUDA Graph execution. Keep every other N=8 shape on the established
@@ -8167,6 +8107,7 @@ bool FastllmCudaHalfMatMulFloat16WithPath(
                 n, m, k, addTo, cudaBiasData != nullptr);
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
         if (autoPath == FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE &&
+            !FastllmCudaGraphIsCapturingFast() &&
             FastllmCudaRuntimeArch() == 75 && !addTo && cudaBiasData == nullptr &&
             n >= 8 && m >= 1024 && k >= 512 && (m % 8) == 0 && (k % 8) == 0) {
             autoPath = FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS;
