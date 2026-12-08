@@ -1538,7 +1538,7 @@ extern "C" {
             (*multimodalInput)[name].push_back(tensorData);
         };
         auto parseDataType = [&](const std::string &dtype) {
-            if (mode == "inkling2" && dtype == "uint8") return fastllm::DataType::INT8;
+            if ((mode == "inkling2" || mode == "qwen35") && dtype == "uint8") return fastllm::DataType::INT8;
             if (dtype == "float32") {
                 return fastllm::DataType::FLOAT32;
             }

@@ -26,7 +26,8 @@ struct Qwen4ExpModel::BatchGraph {
     Data hidden, logits, finalHidden, embeddings, pleEmbeddings;
     Data samplingScratch, samplingTopK;
     Data draftTokenIds, draftOutId, draftOutFloat;
-    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload, draftTokenUpload;
+    Data draftSampleCtrl, draftSamplePartial, draftSampleScratch;
+    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload, draftTokenUpload, draftSampleCtrlUpload;
     bool usePinnedPle = false;
     bool capturedPinnedPle = false;
     bool usePackedDiskPle = false;

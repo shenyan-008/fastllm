@@ -174,7 +174,7 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
         const bool okType = weight != nullptr &&
             (weight->dataType == DataType::FLOAT16 ||
              (weight->dataType == DataType::FP8_E4M3_BLOCK_128 &&
-              rows >= 1 && rows <= 4 && (columns & 127) == 0));
+              rows >= 1 && rows <= 8 && (columns & 127) == 0));
         if (weight == nullptr || outputs[i] == nullptr ||
             weight->dataDevice != DataDevice::CUDA ||
             !okType ||

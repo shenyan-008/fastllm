@@ -149,10 +149,17 @@ void Qwen4ExpModel::ClearServingBatchGraphs() {
 bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft) const {
 #ifdef USE_CUDA
     if (!servingBatchState || batch <= 0 || rowsPerRequest <= 0) return false;
-    auto ph = servingBatchState->graphs.find(draft ? 0 : -1);
-    if (ph == servingBatchState->graphs.end()) return false;
-    auto it = ph->second.find(RequestBatchState::IndirectKey(batch, rowsPerRequest));
-    return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
+    const auto key = RequestBatchState::IndirectKey(batch, rowsPerRequest);
+    auto checkPhase = [&](int p) {
+        auto ph = servingBatchState->graphs.find(p);
+        if (ph == servingBatchState->graphs.end()) return false;
+        auto it = ph->second.find(key);
+        return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
+    };
+    if (!draft) return checkPhase(-1);
+    if (checkPhase(0)) return true;
+    if (rowsPerRequest > 1) return checkPhase(30) || checkPhase(20) || checkPhase(10);
+    return (checkPhase(31) && checkPhase(32)) || (checkPhase(21) && checkPhase(22)) || (checkPhase(11) && checkPhase(12));
 #else
     (void)batch; (void)rowsPerRequest; (void)draft;
     return false;
@@ -295,7 +302,8 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
     std::vector<ThreadTpState::RequestCache*> slots;
     for (const auto *r : requests) {
         auto it = tp.caches.find(&r->cache->front().first);
-        if (it == tp.caches.end() || !it->second || it->second->failed || r->state->hasMultimodalInput)
+        if (it == tp.caches.end() || !it->second || it->second->failed ||
+            (r->state->hasMultimodalInput && !r->state->mmDecodeScalarReady))
             return false;
         slots.push_back(it->second.get());
     }
@@ -354,7 +362,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     // Resident decode previously missed that entry; share the batch backend.
     if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
-        state.hasMultimodalInput || GetKVCacheInCPU() ||
+        (state.hasMultimodalInput && !state.mmDecodeScalarReady) || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
     const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
@@ -528,7 +536,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         // accepted prefix lengths and sampling configurations in the same batch.
         if (seqLens[i] != 1 || threadTpRank >= 0 ||
             scalarTpMtp ||
-            r.state->hasMultimodalInput || kvMemConfig.enabled || (usesMtp && !r.verify)) {
+            (r.state->hasMultimodalInput && !r.state->mmDecodeScalarReady) || kvMemConfig.enabled || (usesMtp && !r.verify)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
         } else {
@@ -1545,7 +1553,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const int width = range.second - range.first;
         const int capacity = FastllmCudaLogitsTopKCapacity;
         const int device = tp.devices[threadTpRank];
-        bool canSparse = allVerifying && !nativeSampled && width >= capacity &&
+        bool allNativeSparse = nativeSampled;
+        for (size_t i = 0; i < frames.size() && allNativeSparse; ++i) {
+            const auto &f = *frames[i]->work;
+            const auto *mtp = f.requestState ? f.requestState->mtpState.get() : nullptr;
+            if (!mtp || !mtp->sparseProposal || mtp->proposalCount != commonSeq - 1) {
+                allNativeSparse = false;
+            }
+        }
+        bool canSparse = allVerifying && (!nativeSampled || allNativeSparse) && width >= capacity &&
             logits.dims.back() == width && logits.Count(0) == uint64_t(rows) * width;
         std::vector<FastllmCudaTopKRow> topkInputs;
         if (canSparse) topkInputs.reserve(rows);
@@ -1685,14 +1701,37 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                     tp.sharedVerifiedTokens[b][step] = bestTok;
                                 }
                             } else {
-                                const auto &q = f.requestState->mtpState->dflashSession->proposal;
-                                if (selectorTopK <= 0 || q.proposalTokens.size() != size_t(draftTokens) ||
-                                    q.proposalCandidateIds.size() != size_t(draftTokens) * selectorTopK ||
-                                    q.proposalCandidateProbs.size() != q.proposalCandidateIds.size() ||
-                                    !std::equal(q.proposalTokens.begin(), q.proposalTokens.end(), f.hostInputTokens->begin() + 1) ||
-                                    dflash->PendingProposal(*f.requestState->mtpState->dflashSession).pending) {
-                                    exactOk = false;
-                                    break;
+                                int proposalWidth = 0;
+                                const int *propTokens = nullptr;
+                                const int *propCandIds = nullptr;
+                                const float *propCandProbs = nullptr;
+                                if (nativeSampled) {
+                                    const auto &mtp = *f.requestState->mtpState;
+                                    proposalWidth = FastllmCudaLogitsTopKCapacity;
+                                    if (!mtp.sparseProposal || mtp.proposals.size() != size_t(draftTokens) ||
+                                        mtp.sparseProposalIds.size() != size_t(draftTokens) * proposalWidth ||
+                                        mtp.sparseProposalProbs.size() != size_t(draftTokens) * proposalWidth ||
+                                        !std::equal(mtp.proposals.begin(), mtp.proposals.end(), f.hostInputTokens->begin() + 1)) {
+                                        exactOk = false;
+                                        break;
+                                    }
+                                    propTokens = mtp.proposals.data();
+                                    propCandIds = mtp.sparseProposalIds.data();
+                                    propCandProbs = mtp.sparseProposalProbs.data();
+                                } else {
+                                    const auto &q = f.requestState->mtpState->dflashSession->proposal;
+                                    proposalWidth = selectorTopK;
+                                    if (selectorTopK <= 0 || q.proposalTokens.size() != size_t(draftTokens) ||
+                                        q.proposalCandidateIds.size() != size_t(draftTokens) * selectorTopK ||
+                                        q.proposalCandidateProbs.size() != q.proposalCandidateIds.size() ||
+                                        !std::equal(q.proposalTokens.begin(), q.proposalTokens.end(), f.hostInputTokens->begin() + 1) ||
+                                        dflash->PendingProposal(*f.requestState->mtpState->dflashSession).pending) {
+                                        exactOk = false;
+                                        break;
+                                    }
+                                    propTokens = q.proposalTokens.data();
+                                    propCandIds = q.proposalCandidateIds.data();
+                                    propCandProbs = q.proposalCandidateProbs.data();
                                 }
                                 const int k = std::max(1, std::min(cfg.top_k, capacity));
                                 const float topP = std::max(1.0e-6f, std::min(1.0f, cfg.top_p));
@@ -1741,9 +1780,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                     if (!keptCount[step]) { exactOk = false; break; }
                                 }
                                 if (!exactOk) break;
-                                const int length = fastllm::dflash::RejectProposals(draftTokens, selectorTopK,
-                                    q.proposalTokens.data(), q.proposalCandidateIds.data(),
-                                    q.proposalCandidateProbs.data(), keptCount, keptTok, keptProb,
+                                const int length = fastllm::dflash::RejectProposals(draftTokens, proposalWidth,
+                                    propTokens, propCandIds, propCandProbs,
+                                    keptCount, keptTok, keptProb,
                                     tp.sharedVerifiedTokens[b].data(), [&]() { return uniform(tpRng); });
                                 tp.sharedAcceptedFlags[b].assign(draftTokens, 0);
                                 std::fill_n(tp.sharedAcceptedFlags[b].begin(), length, 1);
@@ -2383,9 +2422,20 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         } else {
             FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
             if (committed < r.hidden.dims[1]) {
-                Data prefix;
-                Split(r.hidden, 1, 0, committed, prefix);
-                r.hidden.CopyFrom(prefix);
+                if (r.hidden.dims.size() == 3 && r.hidden.dims[0] == 1 && r.hidden.strides.size() == 3 &&
+                    r.hidden.strides[1] == (uint64_t)r.hidden.dims[2] && r.hidden.strides[2] == 1 &&
+                    r.hidden.dataDevice == DataDevice::CUDA && r.hidden.cudaData != nullptr) {
+                    const uint64_t w = r.hidden.dims[2];
+                    r.hidden.dims[1] = committed;
+                    r.hidden.strides[0] = uint64_t(committed) * w;
+                    r.hidden.expansionDims.clear();
+                    r.hidden.expansionSize = uint64_t(committed) * w;
+                    r.hidden.expansionBytes = r.hidden.expansionSize * r.hidden.unitSize;
+                } else {
+                    Data prefix;
+                    Split(r.hidden, 1, 0, committed, prefix);
+                    r.hidden.CopyFrom(prefix);
+                }
             }
             r.tokens = r.output;
             r.positions.resize(committed);
@@ -2468,8 +2518,18 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 namespace {
 struct MtpDraftDeviceChainState {
     int step = 0;
+    bool sampled = false;
+    bool sparseSampled = false;
     const Data *prevTokenFloat = nullptr;
     int32_t *outTokenIdDest = nullptr;
+    float *rank0SavedRow = nullptr;
+    float *rank0LseOut = nullptr;
+    int32_t *rank0TokOut = nullptr;
+    int32_t *rank0SparseIds = nullptr;
+    float *rank0SparseProbs = nullptr;
+    float temperature = 1.0f;
+    float topP = 1.0f;
+    int32_t topK = 0;
     Data *outHiddenPtr = nullptr;
     const Data *outTokenFloatPtr = nullptr;
     bool succeeded = false;
@@ -2512,7 +2572,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (indirect) {
         // All draft steps with this shape execute the same layer. The sampler owns
         // the per-step RNG and proposal slot outside the graph.
-        const int phaseId = dc ? (10 + dc->step) : 0;
+        const int phaseId = dc ? ((dc->sparseSampled ? 30 : (dc->sampled ? 20 : 10)) + dc->step) : 0;
         auto &owned = pool.Select(phaseId, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
         if (PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = owned.get();
     }
@@ -2581,6 +2641,50 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
                 "Qwen4 TP4 draft device-chain token copy failed");
         } else {
             graph->draftTokenUpload.Upload(graph->draftTokenIds, tokens.data(), size_t(rows) * sizeof(float));
+        }
+        if (dc->sparseSampled) {
+            const auto range = qwen4_tp::VocabRange(threadTpOwner->vocabSize, 4, threadTpRank);
+            const int shardVocab = range.second - range.first;
+            const size_t scratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(1, shardVocab);
+            graph->draftSampleCtrlUpload.device = graph->device;
+            AssertInFastLLM(
+                scratchBytes > 0 &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSampleCtrl, INT32, {10}, graph->device) &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSamplePartial, INT32, {FastllmCudaLogitsTopKCapacity * 2}, graph->device) &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSampleScratch, INT32, {int((scratchBytes + 3) / 4)}, graph->device),
+                "Qwen4 TP4 sparse sampled draft device-chain workspace alloc failed");
+            struct SparseSampleCtrlPacket {
+                int32_t *rank0SparseIds;
+                float *rank0SparseProbs;
+                int32_t *rank0TokOut;
+                float temperature;
+                float topP;
+                int32_t topK;
+                int32_t _pad;
+            } ctrlPkt{dc->rank0SparseIds, dc->rank0SparseProbs, dc->rank0TokOut,
+                      dc->temperature, dc->topP, dc->topK, 0};
+            static_assert(sizeof(SparseSampleCtrlPacket) == 40, "SparseSampleCtrlPacket size mismatch");
+            graph->draftSampleCtrlUpload.Upload(graph->draftSampleCtrl, &ctrlPkt, sizeof(ctrlPkt));
+        } else if (dc->sampled) {
+            const auto range = qwen4_tp::VocabRange(threadTpOwner->vocabSize, 4, threadTpRank);
+            const int shardVocab = range.second - range.first;
+            const int blocks = (shardVocab + 1023) / 1024;
+            graph->draftSampleCtrlUpload.device = graph->device;
+            AssertInFastLLM(
+                FastllmCudaMtpReserveDraftCounter() &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSampleCtrl, INT32, {8}, graph->device) &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSamplePartial, INT32, {4}, graph->device) &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->draftSampleScratch, INT32, {blocks * 4}, graph->device),
+                "Qwen4 TP4 sampled draft device-chain workspace alloc failed");
+            struct SampleCtrlPacket {
+                float *rank0SavedRow;
+                float *rank0LseOut;
+                int32_t *rank0TokOut;
+                float temperature;
+                int32_t _pad;
+            } ctrlPkt{dc->rank0SavedRow, dc->rank0LseOut, dc->rank0TokOut, dc->temperature, 0};
+            static_assert(sizeof(SampleCtrlPacket) == 32, "SampleCtrlPacket size mismatch");
+            graph->draftSampleCtrlUpload.Upload(graph->draftSampleCtrl, &ctrlPkt, sizeof(ctrlPkt));
         }
     } else
 #endif
@@ -2762,12 +2866,47 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (useDc) {
         Data row;
         Qwen4BatchView(row, logits, 0, 1);
-        TopK(row, graph->samplingTopK, 1);
         const int vocabOffset = qwen4_tp::VocabRange(threadTpOwner->vocabSize, 4, threadTpRank).first;
-        AssertInFastLLM(FastllmCudaCustomPushTop1Merge4(
-            graph->samplingTopK.cudaData, vocabOffset, graph->draftOutId.cudaData,
-            graph->draftOutFloat.cudaData, graph->device),
-            "Qwen4 TP4 draft device-chain PushTop1Merge failed");
+        if (dc->sparseSampled) {
+            const int shardVocab = row.dims.back();
+            const size_t scratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(1, shardVocab);
+            FastllmCudaTopKRow rowDesc{static_cast<const float *>(row.cudaData), 1.0f};
+            AssertInFastLLM(
+                FastllmCudaLogitsTopK(
+                    &rowDesc, 1, shardVocab,
+                    static_cast<FastllmCudaTopKCandidate *>(graph->draftSamplePartial.cudaData),
+                    graph->draftSampleScratch.cudaData, scratchBytes) &&
+                FastllmCudaCustomPushTop64SampleMerge4(
+                    graph->draftSamplePartial.cudaData,
+                    vocabOffset,
+                    graph->draftSampleCtrl.cudaData,
+                    graph->draftOutId.cudaData,
+                    graph->draftOutFloat.cudaData,
+                    graph->device),
+                "Qwen4 TP4 sparse sampled draft device-chain merge failed");
+        } else if (dc->sampled) {
+            const int shardVocab = row.dims.back();
+            AssertInFastLLM(
+                FastllmCudaMtpSampleDraftShard(
+                    static_cast<const float *>(row.cudaData),
+                    graph->draftSampleCtrl.cudaData,
+                    graph->draftSampleScratch.cudaData,
+                    graph->draftSamplePartial.cudaData,
+                    shardVocab, vocabOffset) &&
+                FastllmCudaCustomPushSampleMerge4(
+                    graph->draftSamplePartial.cudaData,
+                    graph->draftSampleCtrl.cudaData,
+                    graph->draftOutId.cudaData,
+                    graph->draftOutFloat.cudaData,
+                    graph->device),
+                "Qwen4 TP4 sampled draft device-chain merge failed");
+        } else {
+            TopK(row, graph->samplingTopK, 1);
+            AssertInFastLLM(FastllmCudaCustomPushTop1Merge4(
+                graph->samplingTopK.cudaData, vocabOffset, graph->draftOutId.cudaData,
+                graph->draftOutFloat.cudaData, graph->device),
+                "Qwen4 TP4 draft device-chain PushTop1Merge failed");
+        }
     }
 #endif
     };
@@ -2886,6 +3025,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     for (auto *r : active) {
         auto &mtp = *r->state->mtpState;
         mtp.proposals.clear(); mtp.proposalCount = 0;
+        mtp.sparseProposal = false;
         mtp.sampleProposal = !r->config->IsSimpleGreedy();
         mtp.proposalTemperature = r->config->temperature;
         hidden.push_back(&r->hidden);
@@ -2896,11 +3036,19 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         return !(e && e[0] == '0');
     }();
     bool useDeviceChain = false;
+    static const bool enableSampledDeviceChain = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_MTP_SAMPLED_DEVICE_CHAIN");
+        return !(e && e[0] == '0');
+    }();
     if (enableMtpDeviceChain && count > 1 && active.size() == 1 &&
         threadTpRank >= 0 && threadTpOwner != nullptr &&
         threadTpOwner->devices.size() == 4 && threadTpOwner->vocabSize > 0 &&
         executionMode == ExecutionMode::Gpu && GetFastllmEnv().cudaGraph &&
-        Qwen4MtpMinProbability() == 0 && !active[0]->state->mtpState->sampleProposal &&
+        Qwen4MtpMinProbability() == 0 &&
+        (!active[0]->state->mtpState->sampleProposal ||
+         (enableSampledDeviceChain &&
+          std::isfinite(active[0]->state->mtpState->proposalTemperature) &&
+          active[0]->state->mtpState->proposalTemperature > 0.0f)) &&
         UsesNativeMtpServingGraphs() &&
         qwen4::CanBatchQsa(*hidden[0], dataType, indexerKvHeads, head_dim) &&
         FastllmCudaCustomPushTop1Merge4Ready(threadTpOwner->devices[threadTpRank])) {
@@ -2916,16 +3064,65 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         auto *r = active[0];
         auto &mtp = *r->state->mtpState;
         const int device = threadTpOwner->devices[threadTpRank];
+        const int fullVocab = threadTpOwner->vocabSize;
         FastllmCudaSetDevice(device);
         AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(mtp.sampledTokenIds, INT32, {count}, device),
             "Qwen4 TP4 draft device-chain sampledTokenIds alloc failed");
+        static const bool enableSparseSampled = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_MTP_SPARSE_SAMPLED");
+            return !(e && e[0] == '0');
+        }();
+        const auto &cfg = *r->config;
+        const bool useSparseSampled = mtp.sampleProposal && enableSparseSampled &&
+            cfg.top_k > 0 && cfg.top_k <= FastllmCudaLogitsTopKCapacity &&
+            !cfg.output_logits && std::fabs(cfg.repeat_penalty - 1.0f) <= 1e-6f &&
+            !cfg.tool_call_token_mask && cfg.tool_call_allowed_token_ids.empty() &&
+            std::isfinite(cfg.top_p) && cfg.top_p > 0.0f;
+        if (useSparseSampled) {
+            if (threadTpRank == 0) {
+                AssertInFastLLM(
+                    Qwen4PrepareDecodeGraphWorkspace(mtp.proposalSparseIds, INT32, {count, FastllmCudaLogitsTopKCapacity}, device) &&
+                    Qwen4PrepareDecodeGraphWorkspace(mtp.proposalSparseProbs, FLOAT32, {count, FastllmCudaLogitsTopKCapacity}, device),
+                    "Qwen4 TP4 sparse sampled draft device-chain proposal alloc failed");
+                threadTpOwner->sharedSparseIdsPtr = static_cast<int32_t *>(mtp.proposalSparseIds.cudaData);
+                threadTpOwner->sharedSparseProbsPtr = static_cast<float *>(mtp.proposalSparseProbs.cudaData);
+                threadTpOwner->sharedSampledTokPtr = static_cast<int32_t *>(mtp.sampledTokenIds.cudaData);
+            }
+            threadTpOwner->Barrier();
+        } else if (mtp.sampleProposal) {
+            if (threadTpRank == 0) {
+                AssertInFastLLM(
+                    Qwen4PrepareDecodeGraphWorkspace(mtp.proposalLogits, FLOAT32, {count, fullVocab}, device) &&
+                    Qwen4PrepareDecodeGraphWorkspace(mtp.proposalLogsumexp, FLOAT32, {count}, device),
+                    "Qwen4 TP4 sampled draft device-chain proposal alloc failed");
+                threadTpOwner->sharedProposalLogitsPtr = static_cast<float *>(mtp.proposalLogits.cudaData);
+                threadTpOwner->sharedProposalLsePtr = static_cast<float *>(mtp.proposalLogsumexp.cudaData);
+                threadTpOwner->sharedSampledTokPtr = static_cast<int32_t *>(mtp.sampledTokenIds.cudaData);
+            }
+            threadTpOwner->Barrier();
+        }
         const Data *prevTokFloat = nullptr;
         bool chainOk = true;
         for (int step = 0; step < count; ++step) {
             MtpDraftDeviceChainState dc;
             dc.step = step;
+            dc.sampled = mtp.sampleProposal;
+            dc.sparseSampled = useSparseSampled;
             dc.prevTokenFloat = prevTokFloat;
             dc.outTokenIdDest = static_cast<int32_t*>(mtp.sampledTokenIds.cudaData) + step;
+            if (useSparseSampled) {
+                dc.rank0SparseIds = threadTpOwner->sharedSparseIdsPtr + size_t(step) * FastllmCudaLogitsTopKCapacity;
+                dc.rank0SparseProbs = threadTpOwner->sharedSparseProbsPtr + size_t(step) * FastllmCudaLogitsTopKCapacity;
+                dc.rank0TokOut = threadTpOwner->sharedSampledTokPtr + step;
+                dc.temperature = mtp.proposalTemperature;
+                dc.topP = cfg.top_p;
+                dc.topK = cfg.top_k;
+            } else if (mtp.sampleProposal) {
+                dc.rank0SavedRow = threadTpOwner->sharedProposalLogitsPtr + size_t(step) * fullVocab;
+                dc.rank0LseOut = threadTpOwner->sharedProposalLsePtr + step;
+                dc.rank0TokOut = threadTpOwner->sharedSampledTokPtr + step;
+                dc.temperature = mtp.proposalTemperature;
+            }
             g_mtpDraftDeviceChain = &dc;
             std::vector<Data> next;
             std::vector<float> probabilities;
@@ -2951,8 +3148,21 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         }
         if (chainOk) {
             mtp.proposals.resize(count);
+            if (mtp.sampleProposal) mtp.proposalCount = count;
             FastllmCudaCopyFromDeviceToHost(
                 mtp.proposals.data(), mtp.sampledTokenIds.cudaData, size_t(count) * sizeof(int32_t));
+            if (useSparseSampled) {
+                mtp.sparseProposal = true;
+                if (threadTpRank == 0) {
+                    const size_t totalSparse = size_t(count) * FastllmCudaLogitsTopKCapacity;
+                    mtp.sparseProposalIds.resize(totalSparse);
+                    mtp.sparseProposalProbs.resize(totalSparse);
+                    FastllmCudaCopyFromDeviceToHost(
+                        mtp.sparseProposalIds.data(), mtp.proposalSparseIds.cudaData, totalSparse * sizeof(int32_t));
+                    FastllmCudaCopyFromDeviceToHost(
+                        mtp.sparseProposalProbs.data(), mtp.proposalSparseProbs.cudaData, totalSparse * sizeof(float));
+                }
+            }
         }
         for (auto &entry : checkpoints) {
             auto &cmtp = *entry.first->state->mtpState;

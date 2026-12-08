@@ -26,6 +26,11 @@ namespace fastllm {
         std::vector<DraftCandidate> draftCandidates;
         std::vector<const Data *> shardLogits;
         Data gatheredLogits;
+        float *sharedProposalLogitsPtr = nullptr;
+        float *sharedProposalLsePtr = nullptr;
+        int32_t *sharedSampledTokPtr = nullptr;
+        int32_t *sharedSparseIdsPtr = nullptr;
+        float *sharedSparseProbsPtr = nullptr;
         std::vector<int> sharedProposals;
         std::vector<std::vector<int>> sharedVerifiedTokens;
         std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
@@ -103,4 +108,6 @@ namespace fastllm {
         }
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
     };
+    extern thread_local const Data *g_qwen4MmPrecomputedEmbed;
+    bool Qwen4MmMtpEnabled();
 } // namespace fastllm

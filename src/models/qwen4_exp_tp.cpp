@@ -3,6 +3,12 @@
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_tp.h"
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4Tp4GatherLogitsP2P(
+        int rank, const int *devices4, const void *localSrc, void *rank0Dst,
+        int rows, int fullVocab, int offset, int width,
+        void (*barrierFn)(void *), void *barrierCtx);
+#endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
                                      void (*barrierFn)(void *), void *barrierCtx);
 bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count, int dataType, int deviceId);
@@ -79,7 +85,7 @@ namespace fastllm {
             // apart. Avoid a scheduler round trip while retaining the
             // blocking wait for long prefill and host-expert work.
             lock.unlock();
-            for (int spin = 0; spin < 2048; ++spin) {
+            for (int spin = 0; spin < 16384; ++spin) {
                 if (generation.load(std::memory_order_acquire) != previous)
                     return;
 #if defined(__x86_64__) || defined(__i386__)
@@ -1048,7 +1054,7 @@ namespace fastllm {
         }
         if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
             !FastllmCudaGraphIsCapturingFast() &&
-            data.dataType == DataType::FLOAT16 && data.Count(0) <= 8192 &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) <= 16384 &&
             FastllmCudaCustomPushAllReduce4(data.cudaData, data.cudaData, int(data.Count(0)), int(data.dataType), device)) {
             return;
         }
@@ -1146,6 +1152,25 @@ namespace fastllm {
                         "Qwen4 TP sampling needs contiguous vocabulary shards.");
         const int rows = int(logits.Count(0) / width);
         shardLogits[rank] = &logits;
+#if !defined(USE_ROCM)
+        if (devices.size() == 4 && rows > 0 && (vocabSize & 3) == 0 && (range.first & 3) == 0 && (width & 3) == 0) {
+            if (rank == 0) {
+                auto dims = logits.dims;
+                dims.back() = vocabSize;
+                AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
+                                                                 dims, devices[0]),
+                                "Qwen4 TP could not allocate full sampling logits.");
+            }
+            Barrier();
+            if (gatheredLogits.cudaData &&
+                FastllmCudaQwen4Tp4GatherLogitsP2P(
+                    rank, devices.data(), logits.cudaData, gatheredLogits.cudaData,
+                    rows, vocabSize, range.first, width,
+                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, this)) {
+                return;
+            }
+        }
+#endif
         FastllmCudaSyncCurrentThreadStream();
         Barrier();
         if (rank == 0) {
@@ -1326,6 +1351,7 @@ namespace fastllm {
         ThreadTpState &tp = *threadTpState;
         const Data *key = &pastKeyValues[0].first;
         bool hasMultimodalInput = precomputedEmbedding != nullptr;
+        bool mmDecodeScalarReady = false;
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
         {
@@ -1333,14 +1359,15 @@ namespace fastllm {
             // call (or a direct one-token ForwardMultimodal call).
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
+            hasMultimodalInput = hasMultimodalInput ||
+                                 (found != requestStates.end() && found->second.hasMultimodalInput);
             if (hasMultimodalInput && found != requestStates.end()) {
+                mmDecodeScalarReady = found->second.mmDecodeScalarReady;
                 prefixImages = found->second.prefixImages;
                 mediaEnd = found->second.mediaEnd;
             }
-            hasMultimodalInput = hasMultimodalInput ||
-                                 (found != requestStates.end() && found->second.hasMultimodalInput);
         }
-        if (!hasMultimodalInput && batch == 1 &&
+        if ((!hasMultimodalInput || mmDecodeScalarReady) && batch == 1 &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
             const auto output = tp.ReadMtpOutput(key, true);
             if (output.pendingToken >= 0) return {output.pendingToken};
@@ -1407,9 +1434,9 @@ namespace fastllm {
                 }
             }
         }
-        // Visual replacement embeddings cannot initialize the text draft KV.
-        // Keep subsequent decode calls on the same ordinary TP path as prefill.
-        if (precomputedEmbedding)
+        const bool allowMmMtp = Qwen4MmMtpEnabled() && !tp.hasDFlash &&
+            Qwen4MtpDraftsPerStep() > 0 && !kvMemConfig.enabled && !GetKVCacheInCPU();
+        if (precomputedEmbedding && !allowMmMtp)
             entry->mtpDisabled = true;
         auto &caches = entry->ranks;
         std::vector<int> hostInputTokens;
@@ -1514,17 +1541,27 @@ namespace fastllm {
                 if (hasMultimodalInput) {
                     auto &state = model.requestStates[&cache.front().first];
                     state.hasMultimodalInput = true;
-                    state.mtpDisabled = true;
-                    state.mtpState.reset();
-                    if (precomputedEmbedding) {
-                        state.prefixImages = prefixImages;
-                        state.mediaEnd = mediaEnd;
+                    if (!allowMmMtp) {
+                        state.mtpDisabled = true;
+                        state.mtpState.reset();
+                        state.mmDecodeScalarReady = false;
+                    } else if (precomputedEmbedding) {
+                        state.mtpDisabled = false;
+                        state.mmDecodeScalarReady = false;
+                    }
+                    if (precomputedEmbedding || mediaEnd > 0) {
+                        if (!prefixImages.empty()) state.prefixImages = prefixImages;
+                        if (mediaEnd > 0) state.mediaEnd = mediaEnd;
                     }
                 }
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
+                const bool useMtpPath = (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !entry->mtpDisabled;
+                if (useMtpPath) {
+                    g_qwen4MmPrecomputedEmbed = precomputedEmbedding ? &embedding : nullptr;
+                }
                 auto tokens =
-                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !entry->mtpDisabled
+                    useMtpPath
                         ? model.ForwardBatch(batch, ids, mask, positions, cache, generationConfig,
                                              lastTokens, r == 0 ? logits : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
@@ -1532,6 +1569,42 @@ namespace fastllm {
                                               nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding,
                                               !hasMultimodalInput, false, hostInputTokens.empty() ? nullptr : &hostInputTokens,
                                               false, precomputedEmbedding ? &embedding : nullptr);
+                g_qwen4MmPrecomputedEmbed = nullptr;
+                if (hasMultimodalInput && allowMmMtp && useMtpPath) {
+                    auto &state = model.requestStates[&cache.front().first];
+                    if (!state.mmDecodeScalarReady && state.mtpState && !state.mtpState->proposals.empty()) {
+                        const int totalLen = cache[model.kvCacheId].first.dims.size() >= 2
+                            ? cache[model.kvCacheId].first.dims[1] : 0;
+                        const int ratio = model.indexerCompressRatio;
+                        if (ratio > 0 && totalLen > 0 && (totalLen - state.mediaEnd >= ratio || (totalLen % ratio) == 0)) {
+                            FastllmCudaSetDevice(tp.devices[r]);
+                            for (int layer = 0; layer < model.block_cnt; ++layer) {
+                                if (model.IsLinearAttentionLayer(layer) || !model.IsActiveFullAttentionLayer(layer))
+                                    continue;
+                                auto itTp = state.indexerTailPositionTensors.find(layer);
+                                if (itTp == state.indexerTailPositionTensors.end() || !itTp->second || !itTp->second->cudaData)
+                                    continue;
+                                Data &tpTensor = *itTp->second;
+                                if (tpTensor.dims.size() == 2 && tpTensor.dims[1] == 3) {
+                                    const int tailRows = tpTensor.dims[0];
+                                    if (tailRows > 0 && tailRows <= ratio) {
+                                        std::vector<float> tmp3(static_cast<size_t>(tailRows) * 3, 0.0f);
+                                        std::vector<float> tmp1(static_cast<size_t>(tailRows), 0.0f);
+                                        FastllmCudaCopyFromDeviceToHost(tmp3.data(), tpTensor.cudaData, tmp3.size() * sizeof(float));
+                                        for (int tr = 0; tr < tailRows; ++tr) tmp1[tr] = tmp3[size_t(tr) * 3];
+                                        FastllmCudaCopyFromHostToDevice(tpTensor.cudaData, tmp1.data(), tmp1.size() * sizeof(float));
+                                    }
+                                    tpTensor.dims = {tailRows};
+                                    tpTensor.strides = {1};
+                                    tpTensor.expansionDims = {ratio};
+                                    tpTensor.expansionSize = ratio;
+                                    tpTensor.expansionBytes = size_t(ratio) * sizeof(float);
+                                }
+                            }
+                            state.mmDecodeScalarReady = true;
+                        }
+                    }
+                }
                 if (r == 0)
                     result = std::move(tokens);
             });
@@ -1558,6 +1631,14 @@ namespace fastllm {
             const auto state = tp.ranks[rank]->requestStates.find(localKey);
             if (state == tp.ranks[rank]->requestStates.end() || !state->second.servingCache) {
                 entry->startupReserved = false;
+            }
+        }
+        if (hasMultimodalInput && allowMmMtp) {
+            const Data *rank0Key = !entry->ownsRankZero ? key : &caches[0].front().first;
+            auto it0 = tp.ranks[0]->requestStates.find(rank0Key);
+            if (it0 != tp.ranks[0]->requestStates.end() && it0->second.mmDecodeScalarReady) {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                requestStates[key].mmDecodeScalarReady = true;
             }
         }
         return result;

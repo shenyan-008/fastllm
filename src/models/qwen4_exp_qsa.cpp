@@ -54,6 +54,12 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
         const fastllm::Data &value, const fastllm::Data &indices,
         const fastllm::Data *gate, fastllm::Data &output, float scale,
         void (*pairBarrierFn)(void *), void *pairBarrierCtx);
+bool FastllmCudaQwen4PairSplitDenseCausalPrefill(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value, const fastllm::Data *gate,
+        fastllm::Data &output, float scale, int previousLength,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx);
 bool FastllmCudaQwen4CausalPrefillPairSplit(
         int rank, const int *devices4,
         const fastllm::Data &query, const fastllm::Data &key,
@@ -492,7 +498,7 @@ namespace fastllm {
         auto existingIndex = state.indexerBlockKeyTensors.find(layer);
         const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
             Qwen4IsPagedIndex(*existingIndex->second);
-        const int axes = paged && state.hasMultimodalInput ? 3 : 1;
+        const int axes = (paged && state.hasMultimodalInput && !state.mmDecodeScalarReady) ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
             (skipSelection || query.dataDevice == DataDevice::CUDA) &&
@@ -1911,17 +1917,19 @@ namespace fastllm {
 #if !defined(USE_ROCM)
                     struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, threadTpRank >> 1};
                     auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
-                    splitCausalAttention = FastllmCudaQwen4CausalPrefillPairSplit(
+                    // On SM75, PairSplitSparsePrefill already handles causal prefix rows directly in 130 TFLOP/s
+                    // FlashAttention with fused gate and zero dense gather or 16MB CPU/GPU mask!
+                    fusedOutput = FastllmCudaQwen4PairSplitSparsePrefill(
                         threadTpRank, threadTpOwner->devices.data(),
-                        query, pastKey, pastValue, qsaIndices, context, attentionGroup,
-                        attentionScale, previousLength,
-                        std::max(this->indexerBudget, kQwen4SparsePrefillMinContext),
-                        pairBar, &pairCtx);
-                    if (!splitCausalAttention) {
-                        fusedOutput = FastllmCudaQwen4PairSplitSparsePrefill(
+                        query, pastKey, pastValue, qsaIndices, &gate, gatedContext,
+                        attentionScale, pairBar, &pairCtx);
+                    if (!fusedOutput) {
+                        splitCausalAttention = FastllmCudaQwen4CausalPrefillPairSplit(
                             threadTpRank, threadTpOwner->devices.data(),
-                            query, pastKey, pastValue, qsaIndices, &gate, gatedContext,
-                            attentionScale, pairBar, &pairCtx);
+                            query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                            attentionScale, previousLength,
+                            std::max(this->indexerBudget, kQwen4SparsePrefillMinContext),
+                            pairBar, &pairCtx);
                     }
                     AssertInFastLLM(splitCausalAttention || fusedOutput,
                         "Qwen4 Pair-Split-KV sparse prefill failed.\n");
@@ -1954,6 +1962,23 @@ namespace fastllm {
                 PermuteSelf(context, {1, 0, 2});
             } else {
 #ifdef USE_CUDA
+                bool ranDensePairFlash = false;
+#if !defined(USE_ROCM)
+                if (pairSplitKv && batch == 1 && sequence >= 32 && pastKey.dims[1] <= 2052 &&
+                    qsaDeviceCompatibleMask && qsaMask.dims.empty() && query.dataDevice == DataDevice::CUDA) {
+                    Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
+                    struct PairCtx { ThreadTpState *tp; int group; } pairCtx{threadTpOwner, threadTpRank >> 1};
+                    auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
+                    if (FastllmCudaQwen4PairSplitDenseCausalPrefill(
+                            threadTpRank, threadTpOwner->devices.data(),
+                            query, pastKey, pastValue, &gate, gatedContext,
+                            attentionScale, previousLength, pairBar, &pairCtx)) {
+                        fusedOutput = true;
+                        ranDensePairFlash = true;
+                    }
+                }
+#endif
+                if (!ranDensePairFlash) {
                 // Arbitrary masks and short masked QSA use the original dense
                 // operation. Materialize logical rows, never the reserved capacity.
                 Data indices(INT32, {1, pastKey.dims[1]});
@@ -1986,6 +2011,7 @@ namespace fastllm {
                     ToDataType(causal, qsaMask, query.dataType);
                 }
                 Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, 1);
+                }
 #endif
             }
         } else {

@@ -1628,47 +1628,98 @@ void FastllmSm75GemvHalfFp8Block128WarpKernel(
     }
 }
 
-// M11C-1: SM75 8-half-warps/CTA 100%-FP32-accum FP32 x FP8_E4M3_BLOCK_128 -> FP32 GEMV (lm_head, PLE, HC).
+// M11C-1 / M13-H: SM75 8-half-warps/CTA FP32 x FP8_E4M3_BLOCK_128 -> FP32 GEMV (lm_head, PLE, HC).
+// For ROWS >= 2: 4-block (512-col) SMEM half2 staging (4 KiB -> 8 CTAs/SM) + native half2 __hfma2 with FP32 block-scale accum!
 template <int ROWS>
 __global__ __launch_bounds__(128, 8)
 void FastllmSm75GemvFp32Fp8Block128WarpWideKernel(
         const float * __restrict__ A, const uint8_t * __restrict__ B, float * __restrict__ C,
         const float * __restrict__ bias, int m, int k, int perRow) {
     const int row = (blockIdx.x << 3) + (threadIdx.x >> 4);
-    if (row >= k) return;
     const int hl = threadIdx.x & 15;
+    const int tid = threadIdx.x;
     const int numBlocks = m >> 7;
-    const uint8_t *baseB = B + size_t(row) * perRow;
     float acc[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
-        const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
-        const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
-        const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
-        const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
-        lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
-        hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
-    };
-#pragma unroll 2
-    for (int blk = 0; blk < numBlocks; ++blk) {
-        const uint8_t *blkData = baseB + size_t(blk) * (128 + sizeof(float));
-        const float blkScale = __ldg(reinterpret_cast<const float *>(blkData + 128));
-        const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
-        const uint32_t bb0 = __ldg(wp);
-        const uint32_t bb1 = __ldg(wp + 1);
-        float2 f01, f23, f45, f67;
-        decode4(bb0, f01, f23);
-        decode4(bb1, f45, f67);
-        const int col = (blk << 7) + (hl << 3);
+
+    if constexpr (ROWS >= 2) {
+        constexpr int SUB_BLKS = (ROWS <= 4) ? 4 : 2;
+        __shared__ __align__(16) half2 sA[ROWS][SUB_BLKS * 64]; // <= 4096 B -> 8 CTAs/SM!
+        auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+            const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+            const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+            return *reinterpret_cast<const half2 *>(&h);
+        };
+        const bool validRow = (row < k);
+        const uint8_t *baseB = validRow ? (B + size_t(row) * perRow) : nullptr;
+        for (int blkBase = 0; blkBase < numBlocks; blkBase += SUB_BLKS) {
+            const int subCnt = min(SUB_BLKS, numBlocks - blkBase);
+            const int tileHalf2 = subCnt << 6; // subCnt * 64 half2 (subCnt * 128 floats)
+            const int colBase = blkBase << 7;
+            for (int idx = tid; idx < ROWS * tileHalf2; idx += 128) {
+                const int r = idx / tileHalf2;
+                const int c2 = idx - r * tileHalf2;
+                const float2 fv = __ldg(reinterpret_cast<const float2 *>(A + size_t(r) * m + colBase + (c2 << 1)));
+                sA[r][c2] = __floats2half2_rn(
+                    fmaxf(-65504.0f, fminf(65504.0f, fv.x)),
+                    fmaxf(-65504.0f, fminf(65504.0f, fv.y)));
+            }
+            __syncthreads();
+            if (validRow) {
+                for (int sub = 0; sub < subCnt; ++sub) {
+                    const uint8_t *blkData = baseB + size_t(blkBase + sub) * (128 + sizeof(float));
+                    const float blkScale = __ldg(reinterpret_cast<const float *>(blkData + 128));
+                    const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
+                    const uint32_t bb0 = __ldg(wp);
+                    const uint32_t bb1 = __ldg(wp + 1);
+                    const half2 w0 = fp8H2(bb0, 0), w1 = fp8H2(bb0, 1);
+                    const half2 w2 = fp8H2(bb1, 0), w3 = fp8H2(bb1, 1);
+                    const int sOff = (sub << 6) + (hl << 2);
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const float *ap = A + size_t(r) * m + col;
+                    for (int r = 0; r < ROWS; ++r) {
+                        const uint4 av = *reinterpret_cast<const uint4 *>(&sA[r][sOff]);
+                        const half2 *ah = reinterpret_cast<const half2 *>(&av);
+                        half2 s = __hmul2(w0, ah[0]);
+                        s = __hfma2(w1, ah[1], s);
+                        s = __hfma2(w2, ah[2], s);
+                        s = __hfma2(w3, ah[3], s);
+                        const float2 sf = __half22float2(s);
+                        acc[r] = fmaf(sf.x + sf.y, blkScale, acc[r]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (!validRow) return;
+    } else {
+        if (row >= k) return;
+        const uint8_t *baseB = B + size_t(row) * perRow;
+        auto decode4 = [](uint32_t bb, float2 &lo, float2 &hi) {
+            const uint32_t p0 = __byte_perm(bb, 0u, 0x1404u);
+            const uint32_t p1 = __byte_perm(bb, 0u, 0x3424u);
+            const uint32_t h0 = (p0 & 0x80008000u) | ((p0 & 0x7f007f00u) >> 1);
+            const uint32_t h1 = (p1 & 0x80008000u) | ((p1 & 0x7f007f00u) >> 1);
+            lo = __half22float2(*reinterpret_cast<const half2 *>(&h0));
+            hi = __half22float2(*reinterpret_cast<const half2 *>(&h1));
+        };
+#pragma unroll 2
+        for (int blk = 0; blk < numBlocks; ++blk) {
+            const uint8_t *blkData = baseB + size_t(blk) * (128 + sizeof(float));
+            const float blkScale = __ldg(reinterpret_cast<const float *>(blkData + 128));
+            const uint32_t *wp = reinterpret_cast<const uint32_t *>(blkData + (hl << 3));
+            const uint32_t bb0 = __ldg(wp);
+            const uint32_t bb1 = __ldg(wp + 1);
+            float2 f01, f23, f45, f67;
+            decode4(bb0, f01, f23);
+            decode4(bb1, f45, f67);
+            const int col = (blk << 7) + (hl << 3);
+            const float *ap = A + col;
             const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
             const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
             const float d0 = fmaf(a0.x, f01.x, fmaf(a0.y, f01.y, fmaf(a0.z, f23.x, a0.w * f23.y)));
             const float d1 = fmaf(a1.x, f45.x, fmaf(a1.y, f45.y, fmaf(a1.z, f67.x, a1.w * f67.y)));
-            acc[r] = fmaf(d0 + d1, blkScale, acc[r]);
+            acc[0] = fmaf(d0 + d1, blkScale, acc[0]);
         }
     }
     const float bVal = bias ? __ldg(bias + row) : 0.0f;
@@ -1683,7 +1734,7 @@ void FastllmSm75GemvFp32Fp8Block128WarpWideKernel(
 
 void LaunchFastllmGemmFp16FP8E4M3Block128(half *input, uint8_t *weight, half *output, half *bias, int n, int m, int k, int perRow, bool exactRows) {
 #if !defined(USE_ROCM)
-    if (FastllmCudaRuntimeArch() == 75 && n >= 1 && n <= 4 && (m & 127) == 0 &&
+    if (FastllmCudaRuntimeArch() == 75 && n >= 1 && n <= 8 && (m & 127) == 0 &&
         (reinterpret_cast<uintptr_t>(input) & 15u) == 0u) {
         const int grid8 = (k + 7) >> 3;
         switch (n) {
@@ -1691,6 +1742,10 @@ void LaunchFastllmGemmFp16FP8E4M3Block128(half *input, uint8_t *weight, half *ou
             case 2: FastllmSm75GemvHalfFp8Block128WarpKernel<2><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
             case 3: FastllmSm75GemvHalfFp8Block128WarpKernel<3><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
             case 4: FastllmSm75GemvHalfFp8Block128WarpKernel<4><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
+            case 5: FastllmSm75GemvHalfFp8Block128WarpKernel<5><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
+            case 6: FastllmSm75GemvHalfFp8Block128WarpKernel<6><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
+            case 7: FastllmSm75GemvHalfFp8Block128WarpKernel<7><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
+            case 8: FastllmSm75GemvHalfFp8Block128WarpKernel<8><<<grid8, 128, 0, cudaStreamPerThread>>>(input, weight, output, bias, m, k, perRow); return;
         }
     }
 #endif
@@ -1810,8 +1865,8 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
         if ((reinterpret_cast<uintptr_t>(cudaInput) & 15u) == 0u) {
             const int perRow = m + (m >> 7) * (int)sizeof(float);
             const int grid8 = (k + 7) >> 3;
-            for (int off = 0; off < n; off += 4) {
-                const int chunk = std::min(4, n - off);
+            for (int off = 0; off < n; off += 8) {
+                const int chunk = std::min(8, n - off);
                 const float *inP = cudaInput + (size_t)off * m;
                 float *outP = cudaOutput + (size_t)off * k;
                 switch (chunk) {
@@ -1819,6 +1874,10 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
                     case 2: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<2><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
                     case 3: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<3><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
                     case 4: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<4><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 5: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<5><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 6: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<6><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 7: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<7><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
+                    case 8: FastllmSm75GemvFp32Fp8Block128WarpWideKernel<8><<<grid8, 128, 0, cudaStreamPerThread>>>(inP, (const uint8_t *)weight.cudaData, outP, cudaBiasPtr, m, k, perRow); break;
                 }
             }
             FastllmCudaFinishInput(input, cudaInput);
@@ -3943,13 +4002,11 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
                 Fp8HalfRingSlot slots[4];
                 int nextEvict = 0;
             };
-            static std::mutex s_fp8HalfRingMu;
-            static std::map<int, Fp8HalfRing> s_fp8HalfRingMap;
+            thread_local std::map<int, Fp8HalfRing> s_fp8HalfRingMap;
             const int dev = FastllmCudaGetDevice();
             half *cachedPtr = nullptr;
             bool cacheHit = false;
             {
-                std::lock_guard<std::mutex> lock(s_fp8HalfRingMu);
                 Fp8HalfRing &ring = s_fp8HalfRingMap[dev];
                 for (int si = 0; si < 4; ++si) {
                     if (ring.slots[si].buf != nullptr && ring.slots[si].bytes >= fullNeedBytes &&
@@ -3995,7 +4052,7 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
                                       m, cudaInput, BType,
                                       m, &h_beta,
                                       cudaOutput, CType,
-                                      k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+                                      k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 if (status != CUBLAS_STATUS_SUCCESS) {
                     printf("Error: cublas error.\n");
                     throw("cublas error");

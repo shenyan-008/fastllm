@@ -276,6 +276,7 @@ namespace fastllm {
             // Token IDs cannot identify image/video embeddings or M-RoPE state.
             // Keep this flag through decode, including direct C++ forwards.
             bool hasMultimodalInput = false;
+            bool mmDecodeScalarReady = false;
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
             std::vector<int> processedTokens;
@@ -455,8 +456,13 @@ namespace fastllm {
             // Actual temperature-scaled draft distribution, as in Qwen3.5.
             Data proposalLogits;
             Data proposalLogsumexp;
+            Data proposalSparseIds;
+            Data proposalSparseProbs;
+            std::vector<int> sparseProposalIds;
+            std::vector<float> sparseProposalProbs;
             float proposalTemperature = 1.0f;
             bool sampleProposal = false;
+            bool sparseProposal = false;
             int proposalCount = 0;
             std::shared_ptr<MtpDraftCudaGraphState> draftGraphState;
             std::shared_ptr<void> verificationSampler;

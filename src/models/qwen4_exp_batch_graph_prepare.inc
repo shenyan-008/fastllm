@@ -156,7 +156,11 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
 
-        const bool deferLinear = indirectVerify && hasDFlash && capture && firstLayer == 0 && endLayer == block_cnt;
+        static const bool enableDeferLinear = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_DEFER_LINEAR");
+            return !(e && e[0] == '0');
+        }();
+        const bool deferLinear = indirectVerify && enableDeferLinear && capture && firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
         graph.verification.usedDeferredLinearSlot = deferLinear ? state.deferredLinearSlot : 0;
         if (deferLinear && int(state.deferredLinearUpdates[state.deferredLinearSlot].size()) != block_cnt) {
