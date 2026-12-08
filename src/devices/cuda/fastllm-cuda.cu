@@ -5263,9 +5263,11 @@ static bool FastllmCudaBufferReadyForReuseLocked(
         return true;
     }
     // A bounded backing pool cannot rely on a driver allocation's implicit
-    // synchronization. On pressure, wait only for already-retired storage;
+    // synchronization. On OOM pressure / pool drain (waitForRelease=true), wait
+    // for all already-retired buffers (including regular bigBuffers!) so idle
+    // multi-hundred-MB blocks are actually reclaimed instead of false-OOMing;
     // ordinary allocation scans remain nonblocking.
-    cudaError_t state = waitForRelease && fastllm::IsCudaReservationPointer(buffer.data)
+    cudaError_t state = waitForRelease
         ? cudaEventSynchronize(buffer.reuseReadyEvent) : cudaEventQuery(buffer.reuseReadyEvent);
     if (state == cudaSuccess) {
         buffer.reusePending = false;
