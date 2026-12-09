@@ -42,12 +42,25 @@
 
 namespace {
     struct Fp8Lookup { float values[256]; };
+    struct Fp8LookupHalf { uint16_t values[256]; };
     __global__ void DecodeFp8Lookup(const uint8_t *input, float *output, int count, Fp8Lookup lookup) {
         __shared__ float table[256];
         table[threadIdx.x] = lookup.values[threadIdx.x];
         __syncthreads();
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i < count) output[i] = table[input[i]];
+    }
+    __global__ void DecodeFp8LookupHalfVec4(const uint32_t * __restrict__ input4, uint2 * __restrict__ output4, int count4, Fp8LookupHalf lookup) {
+        __shared__ uint16_t table[256];
+        table[threadIdx.x] = lookup.values[threadIdx.x];
+        __syncthreads();
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < count4) {
+            const uint32_t v = __ldg(input4 + i);
+            const uint32_t lo = uint32_t(table[v & 0xFFu]) | (uint32_t(table[(v >> 8) & 0xFFu]) << 16);
+            const uint32_t hi = uint32_t(table[(v >> 16) & 0xFFu]) | (uint32_t(table[(v >> 24) & 0xFFu]) << 16);
+            output4[i] = make_uint2(lo, hi);
+        }
     }
 
     struct PageTableTile {
@@ -230,6 +243,20 @@ bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, 
     Fp8Lookup table;
     std::copy_n(lookup, 256, table.values);
     DecodeFp8Lookup<<<(count-1)/256+1,256,0,cudaStreamPerThread>>>(input, output, count, table);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaDecodeFp8LookupHalf(const uint8_t *input, void *outputHalf, int count, const float *lookup) {
+    if (!input || !outputHalf || count <= 0 || !lookup || (count & 3) != 0 ||
+        (uintptr_t(input) & 3u) != 0u || (uintptr_t(outputHalf) & 7u) != 0u) return false;
+    Fp8LookupHalf table;
+    for (int i = 0; i < 256; ++i) {
+        const half h = __float2half_rn(lookup[i]);
+        table.values[i] = *reinterpret_cast<const uint16_t *>(&h);
+    }
+    const int count4 = count >> 2;
+    DecodeFp8LookupHalfVec4<<<(count4 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint32_t *>(input), reinterpret_cast<uint2 *>(outputHalf), count4, table);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -16215,8 +16242,8 @@ bool FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
         if (!quantOnMain) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpHcReady[sl][rank], 0);
         }
-        const int quantBlocks = (sliceGroups + 3) / 4;
         uint8_t *qBuf = g_qwen4Tp4P2P.dRed[sl][rank];
+        const int quantBlocks = (sliceGroups + 3) / 4;
         Qwen4Tp4QuantGroup128Kernel<<<quantBlocks, 128, 0, qStream>>>(
             reinterpret_cast<const half *>(mixedBase) + myOffElems,
             reinterpret_cast<int8_t *>(qBuf), reinterpret_cast<half *>(qBuf + sliceQBytes), sliceGroups);
@@ -17427,7 +17454,9 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         const fastllm::Data *gate, fastllm::Data &output, float scale,
         int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
         void (*tp4BarrierFn)(void *), void *tp4BarrierCtx,
-        void (*pairBarrierFn)(void *), void *pairBarrierCtx) {
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx,
+        void (*onHalf0ReadyFn)(void *) = nullptr, void *onHalf0ReadyCtx = nullptr,
+        void (*onQuarter2ReadyFn)(void *) = nullptr, void *onQuarter2ReadyCtx = nullptr) {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
@@ -17593,6 +17622,8 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
 
     const float roundedScale = __half2float(__float2half_rn(scale));
     const uint32_t *masksAsU32 = reinterpret_cast<const uint32_t *>(planMasks8);
+    const int qMergeBlocks = (qRows * 4 + 7) / 8;
+    const bool doMidPipe = (onHalf0ReadyFn != nullptr && onQuarter2ReadyFn != nullptr);
     for (int q = 0; q < 4; ++q) {
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairQPush[q][peer], 0);
         if (useBq4) {
@@ -17653,13 +17684,31 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
                 static_cast<const uint8_t *>(localLse.cudaData) + srcL, dev, lseRowBytes, dmaOStream);
         }
         cudaEventRecord(g_qwen4Tp4P2P.evPairOPush[q][rank], dmaOStream);
+        if (doMidPipe && q == 1) {
+            // Wave 3C: Half 0 (q=0,1) complete -> MergeGate(0,1) -> o_proj(H0)+RS(H0) BEFORE q=2 so q=2 hides RS(H0)!
+            pairBarrierFn(pairBarrierCtx);
+            for (int mq = 0; mq < 2; ++mq) {
+                cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairOPush[mq][peer], 0);
+                Qwen4PairSplitKvMergeGateKernel<<<qMergeBlocks, 256, 0, stream>>>(
+                    static_cast<const half *>(localO.cudaData),
+                    reinterpret_cast<const float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerO.cudaData),
+                    reinterpret_cast<const float2 *>(peerLse.cudaData),
+                    gatePtr, static_cast<half *>(output.cudaData),
+                    rows, localHalf, mq * qRows, qRows);
+            }
+            onHalf0ReadyFn(onHalf0ReadyCtx);
+        } else if (doMidPipe && q == 2) {
+            // Wave 3C: RS(H0) hid behind q=2 -> run Mid-Block MLP-HC(H0)+AG(H0) BEFORE q=3 so q=3 hides AG(H0)!
+            onQuarter2ReadyFn(onQuarter2ReadyCtx);
+        }
     }
 
-    // Barrier #3 (Pair): ensures evPairOPush[0..3][peer] are recorded before MergeGate waits on them.
+    // Barrier #3 (Pair): ensures evPairOPush[peer] are recorded before MergeGate waits on them.
     pairBarrierFn(pairBarrierCtx);
 
-    const int qMergeBlocks = (qRows * 4 + 7) / 8;
-    for (int q = 0; q < 4; ++q) {
+    const int mergeStartQ = doMidPipe ? 2 : 0;
+    for (int q = mergeStartQ; q < 4; ++q) {
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairOPush[q][peer], 0);
         Qwen4PairSplitKvMergeGateKernel<<<qMergeBlocks, 256, 0, stream>>>(
             static_cast<const half *>(localO.cudaData),

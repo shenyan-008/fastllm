@@ -109,6 +109,7 @@ namespace fastllm {
             }
         }
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
+        const uint8_t *sharedPleRawHost = nullptr;
     };
     extern thread_local const Data *g_qwen4MmPrecomputedEmbed;
     extern thread_local const Qwen4VisualPatch *g_qwen4MmVisualPatch;

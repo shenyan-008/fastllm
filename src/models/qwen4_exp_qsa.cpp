@@ -91,7 +91,9 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         const fastllm::Data *gate, fastllm::Data &output, float scale,
         int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
         void (*tp4BarrierFn)(void *), void *tp4BarrierCtx,
-        void (*pairBarrierFn)(void *), void *pairBarrierCtx);
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx,
+        void (*onHalf0ReadyFn)(void *) = nullptr, void *onHalf0ReadyCtx = nullptr,
+        void (*onQuarter2ReadyFn)(void *) = nullptr, void *onQuarter2ReadyCtx = nullptr);
 struct Qwen4SpHcPipeHook {
     int rank;
     const int *devs;
@@ -102,6 +104,12 @@ struct Qwen4SpHcPipeHook {
     int totalRows;
     int halfSpRows;
     bool canPreRs0;
+    void (*runAttnHcH1Fn)(void *);
+    void *runAttnHcH1Ctx;
+    bool attnHcH1Done;
+    void (*runMlpHcH0Fn)(void *);
+    void *runMlpHcH0Ctx;
+    bool mlpHcH0Done;
 };
 extern thread_local Qwen4SpHcPipeHook *g_qwen4SpHcPipe;
 #endif
@@ -1602,6 +1610,11 @@ namespace fastllm {
         const int sequence = input.dims[1];
         if (!IsActiveFullAttentionLayer(stateLayer)) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (g_qwen4SpHcPipe && g_qwen4SpHcPipe->runAttnHcH1Fn && !g_qwen4SpHcPipe->attnHcH1Done) {
+                g_qwen4SpHcPipe->runAttnHcH1Fn(g_qwen4SpHcPipe->runAttnHcH1Ctx);
+                g_qwen4SpHcPipe->attnHcH1Done = true;
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, 1);
+            }
             if (g_qwen4SpHcPipe && g_qwen4SpHcPipe->pendingAgSlot && *g_qwen4SpHcPipe->pendingAgSlot >= 0) {
                 FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, *g_qwen4SpHcPipe->pendingAgSlot);
                 *g_qwen4SpHcPipe->pendingAgSlot = -1;
@@ -1670,7 +1683,9 @@ namespace fastllm {
         Qwen4PrefillTemporaries({&qGate, &query, &key, &value, &gate});
         bool qkvProjectedH0 = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (g_qwen4SpHcPipe && g_qwen4SpHcPipe->pendingAgSlot && *g_qwen4SpHcPipe->pendingAgSlot >= 0 &&
+        const bool hasDeferredAttnHcH1 = g_qwen4SpHcPipe && g_qwen4SpHcPipe->runAttnHcH1Fn && !g_qwen4SpHcPipe->attnHcH1Done;
+        const bool hasPendingAg = g_qwen4SpHcPipe && g_qwen4SpHcPipe->pendingAgSlot && *g_qwen4SpHcPipe->pendingAgSlot >= 0;
+        if ((hasDeferredAttnHcH1 || hasPendingAg) &&
             !skipOutput && !projections && batch == 1 && sequence == g_qwen4SpHcPipe->totalRows &&
             typedInput.dataDevice == DataDevice::CUDA && typedInput.dataType == DataType::FLOAT16 &&
             typedInput.dims.size() == 3 && typedInput.dims[0] == 1 && typedInput.dims[1] == sequence) {
@@ -1701,15 +1716,32 @@ namespace fastllm {
             makeSlice(q0, qGate, 0, qW);
             makeSlice(k0, key, 0, kW);
             makeSlice(v0, value, 0, vW);
-            FullAttentionProjections prep0{&q0, &k0, &v0};
-            // Overlap QKV(Half 0) with MLP-HC AG(Half 1)!
-            ProjectFullAttention(attention, in0, prep0);
-            FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, *g_qwen4SpHcPipe->pendingAgSlot);
-            *g_qwen4SpHcPipe->pendingAgSlot = -1;
+            if (hasDeferredAttnHcH1) {
+                // Wave 3C: q_proj(H0) hides prev MoE RS(H1) -> AttnHc(H1)+AG(1) -> k/v_proj(H0) hides AG(1)!
+                Linear(in0, this->weight[attention + "q_proj.weight"], Data(), q0);
+                g_qwen4SpHcPipe->runAttnHcH1Fn(g_qwen4SpHcPipe->runAttnHcH1Ctx);
+                g_qwen4SpHcPipe->attnHcH1Done = true;
+                Linear(in0, this->weight[attention + "k_proj.weight"], Data(), k0);
+                Linear(in0, this->weight[attention + "v_proj.weight"], Data(), v0);
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, 1);
+            } else {
+                FullAttentionProjections prep0{&q0, &k0, &v0};
+                // Overlap QKV(Half 0) with MLP-HC AG(Half 1)!
+                ProjectFullAttention(attention, in0, prep0);
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, *g_qwen4SpHcPipe->pendingAgSlot);
+                *g_qwen4SpHcPipe->pendingAgSlot = -1;
+            }
             qkvProjectedH0 = true;
-        } else if (g_qwen4SpHcPipe && g_qwen4SpHcPipe->pendingAgSlot && *g_qwen4SpHcPipe->pendingAgSlot >= 0) {
-            FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, *g_qwen4SpHcPipe->pendingAgSlot);
-            *g_qwen4SpHcPipe->pendingAgSlot = -1;
+        } else {
+            if (hasDeferredAttnHcH1) {
+                g_qwen4SpHcPipe->runAttnHcH1Fn(g_qwen4SpHcPipe->runAttnHcH1Ctx);
+                g_qwen4SpHcPipe->attnHcH1Done = true;
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, 1);
+            }
+            if (hasPendingAg) {
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, *g_qwen4SpHcPipe->pendingAgSlot);
+                *g_qwen4SpHcPipe->pendingAgSlot = -1;
+            }
         }
         g_allowPendingQsaAsync = !skipOutput;
 #endif
@@ -1896,6 +1928,9 @@ namespace fastllm {
             pastKey.pagedKVCacheData->kvShardHalf >= 0 && threadTpRank >= 0 &&
             threadTpOwner && threadTpOwner->devices.size() == 4;
         bool fusedQsaAsync = false;
+        bool qsaMidOProjH0Done = false;
+        Data qsaMidOWScr;
+        Data *qsaMidOWPtr = nullptr;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (g_pendingQsaAsync.active) {
             PendingQsaAsync p = g_pendingQsaAsync;
@@ -1908,10 +1943,66 @@ namespace fastllm {
                 struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.rank >> 1};
                 auto tp4Bar = [](void *c) { static_cast<ThreadTpState *>(c)->Barrier(); };
                 auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
-                fusedQsaAsync = FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
-                    p.rank, p.devices4, query, pastKey, pastValue, &gate, gatedContext,
-                    attentionScale, p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
-                    tp4Bar, tp, pairBar, &pairCtx);
+                Data &oWeightPre = this->weight[attention + "o_proj.weight"];
+                const bool useMidQsaMlp = g_qwen4SpHcPipe && g_qwen4SpHcPipe->runMlpHcH0Fn &&
+                    g_qwen4SpHcPipe->canPreRs0 && !outputProjectionInput &&
+                    sequence == g_qwen4SpHcPipe->totalRows && (sequence % 2) == 0 &&
+                    oWeightPre.dims.size() == 2 && gate.dataDevice == DataDevice::CUDA &&
+                    gate.dataType == DataType::FLOAT16 &&
+                    gate.Count(0) == size_t(sequence) * oWeightPre.dims[1];
+                if (useMidQsaMlp) {
+                    const int dev = query.dataDeviceIds.front();
+                    const int halfTotal = sequence / 2;
+                    const int oInW = oWeightPre.dims[1];
+                    const int oOutW = oWeightPre.dims[0];
+                    if (output.dataDevice != DataDevice::CUDA || output.dataType != DataType::FLOAT16 ||
+                        output.dims != std::vector<int>({1, sequence, oOutW}) || !output.cudaData ||
+                        output.expansionBytes < size_t(sequence) * oOutW * sizeof(uint16_t)) {
+                        output.FreeSpace(); output.dataType = DataType::FLOAT16; output.UpdateUnitSize();
+                        output.Resize({1, sequence, oOutW}); output.ToDevice(DataDevice::CUDA, {dev}, false); output.Allocate(false);
+                    }
+                    qsaMidOWPtr = &oWeightPre;
+                    if (oWeightPre.dataType == DataType::FP8_E4M3_BLOCK_128) {
+                        if (Data *d = qwen4::HyperPrefillWeight(oWeightPre, qsaMidOWScr, dev)) qsaMidOWPtr = d;
+                    }
+                    auto onHalf0Ready = [&]() {
+                        auto makeSlice = [&](Data &v, const Data &src, int rowOff, int cols) {
+                            v.isFake = false; v.cudaDataBorrowed = true; v.multiDeviceData = false;
+                            v.dataDevice = DataDevice::CUDA; v.dataDeviceIds = {dev};
+                            v.dataType = DataType::FLOAT16; v.UpdateUnitSize();
+                            v.dims = {1, halfTotal, cols}; v.strides = {size_t(halfTotal) * cols, size_t(cols), 1};
+                            v.expansionDims.clear(); v.expansionSize = size_t(halfTotal) * cols;
+                            v.expansionBytes = v.expansionSize * sizeof(uint16_t);
+                            v.cudaData = static_cast<uint8_t *>(src.cudaData) + size_t(rowOff) * cols * sizeof(uint16_t);
+                        };
+                        Data oIn0, oOut0;
+                        makeSlice(oIn0, gatedContext, 0, oInW);
+                        makeSlice(oOut0, output, 0, oOutW);
+                        Linear(oIn0, *qsaMidOWPtr, Data(), oOut0);
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs) &&
+                            FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                                g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs, output.cudaData,
+                                g_qwen4SpHcPipe->halfSpRows, 0, g_qwen4SpHcPipe->halfSpRows, oOutW, 0,
+                                g_qwen4SpHcPipe->barrierFn, g_qwen4SpHcPipe->barrierCtx),
+                            "Qwen4 Mid-HC QSA pre-RS H0 failed.");
+                        qsaMidOProjH0Done = true;
+                    };
+                    auto onQuarter2Ready = [&]() {
+                        g_qwen4SpHcPipe->runMlpHcH0Fn(g_qwen4SpHcPipe->runMlpHcH0Ctx);
+                        g_qwen4SpHcPipe->mlpHcH0Done = true;
+                    };
+                    fusedQsaAsync = FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
+                        p.rank, p.devices4, query, pastKey, pastValue, &gate, gatedContext,
+                        attentionScale, p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                        tp4Bar, tp, pairBar, &pairCtx,
+                        [](void *c) { (*static_cast<decltype(onHalf0Ready)*>(c))(); }, &onHalf0Ready,
+                        [](void *c) { (*static_cast<decltype(onQuarter2Ready)*>(c))(); }, &onQuarter2Ready);
+                } else {
+                    fusedQsaAsync = FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
+                        p.rank, p.devices4, query, pastKey, pastValue, &gate, gatedContext,
+                        attentionScale, p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                        tp4Bar, tp, pairBar, &pairCtx);
+                }
                 if (fusedQsaAsync) fusedOutput = true;
             }
             if (!fusedQsaAsync) {
@@ -2096,20 +2187,35 @@ namespace fastllm {
             makeSlice(oOut0, output, 0, oOutW);
             makeSlice(oIn1, oSrc, halfTotal, oInW);
             makeSlice(oOut1, output, halfTotal, oOutW);
-            Data *oWPtr = &oWeight;
-            if (oWeight.dataType == DataType::FP8_E4M3_BLOCK_128) {
+            Data *oWPtr = qsaMidOWPtr ? qsaMidOWPtr : &oWeight;
+            if (!qsaMidOWPtr && oWeight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                 if (Data *d = qwen4::HyperPrefillWeight(oWeight, oWScr, dev)) oWPtr = d;
             }
-            Linear(oIn0, *oWPtr, Data(), oOut0);
-            AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs) &&
-                FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
-                    g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs, output.cudaData,
-                    g_qwen4SpHcPipe->halfSpRows, 0, g_qwen4SpHcPipe->halfSpRows, oOutW, 0,
-                    g_qwen4SpHcPipe->barrierFn, g_qwen4SpHcPipe->barrierCtx),
-                "Qwen4 SP-HC QSA pre-RS H0 failed.");
-            *g_qwen4SpHcPipe->preStartedRs0Slot = 0;
-            Linear(oIn1, *oWPtr, Data(), oOut1);
-            deferredPrefillAllReduceData = &output;
+            if (qsaMidOProjH0Done && g_qwen4SpHcPipe->mlpHcH0Done) {
+                // Wave 3C: o_proj(H0), RS(H0), and MLP-HC(H0)+AG(H0) already completed during q=2 & q=3!
+                Linear(oIn1, *oWPtr, Data(), oOut1);
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(g_qwen4SpHcPipe->rank, 0);
+                uint8_t *outH1 = static_cast<uint8_t *>(output.cudaData) +
+                    size_t(halfTotal) * oOutW * sizeof(uint16_t);
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs) &&
+                    FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                        g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs, outH1,
+                        g_qwen4SpHcPipe->halfSpRows, 0, g_qwen4SpHcPipe->halfSpRows, oOutW, 1,
+                        g_qwen4SpHcPipe->barrierFn, g_qwen4SpHcPipe->barrierCtx),
+                    "Qwen4 Mid-HC QSA pre-RS H1 failed.");
+                deferredPrefillAllReduceData = nullptr;
+            } else {
+                Linear(oIn0, *oWPtr, Data(), oOut0);
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs) &&
+                    FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                        g_qwen4SpHcPipe->rank, g_qwen4SpHcPipe->devs, output.cudaData,
+                        g_qwen4SpHcPipe->halfSpRows, 0, g_qwen4SpHcPipe->halfSpRows, oOutW, 0,
+                        g_qwen4SpHcPipe->barrierFn, g_qwen4SpHcPipe->barrierCtx),
+                    "Qwen4 SP-HC QSA pre-RS H0 failed.");
+                *g_qwen4SpHcPipe->preStartedRs0Slot = 0;
+                Linear(oIn1, *oWPtr, Data(), oOut1);
+                deferredPrefillAllReduceData = &output;
+            }
             const auto qT4 = subNow();
             if (doSub) {
                 sQsaMask += subMs(qT0, qT1);

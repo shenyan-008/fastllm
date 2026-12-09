@@ -6755,7 +6755,7 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
 
     const int ldRow = tid >> 2; // 0..63
     const int ldColC = tid & 3; // 0..3 (8 halfs = 16B)
-    const int ldSwiz = ldColC ^ (ldRow & 3);
+    const int ldSwiz = ldColC ^ ((ldRow >> 1) & 3);
     const int globalRowA = mBase + ldRow;
     const bool validRowA = (globalRowA < N);
     const half *aRowPtr = validRowA ? (lowRank + size_t(globalRowA) * 256) : nullptr;
@@ -6799,7 +6799,7 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
 #pragma unroll
                 for (int wm = 0; wm < 2; ++wm) {
                     const int row = warpM * 32 + wm * 16 + rA;
-                    const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                    const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
                     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.mma.sA[stageA][row][chunk * 8]));
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                  : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -6808,7 +6808,7 @@ __global__ __launch_bounds__(256, 2) void FastllmQwen4FusedHyperUpMixSm75Kernel(
                 unsigned bF[4];
                 {
                     const int row = warpN * 16 + rB;
-                    const int chunk = (kh * 2 + cBBit) ^ (row & 3);
+                    const int chunk = (kh * 2 + cBBit) ^ ((row >> 1) & 3);
                     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.mma.sB[stageB][row][chunk * 8]));
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                  : "=r"(bF[0]), "=r"(bF[1]), "=r"(bF[2]), "=r"(bF[3])
