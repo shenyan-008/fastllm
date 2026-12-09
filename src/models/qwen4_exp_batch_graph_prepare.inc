@@ -598,6 +598,8 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                     static_cast<uint8_t *>(g.indirectSpecUpload.storage.cudaData) + g.gdnSpecBaseOffset,
                     hostBase + g.gdnSpecBaseOffset, g.gdnSpecTotalBytes),
                     "Qwen4 indirect GDN spec delta upload failed.");
+                g.indirectSpecUpload.EnsureReadyEventOnDevice(device);
+                FastllmCudaEventRecordCurrentThread(g.indirectSpecUpload.ready);
             }
             g.indirectGdnCacheKey = g.indirectGdnTmpKey;
         }

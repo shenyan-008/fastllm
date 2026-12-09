@@ -67,17 +67,58 @@ struct Qwen4ExpModel::RequestBatchState {
         }
         peakRows[phase] = std::max(peakRows[phase], rows);
         if (isIndirect) {
-            // Persistent indirect graphs are keyed solely by (batch, rowsPerReq) and
-            // reused across all waves and tail shrinks without recapture.
-            const size_t maxEntries = std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
+            // Retain batch=1 alongside at most two recently-used multi-request batch
+            // sizes (e.g. bs=4 and bs=3 during MTP pending-token alternation) so waves
+            // avoid ping-pong recaptures without pinning all batch sizes simultaneously.
+            const uint64_t reqBatch = key[1];
             if (!variants.count(key)) {
+                bool evicted = false;
+                if (reqBatch > 1) {
+                    std::map<uint64_t, uint64_t> batchLastUsed;
+                    for (const auto &kv : variants) {
+                        if (kv.first.size() == 3 && kv.first[0] == kIndirectKeyTag &&
+                            kv.first[1] > 1 && kv.first[1] != reqBatch) {
+                            auto &lu = batchLastUsed[kv.first[1]];
+                            lu = std::max(lu, kv.second.used);
+                        }
+                    }
+                    while (batchLastUsed.size() >= 2) {
+                        auto victim = batchLastUsed.begin();
+                        for (auto it = batchLastUsed.begin(); it != batchLastUsed.end(); ++it) {
+                            if (it->second < victim->second) victim = it;
+                        }
+                        const uint64_t evictBatch = victim->first;
+                        batchLastUsed.erase(victim);
+                        for (auto it = variants.begin(); it != variants.end();) {
+                            if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag &&
+                                it->first[1] == evictBatch) {
+                                if (!evicted) {
+                                    FastllmCudaSyncCurrentThreadStream();
+                                    evicted = true;
+                                }
+                                it = variants.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                }
+                const size_t maxEntries = std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
                 while (!variants.empty() && variants.size() >= maxEntries) {
                     auto oldest = variants.end();
                     for (auto it = variants.begin(); it != variants.end(); ++it) {
+                        if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag && it->first[1] == 1) continue;
                         if (oldest == variants.end() || it->second.used < oldest->second.used) oldest = it;
                     }
                     if (oldest == variants.end()) break;
+                    if (!evicted) {
+                        FastllmCudaSyncCurrentThreadStream();
+                        evicted = true;
+                    }
                     variants.erase(oldest);
+                }
+                if (evicted) {
+                    FastllmCudaTrimBigBufferCurrentDevice();
                 }
             }
             auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
@@ -126,6 +167,36 @@ struct Qwen4ExpModel::RequestBatchState {
             if (owns) it = phase.second.erase(it); else ++it;
         }
     }
+    bool EvictMultiBatch() {
+        std::set<int> touchedDevices;
+        bool evicted = false;
+        for (auto &phase : graphs) {
+            for (auto it = phase.second.begin(); it != phase.second.end();) {
+                const bool isInd = it->first.size() == 3 && it->first[0] == kIndirectKeyTag;
+                const bool multiBatch = isInd ? (it->first[1] > 1) : (it->first.size() > 2);
+                if (multiBatch) {
+                    const int dev = (it->second.graph && it->second.graph->device >= 0)
+                        ? it->second.graph->device : FastllmCudaGetDevice();
+                    if (touchedDevices.insert(dev).second) {
+                        Qwen4CudaDeviceGuard g({dev});
+                        ForceDeviceSync();
+                    }
+                    {
+                        Qwen4CudaDeviceGuard g({dev});
+                        it = phase.second.erase(it);
+                    }
+                    evicted = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (int dev : touchedDevices) {
+            Qwen4CudaDeviceGuard g({dev});
+            FastllmCudaTrimBigBufferCurrentDevice();
+        }
+        return evicted;
+    }
 #endif
     std::map<int, HybridMoeBatch> experts;
 };
@@ -143,6 +214,19 @@ void Qwen4ExpModel::ClearServingBatchGraphs() {
 #ifdef USE_CUDA
     std::lock_guard<std::mutex> guard(stateMutex);
     servingBatchState.reset();
+#endif
+}
+
+void Qwen4ExpModel::EvictMultiBatchServingGraphs() {
+#ifdef USE_CUDA
+    std::shared_ptr<RequestBatchState> batchState;
+    {
+        std::lock_guard<std::mutex> guard(stateMutex);
+        batchState = servingBatchState;
+    }
+    if (batchState) {
+        batchState->EvictMultiBatch();
+    }
 #endif
 }
 
@@ -508,6 +592,12 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
             std::lock_guard<std::mutex> guard(stateMutex);
             r.state = &requestStates[&r.cache->front().first];
             requestStates[&caches[i]->front().first].cacheOwner = caches[i];
+        }
+        if (seqLens[i] == 1 && r.state->hasMultimodalInput && r.state->mmDecodeScalarReady &&
+            r.state->mropePositionDelta != 0.0f &&
+            r.position.dataDevice == CPU && r.position.dataType == FLOAT32 && r.position.cpuData) {
+            float *posData = reinterpret_cast<float *>(r.position.cpuData);
+            for (uint64_t p = 0; p < r.position.Count(0); ++p) posData[p] += r.state->mropePositionDelta;
         }
         const bool usesMtp = !r.state->mtpDisabled && MtpSupportsGenerationConfig(*r.config);
         if (threadTpState) {
@@ -1791,7 +1881,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         tp.votes[0] = exactOk ? 1 : 0;
                     }
                     tp.Barrier();
-                    if (tp.votes[0] != 0) {
+                    const bool sparseExactOk = (tp.votes[0] != 0);
+                    if (sparseExactOk) {
                         for (size_t b = 0; b < frames.size(); ++b) {
                             auto &f = *frames[b]->work;
                             *f.allVerificationTokens = tp.sharedVerifiedTokens[b];
@@ -1802,6 +1893,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         }
                         sparseDone = true;
                     }
+                    // Keep tp.votes[0] and shared verification buffers intact until
+                    // every rank finishes reading them before any later ThreadTpAllTrue.
+                    tp.Barrier();
                 }
             }
             if (!sparseDone) {
@@ -2575,6 +2669,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         const int phaseId = dc ? ((dc->sparseSampled ? 30 : (dc->sampled ? 20 : 10)) + dc->step) : 0;
         auto &owned = pool.Select(phaseId, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
         if (PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = owned.get();
+        if (threadTpRank >= 0 && !ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
     }
     if (!graph && dc == nullptr) {
         RequestBatchState::Key key;
@@ -2710,7 +2805,6 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     auto &multiHidden = localMultiHidden; auto &logits = localLogits;
 #endif
     if (!mtpDraftLmHeadReady) PrepareMtpDraftLmHeadWeight();
-    static bool cachedAllDraftHeadReady = false;
     if (!cachedAllDraftHeadReady && mtpDraftLmHeadReady) {
         cachedAllDraftHeadReady = ThreadTpAllTrue(mtpDraftLmHeadReady);
     }

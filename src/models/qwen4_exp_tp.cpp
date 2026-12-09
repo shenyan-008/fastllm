@@ -1671,6 +1671,10 @@ namespace fastllm {
                                 }
                             }
                             state.mmDecodeScalarReady = true;
+                            if (state.mtpState) {
+                                state.mtpState->targetCheckpoint.request.indexerTailPositionTensors.clear();
+                                state.mtpState->targetCheckpointPrepared = false;
+                            }
                         }
                     }
                 }

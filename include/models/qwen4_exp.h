@@ -103,6 +103,8 @@ namespace fastllm {
                 const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                 std::vector<float> *logits, int &outputToken) override;
 
+        bool NeedAttentionMask(int qlen, int klen) override;
+
         void WarmUp() override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
@@ -164,6 +166,7 @@ namespace fastllm {
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
         void ClearServingBatchGraphs();
+        void EvictMultiBatchServingGraphs();
         bool HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft = false) const;
         bool HasPendingOutputTokens(const Data *cacheKey) const;
         void PreCaptureServingGraphs();
@@ -277,6 +280,7 @@ namespace fastllm {
             // Keep this flag through decode, including direct C++ forwards.
             bool hasMultimodalInput = false;
             bool mmDecodeScalarReady = false;
+            float mropePositionDelta = 0.0f;
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
             std::vector<int> processedTokens;
@@ -636,6 +640,7 @@ namespace fastllm {
         bool mtpDraftSubsetAttempted = false;
         bool mtpDraftLmHeadReady = false;
         bool mtpDraftLmHeadAttempted = false;
+        bool cachedAllDraftHeadReady = false;
 
         void PrepareWeights();
         void PrepareMtpDraftLmHeadWeight();

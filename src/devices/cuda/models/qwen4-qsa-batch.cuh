@@ -1660,8 +1660,15 @@ bool FastllmCudaQwen4QSABatchGraph(
         for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.positions,r.scores})
             if (!onDevice(*d,FLOAT32)) return false;
         if (!onDevice(*r.blocks, r.blocks->dataType) || !Qwen4ValidIndexDataType(*r.blocks)) return false;
-        for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected})
-            if (!owners.insert(d->cudaData).second || &output == d) return false;
+        const bool pagedIndex = r.blocks->isFake && !r.blocks->isPagedKVCache &&
+            r.blocks->pagedKVCacheData != nullptr && r.blocks->pagedKVCacheData->auxiliaryPages != nullptr;
+        for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected}) {
+            if (&output == d) return false;
+            // A paged index view shares r.key->cudaData (its page table) while its
+            // payload lives in pagedKVCacheData->auxiliaryPages.
+            if (d == r.blocks && pagedIndex) continue;
+            if (!owners.insert(d->cudaData).second) return false;
+        }
         const auto &tailCapacity = r.tailKeys->expansionDims.empty() ? r.tailKeys->dims : r.tailKeys->expansionDims;
         const auto &positionCapacity = r.tailPositions->expansionDims.empty() ? r.tailPositions->dims : r.tailPositions->expansionDims;
         if (!onDevice(*r.meta,INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected,INT32) ||
@@ -1674,7 +1681,7 @@ bool FastllmCudaQwen4QSABatchGraph(
             r.blocks->strides != std::vector<uint64_t>{uint64_t(indexDim),1}) return false;
         const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
         if (cap <= 0 || cap < (int64_t(r.key->dims[1]) + r.rows) / ratio ||
-            r.scores->dims != std::vector<int>{r.rows,cap} ||
+            r.scores->Count(0) < uint64_t(r.rows) * cap ||
             r.selected->dims != std::vector<int>{r.rows,budget/ratio} ||
             (r.rawKeyCapture && (!onDevice(*r.rawKeyCapture,FLOAT32) ||
                 !dense(*r.rawKeyCapture) || r.rawKeyCapture->Count(0) != uint64_t(r.rows)*indexDim ||
