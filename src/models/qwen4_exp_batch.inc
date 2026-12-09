@@ -53,10 +53,12 @@ struct Qwen4ExpModel::RequestBatchState {
     static Key IndirectKey(size_t batch, int rowsPerRequest) {
         return {kIndirectKeyTag, uint64_t(batch), uint64_t(rowsPerRequest)};
     }
+    mutable std::mutex mutex;
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
-    std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity) {
+    std::shared_ptr<BatchGraph> Select(int phase, const Key &key, int capacity) {
+        std::lock_guard<std::mutex> lock(mutex);
         auto &variants = graphs[phase];
         const bool isIndirect = key.size() == 3 && key[0] == kIndirectKeyTag;
         size_t rows = 0;
@@ -155,7 +157,32 @@ struct Qwen4ExpModel::RequestBatchState {
         auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
         return entry.graph;
     }
+    void Store(int phase, const Key &key, const std::shared_ptr<BatchGraph> &graph) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto ph = graphs.find(phase);
+        if (ph == graphs.end()) return;
+        auto it = ph->second.find(key);
+        if (it != ph->second.end()) {
+            it->second.graph = graph;
+        }
+    }
+    bool HasCapturedIndirect(int batch, int rowsPerRequest, bool draft) const {
+        if (batch <= 0 || rowsPerRequest <= 0) return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto key = IndirectKey(batch, rowsPerRequest);
+        auto checkPhase = [&](int p) {
+            auto ph = graphs.find(p);
+            if (ph == graphs.end()) return false;
+            auto it = ph->second.find(key);
+            return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
+        };
+        if (!draft) return checkPhase(-1);
+        if (checkPhase(0)) return true;
+        if (rowsPerRequest > 1) return checkPhase(30) || checkPhase(20) || checkPhase(10);
+        return (checkPhase(31) && checkPhase(32)) || (checkPhase(21) && checkPhase(22)) || (checkPhase(11) && checkPhase(12));
+    }
     void Remove(const RequestState *state) {
+        std::lock_guard<std::mutex> lock(mutex);
         for (auto &phase : graphs) for (auto it = phase.second.begin(); it != phase.second.end();) {
             if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag) {
                 ++it;
@@ -168,6 +195,7 @@ struct Qwen4ExpModel::RequestBatchState {
         }
     }
     bool EvictMultiBatch() {
+        std::lock_guard<std::mutex> lock(mutex);
         std::set<int> touchedDevices;
         bool evicted = false;
         for (auto &phase : graphs) {
@@ -232,18 +260,13 @@ void Qwen4ExpModel::EvictMultiBatchServingGraphs() {
 
 bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft) const {
 #ifdef USE_CUDA
-    if (!servingBatchState || batch <= 0 || rowsPerRequest <= 0) return false;
-    const auto key = RequestBatchState::IndirectKey(batch, rowsPerRequest);
-    auto checkPhase = [&](int p) {
-        auto ph = servingBatchState->graphs.find(p);
-        if (ph == servingBatchState->graphs.end()) return false;
-        auto it = ph->second.find(key);
-        return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
-    };
-    if (!draft) return checkPhase(-1);
-    if (checkPhase(0)) return true;
-    if (rowsPerRequest > 1) return checkPhase(30) || checkPhase(20) || checkPhase(10);
-    return (checkPhase(31) && checkPhase(32)) || (checkPhase(21) && checkPhase(22)) || (checkPhase(11) && checkPhase(12));
+    std::shared_ptr<RequestBatchState> batchState;
+    {
+        std::lock_guard<std::mutex> guard(const_cast<std::mutex&>(stateMutex));
+        batchState = servingBatchState;
+    }
+    if (!batchState) return false;
+    return batchState->HasCapturedIndirect(batch, rowsPerRequest, draft);
 #else
     (void)batch; (void)rowsPerRequest; (void)draft;
     return false;
@@ -796,10 +819,16 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
 #ifdef USE_CUDA
         const bool stageIndirectVerify = useIndirectVerifyGraph && firstLayer == 0 && endLayer == block_cnt;
-        auto &ownedGraph = frames.front()->work->requestState->batchState->Select(-1 - firstLayer, graphKey, maxBatch);
+        auto &stageBatchState = *frames.front()->work->requestState->batchState;
+        const int stagePhase = -1 - firstLayer;
+        auto ownedGraph = stageBatchState.Select(stagePhase, graphKey, maxBatch);
+        const auto prevOwnedGraph = ownedGraph;
         BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput,
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
+        if (ownedGraph != prevOwnedGraph) {
+            stageBatchState.Store(stagePhase, graphKey, ownedGraph);
+        }
         if (threadTpRank >= 0) {
             if (!ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
             if (graph && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
@@ -2663,12 +2692,16 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     for (size_t i = 1; indirect && i < requests.size(); ++i)
         indirect = ThreadTpAllTrue(draftRows(i) == rowsPerRequest);
     BatchGraph *graph = nullptr;
+    std::shared_ptr<BatchGraph> ownedDraftGraph;
     if (indirect) {
         // All draft steps with this shape execute the same layer. The sampler owns
         // the per-step RNG and proposal slot outside the graph.
         const int phaseId = dc ? ((dc->sparseSampled ? 30 : (dc->sampled ? 20 : 10)) + dc->step) : 0;
-        auto &owned = pool.Select(phaseId, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
-        if (PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = owned.get();
+        const auto indKey = RequestBatchState::IndirectKey(requests.size(), rowsPerRequest);
+        ownedDraftGraph = pool.Select(phaseId, indKey, maxBatch);
+        const auto prevOwned = ownedDraftGraph;
+        if (PrepareBatchGraph(ownedDraftGraph, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = ownedDraftGraph.get();
+        if (ownedDraftGraph != prevOwned) pool.Store(phaseId, indKey, ownedDraftGraph);
         if (threadTpRank >= 0 && !ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
     }
     if (!graph && dc == nullptr) {
@@ -2677,8 +2710,11 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             key.push_back(uint64_t(uintptr_t(requests[i]->state)));
             key.push_back(draftRows(i));
         }
-        auto &owned = pool.Select(requests.front()->state->mtpState->proposals.size(), key, maxBatch);
-        if (PrepareBatchGraph(owned, {}, requests, hidden)) graph = owned.get();
+        const int draftPhase = int(requests.front()->state->mtpState->proposals.size());
+        ownedDraftGraph = pool.Select(draftPhase, key, maxBatch);
+        const auto prevOwned = ownedDraftGraph;
+        if (PrepareBatchGraph(ownedDraftGraph, {}, requests, hidden)) graph = ownedDraftGraph.get();
+        if (ownedDraftGraph != prevOwned) pool.Store(draftPhase, key, ownedDraftGraph);
     }
     if (threadTpRank >= 0) {
         const int gState = (graph == nullptr) ? 0 : (graph->changed ? 1 : 2);

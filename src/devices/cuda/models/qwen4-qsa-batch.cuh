@@ -686,7 +686,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
             if (!lane) {
                 const float outVal = score * rsqrtf(128.0f);
                 if constexpr (Fp16Scores) {
-                    reinterpret_cast<uint16_t *>(r.scores + uint64_t(token) * r.capacity)[block] =
+                    (reinterpret_cast<uint16_t *>(r.scores) + uint64_t(token) * r.capacity)[block] =
                         QsaFloatToOrderedFp16(outVal);
                 } else {
                     r.scores[uint64_t(token) * r.capacity + block] = outVal;
@@ -710,7 +710,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
         if (!lane) {
             const float outVal = score * rsqrtf(float(g.indexDim));
             if constexpr (Fp16Scores) {
-                reinterpret_cast<uint16_t *>(r.scores + uint64_t(token) * r.capacity)[block] =
+                (reinterpret_cast<uint16_t *>(r.scores) + uint64_t(token) * r.capacity)[block] =
                     QsaFloatToOrderedFp16(outVal);
             } else {
                 r.scores[uint64_t(token) * r.capacity + block] = outVal;
@@ -802,7 +802,7 @@ __global__ __launch_bounds__(256) void ScoresMultiRow(Batch batch, Geometry g, c
                 if (sublane == 0) {
                     const float outVal = score * kScale;
                     if constexpr (Fp16Scores) {
-                        reinterpret_cast<uint16_t *>(r.scores + uint64_t(token) * r.capacity)[block] =
+                        (reinterpret_cast<uint16_t *>(r.scores) + uint64_t(token) * r.capacity)[block] =
                             QsaFloatToOrderedFp16(outVal);
                     } else {
                         r.scores[uint64_t(token) * r.capacity + block] = outVal;
@@ -872,7 +872,7 @@ __global__ __launch_bounds__(256) void ScoresMultiRow(Batch batch, Geometry g, c
             if (sublane == 0) {
                 const float outVal = score * invSqrtDim;
                 if constexpr (Fp16Scores) {
-                    reinterpret_cast<uint16_t *>(r.scores + uint64_t(token) * r.capacity)[block] =
+                    (reinterpret_cast<uint16_t *>(r.scores) + uint64_t(token) * r.capacity)[block] =
                         QsaFloatToOrderedFp16(outVal);
                 } else {
                     r.scores[uint64_t(token) * r.capacity + block] = outVal;
@@ -899,7 +899,7 @@ __global__ __launch_bounds__(256) void SelectExpand(Batch batch, Geometry g, int
     }
     if constexpr (Fp16Scores) {
         Qwen4QSADecodeHalfTopK2PassRow(
-            reinterpret_cast<const uint16_t *>(r.scores + uint64_t(token) * r.capacity),
+            reinterpret_cast<const uint16_t *>(r.scores) + uint64_t(token) * r.capacity,
             blocks, complete, selected);
     } else {
         if (complete <= 2048) {
@@ -1657,8 +1657,10 @@ bool FastllmCudaQwen4QSABatchGraph(
             !r.meta || !r.scores || !r.selected || r.rows <= 0 || r.rows > INT_MAX - rows) return false;
         if (r.key == &output || r.value == &output ||
             !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
-        for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.positions,r.scores})
+        for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.positions})
             if (!onDevice(*d,FLOAT32)) return false;
+        if (!onDevice(*r.scores, FLOAT32) &&
+            !(QsaDecodeFp16ScoresEnabled() && onDevice(*r.scores, FLOAT16))) return false;
         if (!onDevice(*r.blocks, r.blocks->dataType) || !Qwen4ValidIndexDataType(*r.blocks)) return false;
         const bool pagedIndex = r.blocks->isFake && !r.blocks->isPagedKVCache &&
             r.blocks->pagedKVCacheData != nullptr && r.blocks->pagedKVCacheData->auxiliaryPages != nullptr;
@@ -1872,9 +1874,11 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
             !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
         if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
-        const Data *fp32Check[4] = {r.tailKeys, r.tailPositions, r.positions, r.scores};
+        const Data *fp32Check[3] = {r.tailKeys, r.tailPositions, r.positions};
         for (const Data *d : fp32Check)
             if (!onDevice(*d, FLOAT32)) return false;
+        if (!onDevice(*r.scores, FLOAT32) &&
+            !(QsaDecodeFp16ScoresEnabled() && onDevice(*r.scores, FLOAT16))) return false;
         if (!onDevice(*r.blocks, r.blocks->dataType) || !Qwen4ValidIndexDataType(*r.blocks)) return false;
         if (!onDevice(*r.meta, INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected, INT32) ||
             !dense(*r.positions) || r.positions->Count(0) != uint64_t(r.rows) ||

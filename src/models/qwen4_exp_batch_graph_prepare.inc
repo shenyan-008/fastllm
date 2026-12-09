@@ -206,8 +206,14 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 graph.verification.qsaRawKeys[layer].dims[1] != indexerHeadDim) {
                 graph.verification.qsaRawKeys[layer].Resize({a.rows, indexerHeadDim});
             }
+            static const bool qsaDecodeFp16Scores = []() {
+                const char *env = std::getenv("FASTLLM_QWEN4_QSA_DECODE_FP16");
+                if (!env || !*env) return true;
+                return std::atoi(env) != 0;
+            }();
+            const DataType scoreType = qsaDecodeFp16Scores ? FLOAT16 : FLOAT32;
             const int capacity = Qwen4AxisCapacity(*state.indexerBlockKeyTensors[layer], 0);
-            if (!prepareGraphWs2D(graph.qsaScoreWorkspaces[layer], FLOAT32, a.rows, capacity) ||
+            if (!prepareGraphWs2D(graph.qsaScoreWorkspaces[layer], scoreType, a.rows, capacity) ||
                 !prepareGraphWs2D(graph.qsaSelectedWorkspaces[layer], INT32,
                     a.rows, indexerBudget / indexerCompressRatio)) return false;
             const int tail = a.previous % indexerCompressRatio;

@@ -11,6 +11,7 @@ bool FastllmCudaQwen4Tp4GatherLogitsP2P(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
                                      void (*barrierFn)(void *), void *barrierCtx);
+void FastllmCudaQwen4Tp4P2PResetSlots();
 bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count, int dataType, int deviceId);
 bool FastllmCudaCustomPush16BReady4(int deviceId);
 void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
@@ -88,6 +89,8 @@ namespace fastllm {
             for (int spin = 0; spin < 16384; ++spin) {
                 if (generation.load(std::memory_order_acquire) != previous)
                     return;
+                if (rankFailed.load(std::memory_order_acquire))
+                    break;
 #if defined(__x86_64__) || defined(__i386__)
                 __builtin_ia32_pause();
 #elif defined(__aarch64__)
@@ -1317,12 +1320,18 @@ namespace fastllm {
                 if (syncStreams) FastllmCudaSyncCurrentThreadStream();
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: %s\n", r, e.what());
-                rankFailed.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(barrierMutex);
+                    rankFailed.store(true, std::memory_order_release);
+                }
                 barrierCv.notify_all();
                 throw;
             } catch (...) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: unknown exception\n", r);
-                rankFailed.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(barrierMutex);
+                    rankFailed.store(true, std::memory_order_release);
+                }
                 barrierCv.notify_all();
                 throw;
             }
@@ -1337,6 +1346,11 @@ namespace fastllm {
             arrived = 0;
             generation.fetch_add(1, std::memory_order_release);
             rankFailed.store(false, std::memory_order_release);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (devices.size() == 4) {
+                FastllmCudaQwen4Tp4P2PResetSlots();
+            }
+#endif
         }
         for (const auto &error : errors) if (error) std::rethrow_exception(error);
     }
@@ -1354,6 +1368,7 @@ namespace fastllm {
         bool mmDecodeScalarReady = false;
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
+        float mropePositionDelta = 0.0f;
         {
             // Preserve the request-wide restriction even on a later decode
             // call (or a direct one-token ForwardMultimodal call).
@@ -1365,6 +1380,7 @@ namespace fastllm {
                 mmDecodeScalarReady = found->second.mmDecodeScalarReady;
                 prefixImages = found->second.prefixImages;
                 mediaEnd = found->second.mediaEnd;
+                mropePositionDelta = found->second.mropePositionDelta;
             }
         }
         if ((!hasMultimodalInput || mmDecodeScalarReady) && batch == 1 &&
@@ -1610,9 +1626,10 @@ namespace fastllm {
                         state.mtpDisabled = false;
                         state.mmDecodeScalarReady = false;
                     }
-                    if (precomputedEmbedding || mediaEnd > 0) {
+                    if (precomputedEmbedding || mediaEnd > 0 || mropePositionDelta != 0.0f) {
                         if (!prefixImages.empty()) state.prefixImages = prefixImages;
                         if (mediaEnd > 0) state.mediaEnd = mediaEnd;
+                        if (mropePositionDelta != 0.0f) state.mropePositionDelta = mropePositionDelta;
                     }
                 }
                 // Every rank runs the same proposal/acceptance state machine.

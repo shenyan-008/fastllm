@@ -20,6 +20,7 @@
 #include <cub/block/block_scan.cuh>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cstdint>
 #include <cmath>
@@ -14003,7 +14004,7 @@ struct Qwen4Tp4P2PState {
     half *smallBuf[2][4] = {};
     cudaEvent_t evSmallReady[2][4] = {};
     cudaEvent_t evSmallDone[2][4] = {};
-    int smallSlot = 0;
+    int smallGen[4] = {0, 0, 0, 0};
     // M12C-2: 3-slot INT8 DMA-push prefill buffers (enables 4/8-sub SP-HC with zero slot collision!)
     static constexpr int kLargeSlots = 3;
     size_t largeSliceCap = 0;
@@ -14021,11 +14022,12 @@ struct Qwen4Tp4P2PState {
     cudaEvent_t evPush2Peer[4][4] = {};
     cudaEvent_t evDequantDone[kLargeSlots][4] = {};
     int largeGen[4] = {0, 0, 0, 0};
-    bool largeSlotUsed[kLargeSlots][4] = {};
+    std::atomic<bool> largeSlotUsed[kLargeSlots][4] = {};
     // M10B-4 / M12B Sequence-Parallel HC (SP-HC) 3-slot events & peer pointers
     cudaEvent_t evSpHcReady[kLargeSlots][4] = {};
     cudaEvent_t evSpPush1[kLargeSlots][4] = {};
     cudaEvent_t evSpPush2Peer[kLargeSlots][4][4] = {};
+    cudaEvent_t evLogitsPush[4] = {};
     void *spPeerDst[kLargeSlots][4] = {};
     // TP4 QSA Select shared buffers
     size_t qsaSelCap = 0;
@@ -14091,7 +14093,8 @@ static bool EnsureQwen4Tp4P2PInit(const int *devices4) {
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaPush[i], cudaEventDisableTiming) != cudaSuccess ||
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evQsaDone[i], cudaEventDisableTiming) != cudaSuccess ||
                    cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPairReady[i], cudaEventDisableTiming) != cudaSuccess ||
-                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPairPush[i], cudaEventDisableTiming) != cudaSuccess)) {
+                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evPairPush[i], cudaEventDisableTiming) != cudaSuccess ||
+                   cudaEventCreateWithFlags(&g_qwen4Tp4P2P.evLogitsPush[i], cudaEventDisableTiming) != cudaSuccess)) {
             ok = false;
         }
         for (int j = 0; j < 4 && ok; ++j) {
@@ -14122,43 +14125,68 @@ static bool EnsureQwen4Tp4P2PInit(const int *devices4) {
     return ok;
 }
 
-static bool EnsureQwen4Tp4LargeBuffers(size_t needSliceBytes) {
-    std::lock_guard<std::mutex> lock(g_qwen4Tp4P2P.mu);
+static bool EnsureQwen4Tp4LargeBuffers(size_t needSliceBytes,
+                                       void (*barrierFn)(void *) = nullptr, void *barrierCtx = nullptr) {
     if (g_qwen4Tp4P2P.largeSliceCap >= needSliceBytes) return true;
-    int prevDev = -1;
-    cudaGetDevice(&prevDev);
+    if (barrierFn) barrierFn(barrierCtx);
     bool ok = true;
-    for (int r = 0; r < 4 && ok; ++r) {
-        cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
-        for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots && ok; ++sl) {
-            if (g_qwen4Tp4P2P.dRed[sl][r]) cudaFree(g_qwen4Tp4P2P.dRed[sl][r]);
-            g_qwen4Tp4P2P.dRed[sl][r] = nullptr;
-            for (int s = 0; s < 4; ++s) {
-                if (g_qwen4Tp4P2P.dSend[sl][r][s]) cudaFree(g_qwen4Tp4P2P.dSend[sl][r][s]);
-                if (g_qwen4Tp4P2P.dRecv[sl][r][s]) cudaFree(g_qwen4Tp4P2P.dRecv[sl][r][s]);
-                g_qwen4Tp4P2P.dSend[sl][r][s] = nullptr;
-                g_qwen4Tp4P2P.dRecv[sl][r][s] = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_qwen4Tp4P2P.mu);
+        if (g_qwen4Tp4P2P.largeSliceCap < needSliceBytes) {
+            int prevDev = -1;
+            cudaGetDevice(&prevDev);
+            // Sync all 4 GPUs first so no peer dmaStream still accesses old buffers.
+            for (int r = 0; r < 4; ++r) {
+                cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+                cudaDeviceSynchronize();
             }
-            if (cudaMalloc(&g_qwen4Tp4P2P.dRed[sl][r], needSliceBytes) != cudaSuccess) { ok = false; break; }
-            for (int s = 0; s < 4 && ok; ++s) {
-                if (s == r) continue;
-                if (cudaMalloc(&g_qwen4Tp4P2P.dSend[sl][r][s], needSliceBytes) != cudaSuccess ||
-                    cudaMalloc(&g_qwen4Tp4P2P.dRecv[sl][r][s], needSliceBytes) != cudaSuccess) {
-                    ok = false;
+            auto freeAllLarge = [&]() {
+                for (int r = 0; r < 4; ++r) {
+                    cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+                    for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots; ++sl) {
+                        if (g_qwen4Tp4P2P.dRed[sl][r]) cudaFree(g_qwen4Tp4P2P.dRed[sl][r]);
+                        g_qwen4Tp4P2P.dRed[sl][r] = nullptr;
+                        for (int s = 0; s < 4; ++s) {
+                            if (g_qwen4Tp4P2P.dSend[sl][r][s]) cudaFree(g_qwen4Tp4P2P.dSend[sl][r][s]);
+                            if (g_qwen4Tp4P2P.dRecv[sl][r][s]) cudaFree(g_qwen4Tp4P2P.dRecv[sl][r][s]);
+                            g_qwen4Tp4P2P.dSend[sl][r][s] = nullptr;
+                            g_qwen4Tp4P2P.dRecv[sl][r][s] = nullptr;
+                        }
+                        g_qwen4Tp4P2P.largeSlotUsed[sl][r].store(false, std::memory_order_release);
+                    }
+                    g_qwen4Tp4P2P.largeGen[r] = 0;
+                }
+                g_qwen4Tp4P2P.largeSliceCap = 0;
+            };
+            freeAllLarge();
+            for (int r = 0; r < 4 && ok; ++r) {
+                cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+                for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots && ok; ++sl) {
+                    if (cudaMalloc(&g_qwen4Tp4P2P.dRed[sl][r], needSliceBytes) != cudaSuccess) {
+                        cudaGetLastError();
+                        ok = false;
+                        break;
+                    }
+                    for (int s = 0; s < 4 && ok; ++s) {
+                        if (s == r) continue;
+                        if (cudaMalloc(&g_qwen4Tp4P2P.dSend[sl][r][s], needSliceBytes) != cudaSuccess ||
+                            cudaMalloc(&g_qwen4Tp4P2P.dRecv[sl][r][s], needSliceBytes) != cudaSuccess) {
+                            cudaGetLastError();
+                            ok = false;
+                        }
+                    }
                 }
             }
-        }
-    }
-    if (prevDev >= 0) cudaSetDevice(prevDev);
-    if (ok) {
-        g_qwen4Tp4P2P.largeSliceCap = needSliceBytes;
-        for (int r = 0; r < 4; ++r) {
-            g_qwen4Tp4P2P.largeGen[r] = 0;
-            for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots; ++sl) {
-                g_qwen4Tp4P2P.largeSlotUsed[sl][r] = false;
+            if (ok) {
+                g_qwen4Tp4P2P.largeSliceCap = needSliceBytes;
+            } else {
+                freeAllLarge();
             }
+            if (prevDev >= 0) cudaSetDevice(prevDev);
         }
+        ok = (g_qwen4Tp4P2P.largeSliceCap >= needSliceBytes);
     }
+    if (barrierFn) barrierFn(barrierCtx);
     return ok;
 }
 
@@ -14167,18 +14195,34 @@ static bool EnsureQwen4Tp4QsaBuffers(size_t needElems) {
     if (g_qwen4Tp4P2P.qsaSelCap >= needElems) return true;
     int prevDev = -1;
     cudaGetDevice(&prevDev);
+    for (int r = 0; r < 4; ++r) {
+        cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+        cudaDeviceSynchronize();
+    }
+    auto freeAllQsa = [&]() {
+        for (int r = 0; r < 4; ++r) {
+            cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+            if (g_qwen4Tp4P2P.dQsaSel[r]) cudaFree(g_qwen4Tp4P2P.dQsaSel[r]);
+            g_qwen4Tp4P2P.dQsaSel[r] = nullptr;
+            g_qwen4Tp4P2P.qsaUsedOnce[r] = false;
+        }
+        g_qwen4Tp4P2P.qsaSelCap = 0;
+    };
+    freeAllQsa();
     bool ok = true;
     for (int r = 0; r < 4 && ok; ++r) {
         cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
-        if (g_qwen4Tp4P2P.dQsaSel[r]) cudaFree(g_qwen4Tp4P2P.dQsaSel[r]);
-        g_qwen4Tp4P2P.dQsaSel[r] = nullptr;
-        if (cudaMalloc(&g_qwen4Tp4P2P.dQsaSel[r], needElems * sizeof(int32_t)) != cudaSuccess) ok = false;
+        if (cudaMalloc(&g_qwen4Tp4P2P.dQsaSel[r], needElems * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            ok = false;
+        }
     }
-    if (prevDev >= 0) cudaSetDevice(prevDev);
     if (ok) {
         g_qwen4Tp4P2P.qsaSelCap = needElems;
-        for (int r = 0; r < 4; ++r) g_qwen4Tp4P2P.qsaUsedOnce[r] = false;
+    } else {
+        freeAllQsa();
     }
+    if (prevDev >= 0) cudaSetDevice(prevDev);
     return ok;
 }
 } // namespace
@@ -14207,10 +14251,9 @@ bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, 
     cudaStream_t stream = cudaStreamPerThread;
 
     if (isSmall) {
-        static int callGen[4] = {0, 0, 0, 0};
-        const int slot = callGen[rank] & 1;
-        const bool hadPrev = (callGen[rank] >= 2);
-        callGen[rank]++;
+        const int gen = g_qwen4Tp4P2P.smallGen[rank]++;
+        const int slot = gen & 1;
+        const bool hadPrev = (gen >= 2);
         if (hadPrev) {
             for (int o = 0; o < 4; ++o) {
                 if (o != rank) cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSmallDone[slot][o], 0);
@@ -14244,13 +14287,13 @@ bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, 
     const size_t sliceQBytes = size_t(sliceGroups) * 128;
     const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
     const size_t slicePackBytes = sliceQBytes + sliceSBytes;
-    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes, barrierFn, barrierCtx)) return false;
 
     const int gen = g_qwen4Tp4P2P.largeGen[rank]++;
     const int sl = gen & 1;
     cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
     for (int o = 0; o < 4; ++o) {
-        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o].load(std::memory_order_acquire)) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
         }
     }
@@ -14304,7 +14347,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, 
             sliceQBytes, sliceGroups);
     }
     cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
-    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -14329,7 +14372,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void 
     const size_t sliceQBytes = size_t(sliceGroups) * 128;
     const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
     const size_t slicePackBytes = sliceQBytes + sliceSBytes;
-    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes, barrierFn, barrierCtx)) return false;
 
     const int myDev = devices4[rank];
     cudaSetDevice(myDev);
@@ -14339,7 +14382,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void 
     const int gen = g_qwen4Tp4P2P.largeGen[rank]++;
     const int sl = gen & 1;
     for (int o = 0; o < 4; ++o) {
-        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o].load(std::memory_order_acquire)) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
         }
     }
@@ -14392,7 +14435,7 @@ bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void 
             sliceQBytes, sliceGroups);
     }
     cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
-    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     cudaEventRecord(g_qwen4Tp4P2P.evArTileDone[sl][rank], stream);
     *outSlot = sl;
     return cudaPeekAtLastError() == cudaSuccess;
@@ -14421,7 +14464,7 @@ bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
     const size_t sliceQBytes = size_t(sliceGroups) * 128;
     const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
     const size_t slicePackBytes = sliceQBytes + sliceSBytes;
-    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+    if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes, barrierFn, barrierCtx)) return false;
 
     const int sl = ((slot % Qwen4Tp4P2PState::kLargeSlots) + Qwen4Tp4P2PState::kLargeSlots) % Qwen4Tp4P2PState::kLargeSlots;
     const int myDev = devices4[rank];
@@ -14430,7 +14473,7 @@ bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
     cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
 
     for (int o = 0; o < 4; ++o) {
-        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+        if (g_qwen4Tp4P2P.largeSlotUsed[sl][o].load(std::memory_order_acquire)) {
             cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
         }
     }
@@ -14466,7 +14509,7 @@ bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
         dstBase + myOff,
         sliceQBytes, sliceGroups);
     cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
-    g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+    g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     cudaEventRecord(g_qwen4Tp4P2P.evArTileDone[sl][rank], stream);
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -14497,11 +14540,11 @@ bool FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
         const size_t sliceQBytes = size_t(sliceGroups) * 128;
         const size_t sliceSBytes = size_t(sliceGroups) * sizeof(half);
         const size_t slicePackBytes = sliceQBytes + sliceSBytes;
-        if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes)) return false;
+        if (!EnsureQwen4Tp4LargeBuffers(slicePackBytes, barrierFn, barrierCtx)) return false;
 
         if (!hadRs) {
             for (int o = 0; o < 4; ++o) {
-                if (g_qwen4Tp4P2P.largeSlotUsed[sl][o]) {
+                if (g_qwen4Tp4P2P.largeSlotUsed[sl][o].load(std::memory_order_acquire)) {
                     cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evDequantDone[sl][o], 0);
                 }
             }
@@ -14562,13 +14605,13 @@ bool FastllmCudaQwen4Tp4P2PSpAllGatherEnqueue(
             g_qwen4Tp4P2P.dSend[sl][rank][o2], dstBase + (size_t(o2) * spRows + subRowOff) * width,
             sliceQBytes, sliceGroups);
         cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
-        g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+        g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     } else {
         for (int o = 0; o < 4; ++o) {
             if (o != rank) cudaStreamWaitEvent(cudaStreamPerThread, g_qwen4Tp4P2P.evSpPush2Peer[sl][o][rank], 0);
         }
         cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], cudaStreamPerThread);
-        g_qwen4Tp4P2P.largeSlotUsed[sl][rank] = true;
+        g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -14685,13 +14728,14 @@ bool FastllmCudaQwen4Tp4GatherLogitsP2P(
     Qwen4PushLogitsShardKernel<<<blocks, 256, 0, stream>>>(
         static_cast<const float4 *>(localSrc), static_cast<float4 *>(rank0Dst),
         rows, fullVocab >> 2, offset >> 2, width4);
-    cudaEventRecord(g_qwen4Tp4P2P.evSpPush2Peer[1][rank][0], stream);
+    cudaEventRecord(g_qwen4Tp4P2P.evLogitsPush[rank], stream);
     barrierFn(barrierCtx);
     if (rank == 0) {
         for (int r = 1; r < 4; ++r) {
-            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[1][r][0], 0);
+            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evLogitsPush[r], 0);
         }
     }
+    barrierFn(barrierCtx);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -15877,7 +15921,7 @@ struct Qwen4Tp4HcAgState {
     cudaEvent_t evWPush[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t evWUnpackDone[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t evWConsumed[4][2] = {{nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}, {nullptr, nullptr}};
-    bool wUnpackOnce[4][2] = {{false, false}, {false, false}, {false, false}, {false, false}};
+    std::atomic<bool> wUnpackOnce[4][2] = {};
     bool wConsumedOnce[4][2] = {{false, false}, {false, false}, {false, false}, {false, false}};
     std::string wSlotKey[4][2];
 };
@@ -15921,36 +15965,62 @@ static bool EnsureQwen4Tp4HcWeightBufsAll(const int *devices4, size_t downBytes,
             g_qwen4Tp4HcAg.wUpLocalBytes < upBytes ||
             g_qwen4Tp4HcAg.wInjLocalBytes < injBytes) {
             int prevDev = 0; cudaGetDevice(&prevDev);
-            for (int r = 0; r < 4 && ok; ++r) {
+            for (int r = 0; r < 4; ++r) {
                 cudaSetDevice(devices4[r]);
                 cudaDeviceSynchronize();
+            }
+            auto freeAllHcW = [&]() {
+                for (int r = 0; r < 4; ++r) {
+                    cudaSetDevice(devices4[r]);
+                    for (int s = 0; s < 2; ++s) {
+                        if (g_qwen4Tp4HcAg.dWDownStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownStack[r][s]);
+                        if (g_qwen4Tp4HcAg.dWUpStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpStack[r][s]);
+                        if (g_qwen4Tp4HcAg.dWInjStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjStack[r][s]);
+                        if (g_qwen4Tp4HcAg.dWDownFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownFull[r][s]);
+                        if (g_qwen4Tp4HcAg.dWUpFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpFull[r][s]);
+                        if (g_qwen4Tp4HcAg.dWInjFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjFull[r][s]);
+                        g_qwen4Tp4HcAg.dWDownStack[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.dWUpStack[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.dWInjStack[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.dWDownFull[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.dWUpFull[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.dWInjFull[r][s] = nullptr;
+                        g_qwen4Tp4HcAg.wUnpackOnce[r][s].store(false, std::memory_order_release);
+                        g_qwen4Tp4HcAg.wConsumedOnce[r][s] = false;
+                        g_qwen4Tp4HcAg.wSlotKey[r][s].clear();
+                    }
+                }
+                g_qwen4Tp4HcAg.wDownLocalBytes = 0;
+                g_qwen4Tp4HcAg.wUpLocalBytes = 0;
+                g_qwen4Tp4HcAg.wInjLocalBytes = 0;
+            };
+            freeAllHcW();
+            for (int r = 0; r < 4 && ok; ++r) {
+                cudaSetDevice(devices4[r]);
                 for (int s = 0; s < 2 && ok; ++s) {
-                    if (g_qwen4Tp4HcAg.dWDownStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownStack[r][s]);
-                    if (g_qwen4Tp4HcAg.dWUpStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpStack[r][s]);
-                    if (g_qwen4Tp4HcAg.dWInjStack[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjStack[r][s]);
-                    if (g_qwen4Tp4HcAg.dWDownFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWDownFull[r][s]);
-                    if (g_qwen4Tp4HcAg.dWUpFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWUpFull[r][s]);
-                    if (g_qwen4Tp4HcAg.dWInjFull[r][s]) cudaFree(g_qwen4Tp4HcAg.dWInjFull[r][s]);
                     if (cudaMalloc(&g_qwen4Tp4HcAg.dWDownStack[r][s], downBytes * 4) != cudaSuccess ||
                         cudaMalloc(&g_qwen4Tp4HcAg.dWUpStack[r][s], upBytes * 4) != cudaSuccess ||
                         cudaMalloc(&g_qwen4Tp4HcAg.dWInjStack[r][s], injBytes * 4) != cudaSuccess ||
                         cudaMalloc(&g_qwen4Tp4HcAg.dWDownFull[r][s], downBytes * 4) != cudaSuccess ||
                         cudaMalloc(&g_qwen4Tp4HcAg.dWUpFull[r][s], upBytes * 4) != cudaSuccess ||
                         cudaMalloc(&g_qwen4Tp4HcAg.dWInjFull[r][s], injBytes * 4) != cudaSuccess) {
+                        cudaGetLastError();
                         ok = false;
                     }
-                    g_qwen4Tp4HcAg.wUnpackOnce[r][s] = false;
-                    g_qwen4Tp4HcAg.wConsumedOnce[r][s] = false;
-                    g_qwen4Tp4HcAg.wSlotKey[r][s].clear();
                 }
             }
             if (ok) {
                 g_qwen4Tp4HcAg.wDownLocalBytes = downBytes;
                 g_qwen4Tp4HcAg.wUpLocalBytes = upBytes;
                 g_qwen4Tp4HcAg.wInjLocalBytes = injBytes;
+            } else {
+                freeAllHcW();
             }
             cudaSetDevice(prevDev);
         }
+        ok = (g_qwen4Tp4HcAg.wDownLocalBytes >= downBytes &&
+              g_qwen4Tp4HcAg.wUpLocalBytes >= upBytes &&
+              g_qwen4Tp4HcAg.wInjLocalBytes >= injBytes);
     }
     barrierFn(barrierCtx);
     return ok;
@@ -16106,15 +16176,35 @@ bool FastllmCudaQwen4Tp4AllGatherChannels(
                 for (int r = 0; r < 4; ++r) {
                     cudaSetDevice(devices4[r]);
                     cudaDeviceSynchronize();
-                    if (g_qwen4Tp4HcAg.dChanStage[r]) cudaFree(g_qwen4Tp4HcAg.dChanStage[r]);
-                    cudaMalloc(&g_qwen4Tp4HcAg.dChanStage[r], needBytes);
-                    g_qwen4Tp4HcAg.chanUsedOnce[r] = false;
                 }
-                g_qwen4Tp4HcAg.chanStageBytes = needBytes;
+                auto freeAllChan = [&]() {
+                    for (int r = 0; r < 4; ++r) {
+                        cudaSetDevice(devices4[r]);
+                        if (g_qwen4Tp4HcAg.dChanStage[r]) cudaFree(g_qwen4Tp4HcAg.dChanStage[r]);
+                        g_qwen4Tp4HcAg.dChanStage[r] = nullptr;
+                        g_qwen4Tp4HcAg.chanUsedOnce[r] = false;
+                    }
+                    g_qwen4Tp4HcAg.chanStageBytes = 0;
+                };
+                freeAllChan();
+                bool ok = true;
+                for (int r = 0; r < 4 && ok; ++r) {
+                    cudaSetDevice(devices4[r]);
+                    if (cudaMalloc(&g_qwen4Tp4HcAg.dChanStage[r], needBytes) != cudaSuccess) {
+                        cudaGetLastError();
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    g_qwen4Tp4HcAg.chanStageBytes = needBytes;
+                } else {
+                    freeAllChan();
+                }
                 cudaSetDevice(prevDev);
             }
         }
         barrierFn(barrierCtx);
+        if (g_qwen4Tp4HcAg.chanStageBytes < needBytes) return false;
     }
 
     const int myDev = devices4[rank];
@@ -16165,14 +16255,17 @@ bool FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
     if (!EnsureQwen4Tp4HcWeightBufsAll(devices4, downBytes, upBytes, injBytes, barrierFn, barrierCtx)) {
         return false;
     }
-    if (g_qwen4Tp4HcAg.wSlotKey[rank][slot] == key) return true;
+    if (g_qwen4Tp4HcAg.wSlotKey[0][slot] == key && g_qwen4Tp4HcAg.wSlotKey[1][slot] == key &&
+        g_qwen4Tp4HcAg.wSlotKey[2][slot] == key && g_qwen4Tp4HcAg.wSlotKey[3][slot] == key) {
+        return true;
+    }
 
     const int myDev = devices4[rank];
     cudaSetDevice(myDev);
     cudaStream_t wStream = g_qwen4Tp4HcAg.hcWeightStream[rank];
     // Wait for all peers' previous unpack on this slot to finish before overwriting their stack[slot]
     for (int dst = 0; dst < 4; ++dst) {
-        if (g_qwen4Tp4HcAg.wUnpackOnce[dst][slot]) {
+        if (g_qwen4Tp4HcAg.wUnpackOnce[dst][slot].load(std::memory_order_acquire)) {
             cudaStreamWaitEvent(wStream, g_qwen4Tp4HcAg.evWUnpackDone[dst][slot], 0);
         }
     }
@@ -16209,9 +16302,49 @@ bool FastllmCudaQwen4Tp4PrefetchHcWeightsAsync(
         reinterpret_cast<uint4 *>(g_qwen4Tp4HcAg.dWInjFull[rank][slot]),
         rankDim, groups, localCh / groups);
     cudaEventRecord(g_qwen4Tp4HcAg.evWUnpackDone[rank][slot], wStream);
-    g_qwen4Tp4HcAg.wUnpackOnce[rank][slot] = true;
+    g_qwen4Tp4HcAg.wUnpackOnce[rank][slot].store(true, std::memory_order_release);
     g_qwen4Tp4HcAg.wSlotKey[rank][slot] = key;
+    barrierFn(barrierCtx);
     return cudaGetLastError() == cudaSuccess;
+}
+
+void FastllmCudaQwen4Tp4P2PResetSlots() {
+    {
+        std::lock_guard<std::mutex> lock(g_qwen4Tp4P2P.mu);
+        if (g_qwen4Tp4P2P.inited && g_qwen4Tp4P2P.available) {
+            int prevDev = -1;
+            cudaGetDevice(&prevDev);
+            for (int r = 0; r < 4; ++r) {
+                cudaSetDevice(g_qwen4Tp4P2P.devs[r]);
+                cudaDeviceSynchronize();
+                g_qwen4Tp4P2P.smallGen[r] = 0;
+                g_qwen4Tp4P2P.largeGen[r] = 0;
+                g_qwen4Tp4P2P.qsaUsedOnce[r] = false;
+                for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots; ++sl) {
+                    g_qwen4Tp4P2P.largeSlotUsed[sl][r].store(false, std::memory_order_release);
+                }
+            }
+            if (prevDev >= 0) cudaSetDevice(prevDev);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_qwen4Tp4HcAg.mu);
+        if (g_qwen4Tp4HcAg.initialized) {
+            int prevDev = -1;
+            cudaGetDevice(&prevDev);
+            for (int r = 0; r < 4; ++r) {
+                cudaSetDevice(g_qwen4Tp4HcAg.devs[r]);
+                cudaDeviceSynchronize();
+                g_qwen4Tp4HcAg.chanUsedOnce[r] = false;
+                for (int s = 0; s < 2; ++s) {
+                    g_qwen4Tp4HcAg.wUnpackOnce[r][s].store(false, std::memory_order_release);
+                    g_qwen4Tp4HcAg.wConsumedOnce[r][s] = false;
+                    g_qwen4Tp4HcAg.wSlotKey[r][s].clear();
+                }
+            }
+            if (prevDev >= 0) cudaSetDevice(prevDev);
+        }
+    }
 }
 
 bool FastllmCudaQwen4Tp4AcquireHcWeightsAsync(

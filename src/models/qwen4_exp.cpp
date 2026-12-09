@@ -4908,16 +4908,25 @@ namespace fastllm {
                 FastllmCudaSyncCurrentThreadStream();
                 FastllmCudaTrimBigBufferCurrentDevice();
             }
-        } ephemeralCleanup{ephemeralVisionGpu, gpu};
-        if (ephemeralVisionGpu && gpu >= 0) {
+        } ephemeralCleanup{false, gpu};
+        bool evictedMultiBatchForVision = false;
+        auto ensureEphemeralVisionReady = [&]() {
+            if (!ephemeralVisionGpu || gpu < 0) return;
+            ephemeralCleanup.active = true;
+            if (evictedMultiBatchForVision) return;
+            evictedMultiBatchForVision = true;
             if (threadTpState) {
-                for (auto &rk : threadTpState->ranks) {
-                    if (rk) rk->EvictMultiBatchServingGraphs();
+                std::lock_guard<std::mutex> tpGuard(threadTpState->forwardMutex);
+                for (size_t ri = 0; ri < threadTpState->ranks.size(); ++ri) {
+                    if (ri < threadTpState->devices.size() && threadTpState->devices[ri] == gpu &&
+                        threadTpState->ranks[ri]) {
+                        threadTpState->ranks[ri]->EvictMultiBatchServingGraphs();
+                    }
                 }
             } else {
                 EvictMultiBatchServingGraphs();
             }
-        }
+        };
         auto stageVisionWeight = [&](Data &src, Data &tmp) -> Data & {
             if (!ephemeralVisionGpu || src.dataDevice == DataDevice::CUDA) {
                 return src;
@@ -4978,6 +4987,7 @@ namespace fastllm {
             }
 
 #ifdef USE_CUDA
+            ensureEphemeralVisionReady();
             auto tWarm0 = vpNow();
             if (gpu >= 0 && !warming && !ephemeralVisionGpu && !visionWorkspace && !HasCudaReservation(gpu)) {
                 WarmVisionCudaWeights(gpu);
@@ -9997,6 +10007,14 @@ namespace fastllm {
         const int length = inputIds.dims[1];
         const int chunk = GetChunkedPrefillSize() > 0 ? GetChunkedPrefillSize() : length;
         const float *tags = (const float *)types.cpuData;
+        if (requestState->mediaEnd == 0 && length > 0 && tags != nullptr) {
+            for (int i = length; i > 0; --i) {
+                if (tags[i - 1] != 0.0f) {
+                    requestState->mediaEnd = restored + i;
+                    break;
+                }
+            }
+        }
         int imageRow = 0, videoRow = 0;
         GenerationConfig prefillConfig;
         prefillConfig.top_k = 1;
@@ -11812,6 +11830,9 @@ namespace fastllm {
                     for (int w = 0; w < waitCnt; ++w) {
                         FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, (numSubs - 1 - w) % kSlots);
                     }
+                }
+                if (numSubs == 1) {
+                    barrierFn(barrierCtx);
                 }
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
@@ -13788,9 +13809,16 @@ namespace fastllm {
                 auto &state = requestStates[&context->pastKeyValues.front().first];
                 state.cacheOwner = &context->pastKeyValues;
                 state.prefixImages = context->prefixImages;
-                if (threadTpState && !state.prefixImages.empty()) {
-                    state.processedTokens = snapshot->tokens;
+                const RequestState &srcState = (!snapshot->ranks.empty() && snapshot->ranks[0])
+                    ? snapshot->ranks[0]->state : snapshot->state;
+                state.mropePositionDelta = srcState.mropePositionDelta;
+                state.mediaEnd = srcState.mediaEnd;
+                state.mmDecodeScalarReady = srcState.mmDecodeScalarReady;
+                if (srcState.hasMultimodalInput || !state.prefixImages.empty()) {
                     state.hasMultimodalInput = true;
+                }
+                if (threadTpState && (state.hasMultimodalInput || !state.prefixImages.empty())) {
+                    state.processedTokens = snapshot->tokens;
                 }
             }
             // The suffix starts at the restored position. Admission reserves
@@ -13910,17 +13938,17 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
-        if (!context->pastKeyValues.empty())
-            RemoveDecodeServingRequest(&context->pastKeyValues.front().first,
-                !context->isAbort && context->error == ResponseContextErrorNone);
+        const bool completed = !context->isAbort && context->error == ResponseContextErrorNone;
+        if (!context->pastKeyValues.empty()) {
+            RemoveDecodeServingRequest(&context->pastKeyValues.front().first, completed);
+            RemoveThreadTpRequest(&context->pastKeyValues[0].first, completed);
+        }
         std::lock_guard<std::mutex> guard(this->stateMutex);
         if (!context->pastKeyValues.empty()) {
-            RemoveThreadTpRequest(&context->pastKeyValues[0].first,
-                !context->isAbort && context->error == ResponseContextErrorNone);
             this->decodeCudaGraphStates.erase(
                 &context->pastKeyValues[0].first);
 #ifdef USE_CUDA
-            if (!context->isAbort && context->error == ResponseContextErrorNone)
+            if (completed)
                 RecycleQsaHostMirrors(&context->pastKeyValues[0].first);
 #endif
             this->requestStates.erase(&context->pastKeyValues[0].first);
