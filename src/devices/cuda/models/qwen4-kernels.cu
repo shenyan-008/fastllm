@@ -6009,10 +6009,26 @@ namespace {
         const int kRow = tid >> 3;              // 0..63
         const int kC16 = tid & 7;               // 0..7
         const int kSwizCol4 = (kC16 ^ (kRow & 7)) << 2;
+        const bool fastPage32 = (pages.table != nullptr && pages.rowsPerPage == 32 && (kOffset & 31) == 0);
         auto loadKReg = [&](int kt, uint4 &kVec, float &kSc) {
             const int lkey = kt * BK + kRow;
             const int gkey = kOffset + lkey;
-            const int prow = (lkey < kLen && gkey < blocks) ? pages.Row(gkey) : -1;
+            int prow = -1;
+            if (fastPage32) {
+                int pgPhys = -1;
+                if (lane == 0) {
+                    const int g0 = kOffset + kt * BK + (warp << 2);
+                    if ((kt * BK + (warp << 2)) < kLen && g0 < blocks) {
+                        pgPhys = __ldg(&pages.table[g0 >> 5]);
+                    }
+                }
+                pgPhys = __shfl_sync(0xffffffffu, pgPhys, 0);
+                if (pgPhys >= 0 && lkey < kLen && gkey < blocks) {
+                    prow = (pgPhys << 5) | (gkey & 31);
+                }
+            } else {
+                prow = (lkey < kLen && gkey < blocks) ? pages.Row(gkey) : -1;
+            }
             if (prow >= 0) {
                 kVec = __ldg(reinterpret_cast<const uint4 *>(
                     kInt8Base + pages.Int8RowByteOff(uint64_t(prow)) + kC16 * 16));
@@ -8832,7 +8848,6 @@ bool FastllmCudaQwen4PLEGate(
         selected = fastllm::kernels::SelectCudaOutputs(pleGateFamily, signature, benchmark, 1);
     }
     if (!RunPLEGate(&operation, selected < 0 ? 0 : selected)) return false;
-    DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -9649,13 +9664,17 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
     }();
     static const int cfgSuperChunk = []() {
         const char *e = std::getenv("FASTLLM_QWEN4_QSA_SUPER_CHUNK");
-        int v = (e && e[0] != '\0') ? atoi(e) : 32768;
+        int v = (e && e[0] != '\0') ? atoi(e) : 65536;
         if (v < 8192) v = 8192;
         if (v > 65536) v = 65536;
         return (v / 64) * 64;
     }();
+    static const int cfgSparseMinBlocks = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_QSA_SPARSE_MIN_BLOCKS");
+        return (e && e[0] != '\0') ? atoi(e) : 10240;
+    }();
     static const bool sparseStats = (std::getenv("FASTLLM_QWEN4_QSA_SPARSE_STATS") != nullptr);
-    if (runImma && completeBlocks > (useSparseEmit ? 16384 : 24576) && selectedK <= 512) {
+    if (runImma && completeBlocks >= (useSparseEmit ? cfgSparseMinBlocks : 24576) && selectedK <= 512) {
         constexpr int kInitChunk = 8192;
         const int kSuperChunk = cfgSuperChunk;
         constexpr int maxCand = 4096; // 4096 * 4 B == 8192 * 2 B -> exact alias of scoresH!
@@ -17417,11 +17436,16 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         const char *e = std::getenv("FASTLLM_QWEN4_PAIR_DIRECT_BQ2");
         return !(e && e[0] == '0');
     }();
+    static const bool enableDirectBq4 = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_PAIR_DIRECT_BQ4");
+        return e && e[0] == '1';
+    }();
     if (!enableDirectBq2 || !devices4 || !tp4BarrierFn || !pairBarrierFn ||
         rank < 0 || rank >= 4 || compressRatio != 4 || tokenBudget <= 0 ||
         (tokenBudget % 4) != 0 || queryStart < 0 || rows < 2048 || (rows % 8) != 0) {
         return false;
     }
+    const bool useBq4 = enableDirectBq4 && ((rows % 16) == 0);
     const int selectedK = tokenBudget / 4;
     if (selectedK <= 0 || selectedK > 512) return false;
 
@@ -17448,18 +17472,23 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
     static thread_local int pairDirectBq2Dev = -1;
     if (pairDirectBq2Dev != dev) {
         cudaFuncSetAttribute(Qwen4SparsePage4PlanDirectBq2, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparsePage4PlanDirectBq4, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Sm75G8Bq4DbKvSmem)));
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Sm75G8Bq4DbKvSmem)));
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         pairDirectBq2Dev = dev;
     }
 
-    const int numGroups = rows / 2;
-    const int maxPlanPages = std::min(numPages, 2 * (selectedK + 1));
+    const int numGroups = useBq4 ? (rows / 4) : (rows / 2);
+    const int maxPlanPages = useBq4 ? std::min(numPages, 4 * (selectedK + 1)) : std::min(numPages, 2 * (selectedK + 1));
     const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
-    const size_t masks8Bytes = (size_t(numGroups) * maxPlanPages * sizeof(uint8_t) + 255) & ~size_t(255);
+    const size_t masksBytes = (size_t(numGroups) * maxPlanPages * (useBq4 ? sizeof(uint16_t) : sizeof(uint8_t)) + 255) & ~size_t(255);
     const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
-    const size_t planNeed = pagesBytes + masks8Bytes + countsBytes;
+    const size_t planNeed = pagesBytes + masksBytes + countsBytes;
     size_t planAvail = 0;
     bool ownPlan = false;
     void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
@@ -17513,7 +17542,8 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
     auto *base = static_cast<uint8_t *>(planScratch);
     auto *planPages = reinterpret_cast<int32_t *>(base);
     auto *planMasks8 = reinterpret_cast<uint8_t *>(base + pagesBytes);
-    auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masks8Bytes);
+    auto *planMasks16 = reinterpret_cast<uint16_t *>(base + pagesBytes);
+    auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
 
     // Wait BOTH local & peer evPairReady before pushing peerQ / peerO / peerLse (pool-reuse safety)!
     cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evPairReady[rank], 0);
@@ -17521,7 +17551,7 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
     cudaStreamWaitEvent(dmaOStream, g_qwen4Tp4P2P.evPairReady[peer], 0);
 
     const int qRows = rows / 4;
-    const int qGroups = qRows / 2;
+    const int qGroups = useBq4 ? (qRows / 4) : (qRows / 2);
     const size_t qRowBytes = size_t(qRows) * 256 * sizeof(half);
     const size_t qHeadStrideBytes = size_t(rows) * 256 * sizeof(half);
     const size_t lseRowBytes = size_t(qRows) * sizeof(float2);
@@ -17539,15 +17569,22 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         cudaEventRecord(g_qwen4Tp4P2P.evPairQPush[q][rank], dmaStream);
     }
 
-    // Direct 2-way Merge-Path planner reads dQsaSel directly (eliminating Qwen4QSAExpandIndicesKernel!),
+    // Direct Merge-Path planner reads dQsaSel directly (eliminating Qwen4QSAExpandIndicesKernel!),
     // overlapping peerQ(Q0) P2P push!
     for (int o = 0; o < 4; ++o) {
         if (o != rank) cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evQsaPush[o], 0);
     }
-    Qwen4SparsePage4PlanDirectBq2<<<numGroups, 64, 0, stream>>>(
-        g_qwen4Tp4P2P.dQsaSel[rank], planPages, planMasks8, planCounts,
-        rows, selectedK, keyLength, queryStart, maxPlanPages,
-        address.kvShardHalf, address.pageLen);
+    if (useBq4) {
+        Qwen4SparsePage4PlanDirectBq4<<<numGroups, 128, 0, stream>>>(
+            g_qwen4Tp4P2P.dQsaSel[rank], planPages, planMasks16, planCounts,
+            rows, selectedK, keyLength, queryStart, maxPlanPages,
+            address.kvShardHalf, address.pageLen);
+    } else {
+        Qwen4SparsePage4PlanDirectBq2<<<numGroups, 64, 0, stream>>>(
+            g_qwen4Tp4P2P.dQsaSel[rank], planPages, planMasks8, planCounts,
+            rows, selectedK, keyLength, queryStart, maxPlanPages,
+            address.kvShardHalf, address.pageLen);
+    }
     cudaEventRecord(g_qwen4Tp4P2P.evQsaDone[rank], stream);
     g_qwen4Tp4P2P.qsaUsedOnce[rank] = true;
 
@@ -17558,7 +17595,27 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
     const uint32_t *masksAsU32 = reinterpret_cast<const uint32_t *>(planMasks8);
     for (int q = 0; q < 4; ++q) {
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairQPush[q][peer], 0);
-        if (address.fp8) {
+        if (useBq4) {
+            if (address.fp8) {
+                Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true><<<dim3(qGroups, 1), 512, sizeof(Sm75G8Bq4DbKvSmem), stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, planMasks16, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            } else {
+                Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false><<<dim3(qGroups, 1), 512, sizeof(Sm75G8Bq4DbKvSmem), stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, planMasks16, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            }
+        } else if (address.fp8) {
             Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
                 static_cast<const half *>(query.cudaData), keyData, valueData,
                 planPages, masksAsU32, planCounts,

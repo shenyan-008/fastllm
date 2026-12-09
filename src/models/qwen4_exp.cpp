@@ -10396,11 +10396,13 @@ namespace fastllm {
                 }
             }
             // Leave a logits suffix for identical prompts and only publish after complete images.
+            // Avoid creating a redundant tiny (<512 tok) intermediate tail pass when prior chunks already cleared mediaEnd.
             const int page = std::max(1, GetPageLen());
             int boundary = (length + restored - 1) / page * page - restored;
             if (boundary + restored < requestState->mediaEnd) boundary = length - 1;
+            const bool needTinyBoundary = (start + restored < requestState->mediaEnd) || (boundary - start >= 512);
             if (!requestState->prefixImages.empty() && boundary > start && boundary < end &&
-                boundary + restored >= requestState->mediaEnd) end = boundary;
+                boundary + restored >= requestState->mediaEnd && needTinyBoundary) end = boundary;
             Data ids, pos, tokenTypes, embedding, images, videos, mask;
             splitCpu(inputIds, 1, start, end, ids);
             splitCpu(positions, 1, start, end, pos);

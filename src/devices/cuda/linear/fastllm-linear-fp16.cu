@@ -5871,33 +5871,34 @@ __global__ __launch_bounds__(128) void SharedPackedTop8SwigluWarp4Kernel(
     const int lane = threadIdx.x & 31;
     const half *rowSrc = packedOut + size_t(row) * packedStride;
 
-    auto packKey = [](float v, int eid) -> uint64_t {
-        if (!isfinite(v)) v = -1.0e38f;
-        v = v + 0.0f;
-        uint32_t u = __float_as_uint(v);
-        u ^= (u >> 31) ? 0xffffffffu : 0x80000000u;
-        return (uint64_t(u) << 9) | uint64_t(255 - eid);
+    // Wave 3B: Bit-exact order-preserving uint32_t FP16 Top-8 sort (halves regs 16->8, shfls 80->40, avoids 256 FP16->FP32 casts!).
+    auto packKey16 = [](uint16_t h, int eid) -> uint32_t {
+        if ((h & 0x7FFFu) >= 0x7C00u) return (1u << 8) | uint32_t(255 - eid); // NaN/Inf -> sentinel < any finite half
+        if (h == 0x8000u) h = 0u; // normalize -0.0 to +0.0
+        const uint32_t ord = uint32_t(h) ^ ((h & 0x8000u) ? 0xFFFFu : 0x8000u);
+        return (ord << 8) | uint32_t(255 - eid);
     };
-    auto unpackVal = [](uint64_t key) -> float {
-        uint32_t u = uint32_t(key >> 9);
-        u ^= (u & 0x80000000u) ? 0x80000000u : 0xffffffffu;
-        return __uint_as_float(u);
+    auto unpackVal16 = [](uint32_t key) -> float {
+        const uint32_t ord = key >> 8;
+        if (ord <= 1u) return -1.0e38f;
+        const uint16_t h = static_cast<uint16_t>(ord ^ ((ord & 0x8000u) ? 0x8000u : 0xFFFFu));
+        return __half2float(__ushort_as_half(h));
     };
 
     const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(rowSrc) + lane);
-    const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-    const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
-    const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
     const int base = lane * 8;
-    uint64_t k0 = packKey(f0.x, base + 0), k1 = packKey(f0.y, base + 1);
-    uint64_t k2 = packKey(f1.x, base + 2), k3 = packKey(f1.y, base + 3);
-    uint64_t k4 = packKey(f2.x, base + 4), k5 = packKey(f2.y, base + 5);
-    uint64_t k6 = packKey(f3.x, base + 6), k7 = packKey(f3.y, base + 7);
+    uint32_t k0 = packKey16(uint16_t(raw.x & 0xFFFFu), base + 0);
+    uint32_t k1 = packKey16(uint16_t(raw.x >> 16),     base + 1);
+    uint32_t k2 = packKey16(uint16_t(raw.y & 0xFFFFu), base + 2);
+    uint32_t k3 = packKey16(uint16_t(raw.y >> 16),     base + 3);
+    uint32_t k4 = packKey16(uint16_t(raw.z & 0xFFFFu), base + 4);
+    uint32_t k5 = packKey16(uint16_t(raw.z >> 16),     base + 5);
+    uint32_t k6 = packKey16(uint16_t(raw.w & 0xFFFFu), base + 6);
+    uint32_t k7 = packKey16(uint16_t(raw.w >> 16),     base + 7);
 
-    auto cswap = [](uint64_t &a, uint64_t &b) {
-        const uint64_t hi = a > b ? a : b;
-        const uint64_t lo = a > b ? b : a;
+    auto cswap = [](uint32_t &a, uint32_t &b) {
+        const uint32_t hi = a > b ? a : b;
+        const uint32_t lo = a > b ? b : a;
         a = hi; b = lo;
     };
     cswap(k0, k1); cswap(k2, k3); cswap(k4, k5); cswap(k6, k7);
@@ -5912,19 +5913,19 @@ __global__ __launch_bounds__(128) void SharedPackedTop8SwigluWarp4Kernel(
     int myTopId = 256;
 #pragma unroll
     for (int step = 0; step < 8; ++step) {
-        uint64_t wK = k0;
+        uint32_t wK = k0;
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
-            const uint64_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
+            const uint32_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
             if (oK > wK) wK = oK;
         }
         if (k0 == wK) {
             k0 = k1; k1 = k2; k2 = k3; k3 = k4;
-            k4 = k5; k5 = k6; k6 = k7; k7 = 0ull;
+            k4 = k5; k5 = k6; k6 = k7; k7 = 0u;
         }
         if (lane == step) {
-            myTopVal = unpackVal(wK);
-            myTopId = 255 - int(wK & 511ull);
+            myTopVal = unpackVal16(wK);
+            myTopId = 255 - int(wK & 0xFFu);
         }
     }
 

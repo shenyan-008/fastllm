@@ -7858,7 +7858,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
     const int ldRowA0 = tid >> 2;        // 0..63
     const int ldRowA1 = ldRowA0 + 64;    // 64..127
     const int ldColC = tid & 3;          // 0..3
-    const int ldSwizA = ldColC ^ (ldRowA0 & 3);
+    const int ldSwizA = ldColC ^ ((ldRowA0 >> 1) & 3);
 
     const int bRow = tid >> 1;           // 0..127
     const int bC16 = tid & 1;            // 0..1
@@ -7928,7 +7928,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
 #pragma unroll
                     for (int wm = 0; wm < 2; ++wm) {
                         const int row = warpM * 32 + wm * 16 + rA;
-                        const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                        const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
                         const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
                         asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                      : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -7966,7 +7966,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
 #pragma unroll
                     for (int wm = 0; wm < 2; ++wm) {
                         const int row = warpM * 32 + wm * 16 + rA;
-                        const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                        const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
                         const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
                         asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                      : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -8054,6 +8054,501 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
             }
         }
         __syncthreads();
+    }
+#endif
+}
+
+// Wave 3B: Unified 1-Queue Persistent SM75 W8A16 GateUp+SwiGLU (n128 -> n64 -> n32 LPT order!).
+// Eliminates 160 wave-tail drains & 160 kernel launches per 8K chunk, 0-BC sA swizzle (row>>1)&3,
+// ld.global.cs weights across all 3 tile sizes, and __launch_bounds__(256, 1) (0 register spills on 1-CTA/SM 64 KiB L1!).
+template <bool PrefetchA = true, bool KeepARaw = false>
+__global__ __launch_bounds__(256, 1) void Sm75W8A16GateUpSwigluUnifiedKernel(
+        const half * __restrict__ A,
+        uint8_t *const * __restrict__ bPtrs,
+        float *const * __restrict__ bScalePtrs,
+        half * __restrict__ outActSorted,
+        const int32_t * __restrict__ sortedTaskIds,
+        const int32_t * __restrict__ tileExpertsBig,
+        const int32_t * __restrict__ tileStartsBig,
+        const int32_t * __restrict__ tileLensBig,
+        const int32_t * __restrict__ tileExperts32,
+        const int32_t * __restrict__ tileStarts32,
+        const int32_t * __restrict__ tileLens32,
+        const int32_t * __restrict__ numBlocksQuad, // [0]=n128, [1]=n64, [2]=n32
+        int32_t * __restrict__ workCounter,
+        int K, int topk, int scaleCols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int n128 = numBlocksQuad[0];
+    const int n64 = numBlocksQuad[1];
+    const int n32 = numBlocksQuad[2];
+    const int nBig = n128 + n64;
+    const int totalTiles = nBig + n32;
+    if (totalTiles <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+    const int warpM4 = warp >> 1; // 0..3 (for n128: 4x2 warps)
+    const int warpN2 = warp & 1;  // 0..1
+    const int warpM2 = warp >> 2; // 0..1 (for n64: 2x4 warps; for n32: 0=Gate, 1=Up)
+    const int warpN4 = warp & 3;  // 0..3
+
+    __shared__ __align__(16) half sA[2][128][32];     // 16,384 B double-buffered
+    __shared__ __align__(16) uint8_t sB[2][256][32];  // 16,384 B double-buffered -> EXACT 32,768 B (64 KiB L1!)
+
+    const int ldRowA0 = tid >> 2;        // 0..63
+    const int ldRowA1 = ldRowA0 + 64;    // 64..127
+    const int ldColC = tid & 3;          // 0..3
+    const int ldSwizA = ldColC ^ ((ldRowA0 >> 1) & 3);
+
+    const int bRow = tid >> 1;           // 0..127
+    const int bC16 = tid & 1;            // 0..1
+    const int bSwiz = bC16 ^ ((bRow >> 2) & 1);
+
+    const int rA = lane & 15;
+    const int cABit = lane >> 4;
+    const int ldBRowLocal4 = warpN4 * 32 + lane;
+    const int ldBSwizBit4 = (ldBRowLocal4 >> 2) & 1;
+    const int gRow = lane >> 2;
+    const int gPair = 2 * (lane & 3);
+    const int numK128 = K >> 7;
+    int32_t *sTileIdxPtr = reinterpret_cast<int32_t *>(&sA[0][0][0]);
+
+    auto swiglu = [](float g, float u) {
+        g *= 0.5f;
+        u *= 0.5f;
+        return (g * __frcp_rn(1.0f + __expf(-g))) * u;
+    };
+
+    while (true) {
+        if (tid == 0) *sTileIdxPtr = atomicAdd(workCounter, 1);
+        __syncthreads();
+        const int tileIdx = *sTileIdxPtr;
+        __syncthreads();
+        if (tileIdx >= totalTiles) break;
+
+        int expert, mBase, mLen;
+        if (tileIdx < nBig) {
+            expert = tileExpertsBig[tileIdx];
+            mBase = tileStartsBig[tileIdx];
+            mLen = tileLensBig[tileIdx];
+        } else {
+            const int i32 = tileIdx - nBig;
+            expert = tileExperts32[i32];
+            mBase = tileStarts32[i32];
+            mLen = tileLens32[i32];
+        }
+
+        const size_t bUpStride = size_t(128) * K;
+        const uint8_t *bGate = bPtrs[expert];
+        const float *sGate = bScalePtrs[expert];
+        const uint8_t *bGateRow = bGate + size_t(bRow) * K + bC16 * 16;
+
+        if (mLen > 64) {
+            const int aRow0 = (ldRowA0 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA0]) / topk) : -1;
+            const int aRow1 = (ldRowA1 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA1]) / topk) : -1;
+            const half *aPtr0 = (aRow0 >= 0) ? (A + size_t(aRow0) * K) : nullptr;
+            const half *aPtr1 = (aRow1 >= 0) ? (A + size_t(aRow1) * K) : nullptr;
+
+            *reinterpret_cast<uint4 *>(&sA[0][ldRowA0][ldSwizA * 8]) =
+                aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sA[0][ldRowA1][ldSwizA * 8]) =
+                aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
+            *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow + bUpStride));
+            __syncthreads();
+
+            uint32_t totG[2][8][2] = {};
+            uint32_t totU[2][8][2] = {};
+            int stage = 0;
+
+            for (int kg = 0; kg < numK128; ++kg) {
+                const half2 hScG = __float2half2_rn(__ldg(&sGate[kg]) * 512.0f);
+                const half2 hScU = __float2half2_rn(__ldg(&sGate[scaleCols + kg]) * 512.0f);
+                const uint32_t scGBits = *reinterpret_cast<const uint32_t *>(&hScG);
+                const uint32_t scUBits = *reinterpret_cast<const uint32_t *>(&hScU);
+#pragma unroll 1
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kNext = kg * 128 + ks * 32 + 32;
+                    const bool hasNext = (kNext < K);
+                    const int nxt = stage ^ 1;
+                    uint4 pB, pA;
+                    if (hasNext) {
+                        pB = Sm75LdCsU4(bGateRow + kNext);
+                        if constexpr (PrefetchA) {
+                            pA = aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                        }
+                    }
+
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        unsigned aRaw[2][4];
+                        unsigned aF[2][4];
+#pragma unroll
+                        for (int wm = 0; wm < 2; ++wm) {
+                            const int row = warpM4 * 32 + wm * 16 + rA;
+                            const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
+                            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(aRaw[wm][0]), "=r"(aRaw[wm][1]), "=r"(aRaw[wm][2]), "=r"(aRaw[wm][3])
+                                         : "r"(addr));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][0]) : "r"(aRaw[wm][0]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][1]) : "r"(aRaw[wm][1]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][2]) : "r"(aRaw[wm][2]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][3]) : "r"(aRaw[wm][3]), "r"(scGBits));
+                        }
+#pragma unroll
+                        for (int ng = 0; ng < 2; ++ng) {
+                            const int ldBRow = warpN2 * 64 + ng * 32 + lane;
+                            const int bSwKh = kh ^ ((ldBRow >> 2) & 1);
+                            unsigned rawW[4];
+                            const uint32_t addrG = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][ldBRow][bSwKh * 16]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(rawW[0]), "=r"(rawW[1]), "=r"(rawW[2]), "=r"(rawW[3])
+                                         : "r"(addrG));
+#pragma unroll
+                            for (int wn = 0; wn < 4; ++wn) {
+                                const uint32_t bg0 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x1404u);
+                                const uint32_t bg1 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x3424u);
+                                const int nIdx = ng * 4 + wn;
+#pragma unroll
+                                for (int wm = 0; wm < 2; ++wm) {
+                                    asm volatile(
+                                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                        : "+r"(totG[wm][nIdx][0]), "+r"(totG[wm][nIdx][1])
+                                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bg0),
+                                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bg1));
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int wm = 0; wm < 2; ++wm) {
+                            if constexpr (KeepARaw) {
+                                asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][0]) : "r"(aRaw[wm][0]), "r"(scUBits));
+                                asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][1]) : "r"(aRaw[wm][1]), "r"(scUBits));
+                                asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][2]) : "r"(aRaw[wm][2]), "r"(scUBits));
+                                asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aF[wm][3]) : "r"(aRaw[wm][3]), "r"(scUBits));
+                            } else {
+                                const int row = warpM4 * 32 + wm * 16 + rA;
+                                const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
+                                const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                             : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
+                                             : "r"(addr));
+                                asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][0]) : "r"(scUBits));
+                                asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][1]) : "r"(scUBits));
+                                asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][2]) : "r"(scUBits));
+                                asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][3]) : "r"(scUBits));
+                            }
+                        }
+#pragma unroll
+                        for (int ng = 0; ng < 2; ++ng) {
+                            const int ldBRow = warpN2 * 64 + ng * 32 + lane;
+                            const int bSwKh = kh ^ ((ldBRow >> 2) & 1);
+                            unsigned rawW[4];
+                            const uint32_t addrU = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][128 + ldBRow][bSwKh * 16]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(rawW[0]), "=r"(rawW[1]), "=r"(rawW[2]), "=r"(rawW[3])
+                                         : "r"(addrU));
+#pragma unroll
+                            for (int wn = 0; wn < 4; ++wn) {
+                                const uint32_t bu0 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x1404u);
+                                const uint32_t bu1 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x3424u);
+                                const int nIdx = ng * 4 + wn;
+#pragma unroll
+                                for (int wm = 0; wm < 2; ++wm) {
+                                    asm volatile(
+                                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                        : "+r"(totU[wm][nIdx][0]), "+r"(totU[wm][nIdx][1])
+                                        : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bu0),
+                                          "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bu1));
+                                }
+                            }
+                        }
+                        if (kh == 0 && hasNext) {
+                            *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
+                            if constexpr (PrefetchA) {
+                                *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) = pA;
+                                pA = aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                            }
+                            pB = Sm75LdCsU4(bGateRow + bUpStride + kNext);
+                        }
+                    }
+
+                    if (hasNext) {
+                        *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
+                        if constexpr (PrefetchA) {
+                            *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) = pA;
+                        } else {
+                            *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) =
+                                aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                            *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) =
+                                aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                        }
+                        __syncthreads();
+                        stage = nxt;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int wm = 0; wm < 2; ++wm) {
+                const int r0 = warpM4 * 32 + wm * 16 + gRow;
+                const int r1 = r0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 8; ++wn) {
+                    const int col = warpN2 * 64 + wn * 8 + gPair;
+                    if (r0 < mLen) {
+                        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][0]));
+                        const float2 u0 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][0]));
+                        *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r0) * 128 + col]) = __floats2half2_rn(
+                            swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
+                    }
+                    if (r1 < mLen) {
+                        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][1]));
+                        const float2 u1 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][1]));
+                        *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r1) * 128 + col]) = __floats2half2_rn(
+                            swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
+                    }
+                }
+            }
+            __syncthreads();
+        } else if (mLen > 32) {
+            const int aRow0 = (ldRowA0 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA0]) / topk) : -1;
+            const half *aPtr0 = (aRow0 >= 0) ? (A + size_t(aRow0) * K) : nullptr;
+
+            *reinterpret_cast<uint4 *>(&sA[0][ldRowA0][ldSwizA * 8]) =
+                aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
+            *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow + bUpStride));
+            __syncthreads();
+
+            uint32_t totG[2][4][2] = {};
+            uint32_t totU[2][4][2] = {};
+            int stage = 0;
+
+            for (int kg = 0; kg < numK128; ++kg) {
+                const half2 hScG = __float2half2_rn(__ldg(&sGate[kg]) * 512.0f);
+                const half2 hScU = __float2half2_rn(__ldg(&sGate[scaleCols + kg]) * 512.0f);
+                const uint32_t scGBits = *reinterpret_cast<const uint32_t *>(&hScG);
+                const uint32_t scUBits = *reinterpret_cast<const uint32_t *>(&hScU);
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kNext = kg * 128 + ks * 32 + 32;
+                    const bool hasNext = (kNext < K);
+                    uint4 aP, rawBG, rawBU;
+                    if (hasNext) {
+                        aP = aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                        rawBG = Sm75LdCsU4(bGateRow + kNext);
+                        rawBU = Sm75LdCsU4(bGateRow + bUpStride + kNext);
+                    }
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        unsigned aRaw[2][4], aG[2][4], aU[2][4];
+#pragma unroll
+                        for (int wm = 0; wm < 2; ++wm) {
+                            const int row = warpM2 * 32 + wm * 16 + rA;
+                            const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
+                            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(aRaw[wm][0]), "=r"(aRaw[wm][1]), "=r"(aRaw[wm][2]), "=r"(aRaw[wm][3])
+                                         : "r"(addr));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aG[wm][0]) : "r"(aRaw[wm][0]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aG[wm][1]) : "r"(aRaw[wm][1]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aG[wm][2]) : "r"(aRaw[wm][2]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aG[wm][3]) : "r"(aRaw[wm][3]), "r"(scGBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aU[wm][0]) : "r"(aRaw[wm][0]), "r"(scUBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aU[wm][1]) : "r"(aRaw[wm][1]), "r"(scUBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aU[wm][2]) : "r"(aRaw[wm][2]), "r"(scUBits));
+                            asm("mul.f16x2 %0, %1, %2;\n" : "=r"(aU[wm][3]) : "r"(aRaw[wm][3]), "r"(scUBits));
+                        }
+                        const int bSwKh = kh ^ ldBSwizBit4;
+                        unsigned rawG[4], rawU[4];
+                        {
+                            const uint32_t addrG = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][ldBRowLocal4][bSwKh * 16]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(rawG[0]), "=r"(rawG[1]), "=r"(rawG[2]), "=r"(rawG[3])
+                                         : "r"(addrG));
+                            const uint32_t addrU = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][128 + ldBRowLocal4][bSwKh * 16]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(rawU[0]), "=r"(rawU[1]), "=r"(rawU[2]), "=r"(rawU[3])
+                                         : "r"(addrU));
+                        }
+#pragma unroll
+                        for (int wn = 0; wn < 4; ++wn) {
+                            const uint32_t bg0 = Sm75Fp8x2ToF16x2_4Insn(rawG[wn], 0x1404u);
+                            const uint32_t bg1 = Sm75Fp8x2ToF16x2_4Insn(rawG[wn], 0x3424u);
+                            const uint32_t bu0 = Sm75Fp8x2ToF16x2_4Insn(rawU[wn], 0x1404u);
+                            const uint32_t bu1 = Sm75Fp8x2ToF16x2_4Insn(rawU[wn], 0x3424u);
+#pragma unroll
+                            for (int wm = 0; wm < 2; ++wm) {
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                    : "+r"(totG[wm][wn][0]), "+r"(totG[wm][wn][1])
+                                    : "r"(aG[wm][0]), "r"(aG[wm][1]), "r"(bg0),
+                                      "r"(aG[wm][2]), "r"(aG[wm][3]), "r"(bg1));
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                    : "+r"(totU[wm][wn][0]), "+r"(totU[wm][wn][1])
+                                    : "r"(aU[wm][0]), "r"(aU[wm][1]), "r"(bu0),
+                                      "r"(aU[wm][2]), "r"(aU[wm][3]), "r"(bu1));
+                            }
+                        }
+                    }
+                    if (hasNext) {
+                        const int nxt = stage ^ 1;
+                        *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) = aP;
+                        *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBG);
+                        *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBU);
+                        __syncthreads();
+                        stage = nxt;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int wm = 0; wm < 2; ++wm) {
+                const int r0 = warpM2 * 32 + wm * 16 + gRow;
+                const int r1 = r0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 4; ++wn) {
+                    const int col = warpN4 * 32 + wn * 8 + gPair;
+                    if (r0 < mLen) {
+                        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][0]));
+                        const float2 u0 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][0]));
+                        *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r0) * 128 + col]) = __floats2half2_rn(
+                            swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
+                    }
+                    if (r1 < mLen) {
+                        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&totG[wm][wn][1]));
+                        const float2 u1 = __half22float2(*reinterpret_cast<const half2 *>(&totU[wm][wn][1]));
+                        *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r1) * 128 + col]) = __floats2half2_rn(
+                            swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
+                    }
+                }
+            }
+            __syncthreads();
+        } else {
+            const int aRow0 = (ldRowA0 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA0]) / topk) : -1;
+            const half *aPtr0 = (aRow0 >= 0) ? (A + size_t(aRow0) * K) : nullptr;
+            const int bOffM = warpM2 * 128;
+
+            if (ldRowA0 < 32) {
+                *reinterpret_cast<uint4 *>(&sA[0][ldRowA0][ldSwizA * 8]) =
+                    aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+            }
+            *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
+            *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow + bUpStride));
+            __syncthreads();
+
+            uint32_t tot[2][4][2] = {};
+            int stage = 0;
+
+            for (int kg = 0; kg < numK128; ++kg) {
+                const half2 hSc = __float2half2_rn(__ldg(warpM2 == 0 ? &sGate[kg] : &sGate[scaleCols + kg]) * 512.0f);
+                const uint32_t scBits = *reinterpret_cast<const uint32_t *>(&hSc);
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kNext = kg * 128 + ks * 32 + 32;
+                    const bool hasNext = (kNext < K);
+                    uint4 aP = make_uint4(0, 0, 0, 0), rawBG, rawBU;
+                    if (hasNext) {
+                        if (aPtr0) aP = __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8));
+                        rawBG = Sm75LdCsU4(bGateRow + kNext);
+                        rawBU = Sm75LdCsU4(bGateRow + bUpStride + kNext);
+                    }
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        unsigned aF[2][4];
+#pragma unroll
+                        for (int wm = 0; wm < 2; ++wm) {
+                            const int row = wm * 16 + rA;
+                            const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
+                            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                         : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
+                                         : "r"(addr));
+                            asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][0]) : "r"(scBits));
+                            asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][1]) : "r"(scBits));
+                            asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][2]) : "r"(scBits));
+                            asm("mul.f16x2 %0, %0, %1;\n" : "+r"(aF[wm][3]) : "r"(scBits));
+                        }
+                        const int bSwKh = kh ^ ldBSwizBit4;
+                        unsigned rawW[4];
+                        const uint32_t addrW = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[stage][bOffM + ldBRowLocal4][bSwKh * 16]));
+                        asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(rawW[0]), "=r"(rawW[1]), "=r"(rawW[2]), "=r"(rawW[3])
+                                     : "r"(addrW));
+#pragma unroll
+                        for (int wn = 0; wn < 4; ++wn) {
+                            const uint32_t bw0 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x1404u);
+                            const uint32_t bw1 = Sm75Fp8x2ToF16x2_4Insn(rawW[wn], 0x3424u);
+#pragma unroll
+                            for (int wm = 0; wm < 2; ++wm) {
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                    : "+r"(tot[wm][wn][0]), "+r"(tot[wm][wn][1])
+                                    : "r"(aF[wm][0]), "r"(aF[wm][1]), "r"(bw0),
+                                      "r"(aF[wm][2]), "r"(aF[wm][3]), "r"(bw1));
+                            }
+                        }
+                    }
+                    if (hasNext) {
+                        const int nxt = stage ^ 1;
+                        if (ldRowA0 < 32) *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) = aP;
+                        *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBG);
+                        *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBU);
+                        __syncthreads();
+                        stage = nxt;
+                    }
+                }
+            }
+            __syncthreads();
+            half *sUpStage = reinterpret_cast<half *>(&sB[0][0][0]);
+            if (warpM2 == 1) {
+#pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    const int r0 = wm * 16 + gRow;
+                    const int r1 = r0 + 8;
+#pragma unroll
+                    for (int wn = 0; wn < 4; ++wn) {
+                        const int col = warpN4 * 32 + wn * 8 + gPair;
+                        *reinterpret_cast<uint32_t *>(&sUpStage[r0 * 128 + col]) = tot[wm][wn][0];
+                        *reinterpret_cast<uint32_t *>(&sUpStage[r1 * 128 + col]) = tot[wm][wn][1];
+                    }
+                }
+            }
+            __syncthreads();
+            if (warpM2 == 0) {
+#pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    const int r0 = wm * 16 + gRow;
+                    const int r1 = r0 + 8;
+#pragma unroll
+                    for (int wn = 0; wn < 4; ++wn) {
+                        const int col = warpN4 * 32 + wn * 8 + gPair;
+                        if (r0 < mLen) {
+                            const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&tot[wm][wn][0]));
+                            const float2 u0 = __half22float2(*reinterpret_cast<const half2 *>(&sUpStage[r0 * 128 + col]));
+                            *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r0) * 128 + col]) =
+                                __floats2half2_rn(swiglu(g0.x, u0.x), swiglu(g0.y, u0.y));
+                        }
+                        if (r1 < mLen) {
+                            const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&tot[wm][wn][1]));
+                            const float2 u1 = __half22float2(*reinterpret_cast<const half2 *>(&sUpStage[r1 * 128 + col]));
+                            *reinterpret_cast<half2 *>(&outActSorted[size_t(mBase + r1) * 128 + col]) =
+                                __floats2half2_rn(swiglu(g1.x, u1.x), swiglu(g1.y, u1.y));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 #endif
 }
@@ -8326,7 +8821,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
 // keeps 100% 16-warp utilization on n128 (4x4), n64 (2x8), and n32 (1x16) tiles with inter-nTile sB prefetch,
 // and when CoalescedEpi=true stages outputs through 0-conflict 4 KiB sEpi so every warp emits 2 full 128B cache-line
 // red.global.add.noftz.f16x2 bursts to 1 single token row (2.39x faster L2 atomics on T10 silicon!).
-template <bool CoalescedEpi = true>
+template <bool CoalescedEpi = true, bool Epi8 = false>
 __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kernel(
         const half * __restrict__ actSorted,
         uint8_t *const * __restrict__ bPtrs,
@@ -8365,6 +8860,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
     __shared__ __align__(16) half sA[128][128];        // 32,768 B (pinned for all nTiles in band)
     __shared__ __align__(16) uint8_t sB[2][128][32];   //  8,192 B
     __shared__ __align__(16) uint32_t sEpi[4][4][64];  //  4,096 B (aliased [2][8][64] & [16][64] -> 46,084 B <= 48 KiB!)
+    extern __shared__ __align__(16) uint32_t sEpiDyn[]; // 8,192 B when Epi8=true (total 50,180 B <= 64 KiB, 0 sB alias!)
     __shared__ float sScore[128];                      //    512 B
     __shared__ int32_t sTokRow[128];                   //    512 B
     __shared__ int32_t sTileIdx;                       //      4 B
@@ -8421,7 +8917,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
             const int i = tid + s * 512;
             const int r = i >> 4;
             const int c8 = i & 15;
-            const int cSwiz = (c8 & 12) | ((c8 & 3) ^ (r & 3));
+            const int cSwiz = (c8 & 8) | ((c8 & 7) ^ (r & 7));
             const uint4 v = (r < curM) ? Sm75LdCsU4(actSorted + size_t(curBase + r) * 128 + c8 * 8) : make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4 *>(&sA[r][cSwiz * 8]) = v;
         }
@@ -8453,7 +8949,8 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
 #pragma unroll
                         for (int wm = 0; wm < 2; ++wm) {
                             const int row = warpM4 * 32 + wm * 16 + rA;
-                            const int cChunk = ks * 4 + ((kh * 2 + cABit) ^ (row & 3));
+                            const int cRaw = ks * 4 + kh * 2 + cABit;
+                            const int cChunk = (cRaw & 8) | ((cRaw & 7) ^ (row & 7));
                             const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[row][cChunk * 8]));
                             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                          : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -8488,36 +8985,75 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
                         }
                     }
                 }
-                if constexpr (CoalescedEpi) {
+                if constexpr (CoalescedEpi && Epi8) {
+                    // Wave 3B-Fix: Dynamic SMEM sEpi[4][8][64] (8,192 B, total 50,180 B <= 64 KiB) -> 0 sB alias, 0 extra __syncthreads(),
+                    // 100% lane util & cuts bar.sync 15->7!
+                    uint32_t (*sEpi8)[8][64] = reinterpret_cast<uint32_t (*)[8][64]>(sEpiDyn);
                     const int barId = warpM4 + 1;
 #pragma unroll
                     for (int wm = 0; wm < 2; ++wm) {
 #pragma unroll
                         for (int sub = 0; sub < 2; ++sub) {
+                            const int rBase8 = warpM4 * 32 + wm * 16 + sub * 8;
+                            const int r = rBase8 + gRow;
+                            if (r < curM) {
+                                const float sc = sScore[r] * bScale;
+#pragma unroll
+                                for (int wn = 0; wn < 4; ++wn) {
+                                    const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][sub]));
+                                    const half2 hv = __floats2half2_rn(v.x * sc, v.y * sc);
+                                    const int col2 = warpN4 * 16 + wn * 4 + gCol2;
+                                    sEpi8[warpM4][gRow][col2 ^ ((gRow & 7) << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
+                                }
+                            }
+                            asm volatile("bar.sync %0, 128;" :: "r"(barId));
+#pragma unroll
+                            for (int gh = 0; gh < 2; ++gh) {
+                                const int outLocalR = gh * 4 + warpN4;
+                                const int outR = rBase8 + outLocalR;
+                                if (outR < curM) {
+                                    half *outRow = outHalf + size_t(sTokRow[outR]) * hidden + nBase;
+                                    const int sw = (outLocalR & 7) << 2;
+                                    const uint32_t b0 = sEpi8[warpM4][outLocalR][lane ^ sw];
+                                    const uint32_t b1 = sEpi8[warpM4][outLocalR][(32 + lane) ^ sw];
+                                    Sm75RedAddHalf2(outRow + lane * 2, *reinterpret_cast<const half2 *>(&b0));
+                                    Sm75RedAddHalf2(outRow + 64 + lane * 2, *reinterpret_cast<const half2 *>(&b1));
+                                }
+                            }
+                            if (!(wm == 1 && sub == 1)) {
+                                asm volatile("bar.sync %0, 128;" :: "r"(barId));
+                            }
+                        }
+                    }
+                } else if constexpr (CoalescedEpi) {
+                    const int barId = warpM4 + 1;
+#pragma unroll
+                    for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const int rBase8 = warpM4 * 32 + wm * 16 + sub * 8;
+                            const int r = rBase8 + gRow;
 #pragma unroll
                             for (int gHalf = 0; gHalf < 2; ++gHalf) {
-                                const int rBase4 = warpM4 * 32 + wm * 16 + sub * 8 + gHalf * 4;
-                                if ((gRow >> 2) == gHalf) {
-                                    const int localR = gRow & 3;
-                                    const int r = rBase4 + localR;
-                                    if (r < curM) {
-                                        const float sc = sScore[r] * bScale;
+                                const int localR = gRow - gHalf * 4;
+                                if (localR >= 0 && localR < 4 && r < curM) {
+                                    const float sc = sScore[r] * bScale;
 #pragma unroll
-                                        for (int wn = 0; wn < 4; ++wn) {
-                                            const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][sub]));
-                                            const half2 hv = __floats2half2_rn(v.x * sc, v.y * sc);
-                                            const int col2 = warpN4 * 16 + wn * 4 + gCol2;
-                                            sEpi[warpM4][localR][col2 ^ (localR << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
-                                        }
+                                    for (int wn = 0; wn < 4; ++wn) {
+                                        const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][sub]));
+                                        const half2 hv = __floats2half2_rn(v.x * sc, v.y * sc);
+                                        const int col2 = warpN4 * 16 + wn * 4 + gCol2;
+                                        sEpi[warpM4][localR][col2 ^ (localR << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
                                     }
                                 }
                                 asm volatile("bar.sync %0, 128;" :: "r"(barId));
                                 const int outLocalR = warpN4;
-                                const int outR = rBase4 + outLocalR;
+                                const int outR = rBase8 + gHalf * 4 + outLocalR;
                                 if (outR < curM) {
                                     half *outRow = outHalf + size_t(sTokRow[outR]) * hidden + nBase;
-                                    const uint32_t b0 = sEpi[warpM4][outLocalR][lane ^ (outLocalR << 2)];
-                                    const uint32_t b1 = sEpi[warpM4][outLocalR][(32 + lane) ^ (outLocalR << 2)];
+                                    const int sw = outLocalR << 2;
+                                    const uint32_t b0 = sEpi[warpM4][outLocalR][lane ^ sw];
+                                    const uint32_t b1 = sEpi[warpM4][outLocalR][(32 + lane) ^ sw];
                                     Sm75RedAddHalf2(outRow + lane * 2, *reinterpret_cast<const half2 *>(&b0));
                                     Sm75RedAddHalf2(outRow + 64 + lane * 2, *reinterpret_cast<const half2 *>(&b1));
                                 }
@@ -8565,7 +9101,8 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
 #pragma unroll
                         for (int wm = 0; wm < 2; ++wm) {
                             const int row = warpM2 * 32 + wm * 16 + rA;
-                            const int cChunk = ks * 4 + ((kh * 2 + cABit) ^ (row & 3));
+                            const int cRaw = ks * 4 + kh * 2 + cABit;
+                            const int cChunk = (cRaw & 8) | ((cRaw & 7) ^ (row & 7));
                             const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[row][cChunk * 8]));
                             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                          : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -8616,7 +9153,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
                                     const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][wn][sub]));
                                     const half2 hv = __floats2half2_rn(v.x * sc, v.y * sc);
                                     const int col2 = warpN8 * 8 + wn * 4 + gCol2;
-                                    sEpi2[warpM2][gRow][col2 ^ ((gRow & 3) << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
+                                    sEpi2[warpM2][gRow][col2 ^ ((gRow & 7) << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
                                 }
                             }
                             asm volatile("bar.sync %0, 256;" :: "r"(barId2));
@@ -8624,7 +9161,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
                             const int outR = rBase8 + outLocalR;
                             if (outR < curM) {
                                 half *outRow = outHalf + size_t(sTokRow[outR]) * hidden + nBase;
-                                const int sw = (outLocalR & 3) << 2;
+                                const int sw = (outLocalR & 7) << 2;
                                 const uint32_t b0 = sEpi2[warpM2][outLocalR][lane ^ sw];
                                 const uint32_t b1 = sEpi2[warpM2][outLocalR][(32 + lane) ^ sw];
                                 Sm75RedAddHalf2(outRow + lane * 2, *reinterpret_cast<const half2 *>(&b0));
@@ -8719,7 +9256,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
                                 const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&total[wm][0][sub]));
                                 const half2 hv = __floats2half2_rn(v.x * sc, v.y * sc);
                                 const int col2 = warp * 4 + gCol2;
-                                sEpi1[localR][col2 ^ ((localR & 3) << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
+                                sEpi1[localR][col2 ^ ((localR & 7) << 2)] = *reinterpret_cast<const uint32_t *>(&hv);
                             }
                         }
                         __syncthreads();
@@ -8727,7 +9264,7 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
                         const int outR = rBase16 + outLocalR;
                         if (outR < curM) {
                             half *outRow = outHalf + size_t(sTokRow[outR]) * hidden + nBase;
-                            const int sw = (outLocalR & 3) << 2;
+                            const int sw = (outLocalR & 7) << 2;
                             const uint32_t b0 = sEpi1[outLocalR][lane ^ sw];
                             const uint32_t b1 = sEpi1[outLocalR][(32 + lane) ^ sw];
                             Sm75RedAddHalf2(outRow + lane * 2, *reinterpret_cast<const half2 *>(&b0));
@@ -8945,7 +9482,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
 
     const int ldRowA = tid >> 2;
     const int ldColC = tid & 3;
-    const int ldSwizA = ldColC ^ (ldRowA & 3);
+    const int ldSwizA = ldColC ^ ((ldRowA >> 1) & 3);
 
     const int bRow = tid >> 1;   // 0..127
     const int bC16 = tid & 1;    // 0 or 1 (16 FP8 bytes = 1 uint4)
@@ -8990,9 +9527,9 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
         *reinterpret_cast<uint4 *>(&sA[0][ldRowA][ldSwizA * 8]) =
             aRowPtr ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + ldColC * 8)) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) =
-            Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bGateRow)));
+            Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
         *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) =
-            Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bUpRow)));
+            Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bUpRow));
         __syncthreads();
 
         uint32_t totG[2][4][2] = {};
@@ -9014,8 +9551,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
                 if (hasNext) {
                     aP = aRowPtr ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + kNext + ldColC * 8))
                                  : make_uint4(0, 0, 0, 0);
-                    rawBG = __ldg(reinterpret_cast<const uint4 *>(bGateRow + kNext));
-                    rawBU = __ldg(reinterpret_cast<const uint4 *>(bUpRow + kNext));
+                    rawBG = Sm75LdCsU4(bGateRow + kNext);
+                    rawBU = Sm75LdCsU4(bUpRow + kNext);
                 }
 
 #pragma unroll
@@ -9024,7 +9561,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128Kern
 #pragma unroll
                     for (int wm = 0; wm < 2; ++wm) {
                         const int row = warpM * 32 + wm * 16 + rA;
-                        const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                        const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
                         const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
                         asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                      : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -9155,7 +9692,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
 
     const int ldRowA = tid >> 2;     // 0..63 (only 0..31 used for sA!)
     const int ldColC = tid & 3;
-    const int ldSwizA = ldColC ^ (ldRowA & 3);
+    const int ldSwizA = ldColC ^ ((ldRowA >> 1) & 3);
     const int bRow = tid >> 1;       // 0..127
     const int bC16 = tid & 1;
     const int bSwiz = bC16 ^ ((bRow >> 2) & 1);
@@ -9197,8 +9734,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
             *reinterpret_cast<uint4 *>(&sA[0][ldRowA][ldSwizA * 8]) =
                 aRowPtr ? __ldg(reinterpret_cast<const uint4 *>(aRowPtr + ldColC * 8)) : make_uint4(0, 0, 0, 0);
         }
-        *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bGateRow)));
-        *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(__ldg(reinterpret_cast<const uint4 *>(bUpRow)));
+        *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
+        *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bUpRow));
         __syncthreads();
 
         uint32_t tot[2][4][2] = {};
@@ -9213,8 +9750,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
                 uint4 aP = make_uint4(0, 0, 0, 0), rawBG, rawBU;
                 if (hasNext) {
                     if (aRowPtr) aP = __ldg(reinterpret_cast<const uint4 *>(aRowPtr + kNext + ldColC * 8));
-                    rawBG = __ldg(reinterpret_cast<const uint4 *>(bGateRow + kNext));
-                    rawBU = __ldg(reinterpret_cast<const uint4 *>(bUpRow + kNext));
+                    rawBG = Sm75LdCsU4(bGateRow + kNext);
+                    rawBU = Sm75LdCsU4(bUpRow + kNext);
                 }
 #pragma unroll
                 for (int kh = 0; kh < 2; ++kh) {
@@ -9222,7 +9759,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent32Kerne
 #pragma unroll
                     for (int wm = 0; wm < 2; ++wm) {
                         const int row = wm * 16 + rA;
-                        const int chunk = (kh * 2 + cABit) ^ (row & 3);
+                        const int chunk = (kh * 2 + cABit) ^ ((row >> 1) & 3);
                         const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[stage][row][chunk * 8]));
                         asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                      : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])
@@ -9982,10 +10519,25 @@ __global__ void Sm75MoeScatterTasksKernel(const int32_t * __restrict__ indices,
                                           int totalTasks, int experts) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= totalTasks) return;
-    const int e = indices[t];
+    const int e = __ldg(&indices[t]);
     if (static_cast<unsigned>(e) >= static_cast<unsigned>(experts)) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const unsigned activeMask = __activemask();
+    const unsigned peerMask = __match_any_sync(activeMask, e);
+    const int leader = __ffs(peerMask) - 1;
+    const int lane = threadIdx.x & 31;
+    const int rankInGroup = __popc(peerMask & ((1u << lane) - 1u));
+    const int groupCnt = __popc(peerMask);
+    int baseCur = 0;
+    if (lane == leader) {
+        baseCur = atomicAdd(&expertCursors[e], groupCnt);
+    }
+    baseCur = __shfl_sync(peerMask, baseCur, leader);
+    sortedTasks[__ldg(&expertBlockStarts[e]) + baseCur + rankInGroup] = t;
+#else
     const int pos = expertBlockStarts[e] + atomicAdd(&expertCursors[e], 1);
     sortedTasks[pos] = t;
+#endif
 }
 
 __global__ void Sm75MoeFp32ToHalfKernel(const float * __restrict__ src, half * __restrict__ dst, int countPairs) {
@@ -10254,7 +10806,7 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), 2) void Sm75W8A16DownDualKe
 
     const int ldRowA = tid >> 2;
     const int ldColC = tid & 3;
-    const int ldSwizA = ldColC ^ (ldRowA & 3);
+    const int ldSwizA = ldColC ^ ((ldRowA >> 1) & 3);
     const int tRow = sTask[ldRowA];
 
     auto loadStage = [&](int kBase, int stage) {
@@ -10629,6 +11181,14 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                     cudaMemsetAsync(cudaOutput, 0, size_t(batch) * hidden * sizeof(half), stream);
                 }
             }
+            static const bool gateUpUnified = []() {
+                const char *e = std::getenv("FASTLLM_SM75_GATEUP_UNIFIED");
+                return !(e && e[0] == '0');
+            }();
+            static const bool gateUpKeepARaw = []() {
+                const char *e = std::getenv("FASTLLM_SM75_GATEUP_KEEP_ARAW");
+                return (e && e[0] == '1');
+            }();
             static const bool gateUp1Cta = []() {
                 const char *e = std::getenv("FASTLLM_SM75_GATEUP_1CTA");
                 return !(e && e[0] == '0');
@@ -10645,6 +11205,10 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                 const char *e = std::getenv("FASTLLM_SM75_DOWN_COALESCED_EPI");
                 return !(e && e[0] == '0');
             }();
+            static const bool useDownEpi8 = []() {
+                const char *e = std::getenv("FASTLLM_SM75_DOWN_EPI8");
+                return e && e[0] == '1';
+            }();
             static thread_local int sm75MoeInitDev = -1;
             static thread_local int sm75SmCount = 56;
             static thread_local int sm75PersistGrid = 112;
@@ -10657,9 +11221,17 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                                      cudaFuncAttributePreferredSharedMemoryCarveout, guCarve);
                 cudaFuncSetAttribute(Sm75W8A16GateUpSwigluPersistent128x128Kernel<false>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, guCarve);
-                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<true>,
+                cudaFuncSetAttribute(Sm75W8A16GateUpSwigluUnifiedKernel<true, false>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                cudaFuncSetAttribute(Sm75W8A16GateUpSwigluUnifiedKernel<true, true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<true, false>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<false>,
+                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<true, true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 8192);
+                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<true, true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Sm75W8A16DownDirectHalf2Atomic128Kernel<false, false>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaGetLastError();
                 sm75SmCount = std::max(16, smCount);
@@ -10704,26 +11276,44 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
 
             if (useBm128GateUp) {
                 const int guGrid = gateUp1Cta ? sm75SmCount : sm75PersistGrid;
-                if (gateUpPrefetchA) {
-                    Sm75W8A16GateUpSwigluPersistent128x128Kernel<true><<<guGrid, 256, 0, stream>>>(
-                        cudaInput, table->gateWeights, table->gateScales, scratch->act,
-                        scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
-                        scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                if (gateUpUnified && gateUpPrefetchA) {
+                    if (gateUpKeepARaw) {
+                        Sm75W8A16GateUpSwigluUnifiedKernel<true, true><<<sm75SmCount, 256, 0, stream>>>(
+                            cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                            scratch->sortedTasks,
+                            scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                            scratch->blockExperts32, scratch->blockStarts32, scratch->tileLens32,
+                            scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                    } else {
+                        Sm75W8A16GateUpSwigluUnifiedKernel<true, false><<<sm75SmCount, 256, 0, stream>>>(
+                            cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                            scratch->sortedTasks,
+                            scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                            scratch->blockExperts32, scratch->blockStarts32, scratch->tileLens32,
+                            scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                    }
                 } else {
-                    Sm75W8A16GateUpSwigluPersistent128x128Kernel<false><<<guGrid, 256, 0, stream>>>(
+                    if (gateUpPrefetchA) {
+                        Sm75W8A16GateUpSwigluPersistent128x128Kernel<true><<<guGrid, 256, 0, stream>>>(
+                            cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                            scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                            scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                    } else {
+                        Sm75W8A16GateUpSwigluPersistent128x128Kernel<false><<<guGrid, 256, 0, stream>>>(
+                            cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                            scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                            scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                    }
+                    Sm75W8A16GateUpSwigluPersistent128Kernel<true><<<sm75PersistGrid, 256, 0, stream>>>(
                         cudaInput, table->gateWeights, table->gateScales, scratch->act,
                         scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
-                        scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                        scratch->numBlocksDual + 1, scratch->workCounters + 1, hidden, topk, hidden / 128,
+                        scratch->numBlocksDual);
+                    Sm75W8A16GateUpSwigluPersistent32Kernel<<<sm75PersistGrid, 256, 0, stream>>>(
+                        cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                        scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32, scratch->tileLens32,
+                        scratch->numBlocksDual + 2, scratch->workCounters + 2, hidden, topk, hidden / 128);
                 }
-                Sm75W8A16GateUpSwigluPersistent128Kernel<true><<<sm75PersistGrid, 256, 0, stream>>>(
-                    cudaInput, table->gateWeights, table->gateScales, scratch->act,
-                    scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
-                    scratch->numBlocksDual + 1, scratch->workCounters + 1, hidden, topk, hidden / 128,
-                    scratch->numBlocksDual);
-                Sm75W8A16GateUpSwigluPersistent32Kernel<<<sm75PersistGrid, 256, 0, stream>>>(
-                    cudaInput, table->gateWeights, table->gateScales, scratch->act,
-                    scratch->sortedTasks, scratch->blockExperts32, scratch->blockStarts32, scratch->tileLens32,
-                    scratch->numBlocksDual + 2, scratch->workCounters + 2, hidden, topk, hidden / 128);
             } else {
                 Sm75W8A16GateUpSwigluPersistent128Kernel<true><<<sm75PersistGrid, 256, 0, stream>>>(
                     cudaInput, table->gateWeights, table->gateScales, scratch->act,
@@ -10750,8 +11340,16 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                 const int nSt = b * effBand;
                 const int nEn = std::min(numDownNTiles, nSt + effBand);
                 if (useDownBm128) {
-                    if (useDownCoalescedEpi) {
-                        Sm75W8A16DownDirectHalf2Atomic128Kernel<true><<<sm75SmCount, 512, 0, stream>>>(
+                    if (useDownCoalescedEpi && useDownEpi8) {
+                        Sm75W8A16DownDirectHalf2Atomic128Kernel<true, true><<<sm75SmCount, 512, 8192, stream>>>(
+                            scratch->act, table->downWeights, table->downScales, cudaOutput,
+                            scratch->sortedTasks,
+                            scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                            scratch->blockExperts32, scratch->blockStarts32, scratch->tileLens32,
+                            scratch->numBlocksDual, scratch->workCounters + 3 + b, cudaScore, hidden, topk,
+                            nSt, nEn);
+                    } else if (useDownCoalescedEpi) {
+                        Sm75W8A16DownDirectHalf2Atomic128Kernel<true, false><<<sm75SmCount, 512, 0, stream>>>(
                             scratch->act, table->downWeights, table->downScales, cudaOutput,
                             scratch->sortedTasks,
                             scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
@@ -10759,7 +11357,7 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                             scratch->numBlocksDual, scratch->workCounters + 3 + b, cudaScore, hidden, topk,
                             nSt, nEn);
                     } else {
-                        Sm75W8A16DownDirectHalf2Atomic128Kernel<false><<<sm75SmCount, 512, 0, stream>>>(
+                        Sm75W8A16DownDirectHalf2Atomic128Kernel<false, false><<<sm75SmCount, 512, 0, stream>>>(
                             scratch->act, table->downWeights, table->downScales, cudaOutput,
                             scratch->sortedTasks,
                             scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
