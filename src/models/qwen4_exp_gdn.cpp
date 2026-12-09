@@ -2,6 +2,26 @@
 #include "utils.h"
 #include "qwen4_exp_tp.h"
 extern void FastllmCudaFireQwen4MidHalfHook();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4GdnPackedProj(
+        const void *inputHalf,
+        const fastllm::Data &qkvWeight, const fastllm::Data &zWeight,
+        const fastllm::Data &betaWeight, const fastllm::Data &alphaWeight,
+        void *packedOutHalf, int rows, int width);
+bool FastllmCudaCausalDepthwiseConv1DPrefillHalfStrided(
+        const void *inputHalf, int inRowStride,
+        const fastllm::Data &weight, fastllm::Data &state, fastllm::Data &output,
+        int sequence, int channels, bool initializeState);
+bool FastllmCudaGatedDeltaRuleSequenceHalfStrided(
+        const fastllm::Data &qkv, const void *alphaHalf, const void *betaHalf, int gateRowStride,
+        const fastllm::Data &aLog, const fastllm::Data &dtBias,
+        fastllm::Data &state, fastllm::Data &output,
+        int keyHeads, int valueHeads, float recurrentEps);
+bool FastllmCudaQwen4GdnOutputGateExactHalfStridedInPlace(
+        void *coreHalfInOut, const fastllm::Data &normWeight,
+        const void *zHalfBase, int zRowStride,
+        int sequence, int valueHeads, float eps);
+#endif
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -205,6 +225,120 @@ namespace fastllm {
         Data typedInput;
         Qwen4PrefillTemporaries({&typedInput});
         if (!projections) Qwen4AttentionInput(input, typedInput, this->dataType);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        static const bool enablePackedGdn = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_GDN_PACKED_PROJ");
+            return !(e && e[0] == '0');
+        }();
+        if (enablePackedGdn && !projections && !capture && !outputProjectionInput &&
+            batch == 1 && sequence >= 128 &&
+            !FastllmCudaGraphIsCapturingFast() && !qwen4MtpDecodeEquivalentTarget && !GetKVCacheInCPU() &&
+            FastllmCudaRuntimeArch() == 75 && this->dataType == DataType::FLOAT16 &&
+            this->head_k_dim == 128 && this->head_v_dim == 128 && this->linearConvKernel == 4 &&
+            this->num_k_heads > 0 && this->num_v_heads == 2 * this->num_k_heads &&
+            typedInput.dataDevice == DataDevice::CUDA && typedInput.dataType == DataType::FLOAT16 &&
+            typedInput.cudaData != nullptr && !typedInput.multiDeviceData &&
+            !typedInput.dataDeviceIds.empty()) {
+            Data &qkvW = this->weight[linear + "in_proj_qkv.weight"];
+            Data &zW = this->weight[linear + "in_proj_z.weight"];
+            Data &bW = this->weight[linear + "in_proj_b.weight"];
+            Data &aW = this->weight[linear + "in_proj_a.weight"];
+            Data &convW = this->weight[linear + "conv1d.weight"];
+            Data &aLogW = this->weight[linear + "A_log"];
+            Data &dtBiasW = this->weight[linear + "dt_bias"];
+            Data &normW = this->weight[linear + "norm.weight"];
+            const int qkvCols = (2 * this->num_k_heads + this->num_v_heads) * 128;
+            const int zCols = this->num_v_heads * 128;
+            const int bCols = this->num_v_heads;
+            const int aCols = this->num_v_heads;
+            const int totalCols = qkvCols + zCols + bCols + aCols;
+            const int inW = typedInput.dims.back();
+            if (qkvW.dims == std::vector<int>({qkvCols, inW}) &&
+                zW.dims == std::vector<int>({zCols, inW}) &&
+                bW.dims == std::vector<int>({bCols, inW}) &&
+                aW.dims == std::vector<int>({aCols, inW}) &&
+                qkvW.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                zW.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                bW.dataType == DataType::FLOAT16 && aW.dataType == DataType::FLOAT16 &&
+                convW.dataDevice == DataDevice::CUDA && aLogW.dataDevice == DataDevice::CUDA &&
+                dtBiasW.dataDevice == DataDevice::CUDA && normW.dataDevice == DataDevice::CUDA) {
+                Qwen4CudaDeviceGuard guard(typedInput.dataDeviceIds);
+                const int dev = typedInput.dataDeviceIds.front();
+                Data packed, convOut, core;
+                Qwen4PrefillTemporaries({&packed, &convOut, &core});
+                if (qwen4::PrepareOutput(packed, DataType::FLOAT16, {1, sequence, totalCols}, dev) &&
+                    FastllmCudaQwen4GdnPackedProj(typedInput.cudaData, qkvW, zW, bW, aW, packed.cudaData, sequence, inW)) {
+                    ReleasePrefillTemporary(typedInput);
+                    pastConv.isKVCache = true;
+                    pastConv.isLinearAttention = true;
+                    bool initConvState = false;
+                    if (pastConv.dims.empty()) {
+                        pastConv.dataType = DataType::FLOAT32;
+                        pastConv.UpdateUnitSize();
+                        pastConv.Resize({1, qkvCols, 4});
+                        pastConv.ToDevice(DataDevice::CUDA, std::vector<int>{dev}, false);
+                        pastConv.Allocate(false);
+                        initConvState = true;
+                    } else if (pastConv.dataDevice != DataDevice::CUDA || pastConv.dataDeviceIds != std::vector<int>{dev}) {
+                        pastConv.ToDevice(DataDevice::CUDA, std::vector<int>{dev});
+                    }
+                    AssertInFastLLM(qwen4::PrepareOutput(convOut, DataType::FLOAT16, {1, sequence, qkvCols}, dev) &&
+                        FastllmCudaCausalDepthwiseConv1DPrefillHalfStrided(
+                            packed.cudaData, totalCols, convW, pastConv, convOut, sequence, qkvCols, initConvState),
+                        "Qwen4 packed GDN strided conv1d failed.");
+                    pastConv.expansionDims = pastConv.dims;
+                    const auto gT1 = subNow();
+                    if (sequence >= 1024) FastllmCudaFireQwen4MidHalfHook();
+                    pastRecurrent.isKVCache = true;
+                    pastRecurrent.isLinearAttention = true;
+                    if (pastRecurrent.dims.empty()) {
+                        pastRecurrent.dataType = DataType::FLOAT32;
+                        pastRecurrent.UpdateUnitSize();
+                        pastRecurrent.Resize({1, this->num_v_heads, this->head_k_dim, this->head_v_dim});
+                        pastRecurrent.ToDevice(DataDevice::CUDA, std::vector<int>{dev});
+                        pastRecurrent.Allocate(0.0f);
+                    } else if (pastRecurrent.dataDevice != DataDevice::CUDA || pastRecurrent.dataDeviceIds != std::vector<int>{dev}) {
+                        pastRecurrent.ToDevice(DataDevice::CUDA, std::vector<int>{dev});
+                    }
+                    const uint16_t *packedBase = static_cast<const uint16_t *>(packed.cudaData);
+                    AssertInFastLLM(qwen4::PrepareOutput(core, DataType::FLOAT16, {1, sequence, zCols}, dev) &&
+                        FastllmCudaGatedDeltaRuleSequenceHalfStrided(
+                            convOut, packedBase + qkvCols + zCols + bCols, packedBase + qkvCols + zCols, totalCols,
+                            aLogW, dtBiasW, pastRecurrent, core, this->num_k_heads, this->num_v_heads, 1e-6f),
+                        "Qwen4 packed GDN strided recurrence failed.");
+                    const auto gT2 = subNow();
+                    ReleasePrefillTemporary(convOut);
+                    AssertInFastLLM(FastllmCudaQwen4GdnOutputGateExactHalfStridedInPlace(
+                            core.cudaData, normW, packedBase + qkvCols, totalCols,
+                            sequence, this->num_v_heads, this->rms_norm_eps),
+                        "Qwen4 packed GDN in-place output gate failed.");
+                    ReleasePrefillTemporary(packed);
+                    const auto gT3 = subNow();
+                    RunGdnOutputProjection(core, this->weight[linear + "out_proj.weight"], output);
+                    const auto gT4 = subNow();
+                    ThreadTpAllReduce(output);
+                    if (doSub) {
+                        const auto gT5 = subNow();
+                        sGdnProj += subMs(gT0, gT1);
+                        sGdnSeq += subMs(gT1, gT2);
+                        sGdnGate += subMs(gT2, gT3);
+                        sGdnOut += subMs(gT3, gT4);
+                        sGdnAr += subMs(gT4, gT5);
+                        sGdnLayers++;
+                        if (sGdnLayers == 30) {
+                            printf("[SubProf-GDN30] tok=%d proj+conv=%.1f seq=%.1f gate=%.1f outProj=%.1f allreduce=%.1f sum=%.1fms\n",
+                                   sequence, sGdnProj, sGdnSeq, sGdnGate, sGdnOut, sGdnAr,
+                                   sGdnProj + sGdnSeq + sGdnGate + sGdnOut + sGdnAr);
+                            fflush(stdout);
+                            sGdnProj = sGdnSeq = sGdnGate = sGdnOut = sGdnAr = 0;
+                            sGdnLayers = 0;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         const bool captureDirectQkv = !projections && convInputCapture != nullptr &&
             sequence > 1 && sequence <= 9 && qwen4MtpDecodeEquivalentTarget;
         Data localQkv, z, localBeta, localAlpha;

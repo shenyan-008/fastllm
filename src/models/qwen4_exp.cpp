@@ -106,6 +106,15 @@ bool FastllmCudaQwen4Bf16ToFp32Repeat4(const fastllm::Data &srcBf16, fastllm::Da
 bool FastllmCudaQwen4FactoredNormNoBlock(const fastllm::Data &input, const fastllm::Data &weight,
                                          int groups, float eps, fastllm::Data &scales, fastllm::Data &projection);
 bool FastllmCudaDecodeFp8LookupHalf(const uint8_t *input, void *outputHalf, int count, const float *lookup);
+bool FastllmCudaQwen4UnpackMtpSp4Kv(
+        const void *fullPackHalf, void *fullKHalf, void *fullVHalf, void *fullIdxKHalf,
+        int myRows, int kCols, int vCols, int idxKCols);
+struct Qwen4MtpPrecomputedKv {
+    fastllm::Data *key = nullptr;
+    fastllm::Data *value = nullptr;
+    fastllm::Data *rawIdxKeys = nullptr;
+};
+thread_local Qwen4MtpPrecomputedKv *g_qwen4MtpPrecomputedKv = nullptr;
 struct Qwen4SpHcPipeHook {
     int rank = -1;
     const int *devs = nullptr;
@@ -8586,6 +8595,8 @@ namespace fastllm {
             draftGraphSegment ? draftGraphSegment->attentionInjection : localAttentionInjection;
         const std::string layerPrefix = "mtp.layers.0.";
         const std::string attentionHyperPrefix = layerPrefix + "attn_hyper_connection.";
+        Data mtpPreKey, mtpPreValue, mtpPreIdxKey;
+        bool mtpHasPrecomputedKv = false;
         auto runPrefix = [&] {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (kvOnly && !prefixSegment && !draftGraphSegment &&
@@ -8642,13 +8653,118 @@ namespace fastllm {
                     nullptr, nullptr, DataType::FLOAT16);
                 subAttnNorm.FreeSpace();
                 if (localAttnIn.dataType != DataType::FLOAT16) ToDataType(localAttnIn, DataType::FLOAT16);
+                auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
+
+                // Wave 3D-1: Project k_proj(256) + v_proj(256) + idx_k(128) locally on myRows before AllGather!
+                // Cuts PCIe AllGather 3.2x (8 MiB -> 2.5 MiB), k/v GEMM 4x, and index_qk GEMM 20x (skips 512 query cols!).
+                static const bool mtpSp4LocalKv = []() {
+                    const char *e = std::getenv("FASTLLM_QWEN4_MTP_SP4_LOCAL_KV");
+                    return !(e && e[0] == '0');
+                }();
+                const std::string mtpAttn = layerPrefix + "self_attn.";
+                Data &kW = this->weight[mtpAttn + "k_proj.weight"];
+                Data &vW = this->weight[mtpAttn + "v_proj.weight"];
+                Data &iqkW = this->weight[mtpAttn + "indexer.index_qk_proj.weight"];
+                const int qColsIdx = this->indexerHeads * this->indexerHeadDim;
+                const int idxKCols = this->indexerHeadDim;
+                if (mtpSp4LocalKv && this->indexerKvHeads == 1 &&
+                    kW.dims.size() == 2 && vW.dims.size() == 2 && iqkW.dims.size() == 2 &&
+                    kW.dims[1] == this->embed_dim && vW.dims[1] == this->embed_dim && iqkW.dims[1] == this->embed_dim &&
+                    iqkW.dims[0] == qColsIdx + idxKCols &&
+                    iqkW.dataDevice == DataDevice::CUDA && iqkW.cudaData != nullptr &&
+                    (iqkW.dataType == DataType::FLOAT16 || iqkW.dataType == DataType::FP8_E4M3_BLOCK_128)) {
+                    const int kCols = kW.dims[0], vCols = vW.dims[0];
+                    const int packCols = kCols + vCols + idxKCols;
+                    if (((size_t(myRows) * kCols) & 7u) == 0u &&
+                        ((size_t(myRows) * vCols) & 7u) == 0u &&
+                        ((size_t(myRows) * idxKCols) & 7u) == 0u) {
+                        Data idxKW;
+                        idxKW.isFake = false; idxKW.cudaDataBorrowed = true; idxKW.multiDeviceData = false;
+                        idxKW.dataDevice = DataDevice::CUDA; idxKW.dataDeviceIds = iqkW.dataDeviceIds;
+                        idxKW.dataType = iqkW.dataType; idxKW.UpdateUnitSize();
+                        idxKW.dims = {idxKCols, this->embed_dim};
+                        idxKW.strides = {size_t(this->embed_dim), 1};
+                        const size_t iqkRowBytes = (iqkW.dataType == DataType::FLOAT16)
+                            ? (size_t(this->embed_dim) * sizeof(uint16_t))
+                            : (size_t(this->embed_dim) + size_t((this->embed_dim + 127) / 128) * sizeof(float));
+                        idxKW.expansionDims = idxKW.dims;
+                        idxKW.expansionSize = size_t(idxKCols) * this->embed_dim;
+                        idxKW.expansionBytes = size_t(idxKCols) * iqkRowBytes;
+                        idxKW.cudaData = static_cast<uint8_t *>(iqkW.cudaData) + size_t(qColsIdx) * iqkRowBytes;
+
+                        Data localPack, fullPack;
+                        auto allocHalf = [&](Data &d, const std::vector<int> &dims) {
+                            d.FreeSpace(); d.dataType = DataType::FLOAT16; d.UpdateUnitSize();
+                            d.Resize(dims); d.ToDevice(DataDevice::CUDA, {dev}, false); d.Allocate(false);
+                        };
+                        allocHalf(localPack, {1, myRows, packCols});
+                        auto makePackView = [&](Data &v, size_t elemOff, int cols) {
+                            v.isFake = false; v.cudaDataBorrowed = true; v.multiDeviceData = false;
+                            v.dataDevice = DataDevice::CUDA; v.dataDeviceIds = {dev};
+                            v.dataType = DataType::FLOAT16; v.UpdateUnitSize();
+                            v.dims = {1, myRows, cols};
+                            v.strides = {size_t(myRows) * cols, size_t(cols), 1};
+                            v.expansionDims.clear();
+                            v.expansionSize = size_t(myRows) * cols;
+                            v.expansionBytes = v.expansionSize * sizeof(uint16_t);
+                            v.cudaData = static_cast<uint8_t *>(localPack.cudaData) + elemOff * sizeof(uint16_t);
+                        };
+                        Data locK, locV, locIdxK;
+                        makePackView(locK, 0, kCols);
+                        makePackView(locV, size_t(myRows) * kCols, vCols);
+                        makePackView(locIdxK, size_t(myRows) * (kCols + vCols), idxKCols);
+                        Linear(localAttnIn, kW, Data(), locK);
+                        Linear(localAttnIn, vW, Data(), locV);
+                        Linear(localAttnIn, idxKW, Data(), locIdxK);
+                        localAttnIn.FreeSpace();
+
+                        allocHalf(fullPack, {1, sp4PaddedSeq, packCols});
+                        AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
+                            threadTpRank, threadTpOwner->devices.data(),
+                            localPack.cudaData, fullPack.cudaData,
+                            size_t(myRows) * packCols * sizeof(uint16_t),
+                            barrierFn, threadTpOwner), "Qwen4 MTP kvOnly SP4 local-KV AllGather failed.");
+                        localPack.FreeSpace();
+
+                        allocHalf(mtpPreKey, {1, sp4PaddedSeq, kCols});
+                        allocHalf(mtpPreValue, {1, sp4PaddedSeq, vCols});
+                        allocHalf(mtpPreIdxKey, {1, sp4PaddedSeq, idxKCols});
+                        AssertInFastLLM(FastllmCudaQwen4UnpackMtpSp4Kv(
+                            fullPack.cudaData, mtpPreKey.cudaData, mtpPreValue.cudaData, mtpPreIdxKey.cudaData,
+                            myRows, kCols, vCols, idxKCols), "Qwen4 MTP kvOnly SP4 local-KV unpack failed.");
+                        fullPack.FreeSpace();
+
+                        auto trimRows = [&](Data &d, int cols) {
+                            if (sequence < sp4PaddedSeq) {
+                                d.dims = {1, sequence, cols};
+                                d.strides = {size_t(sequence) * cols, size_t(cols), 1};
+                                d.expansionDims.clear();
+                                d.expansionSize = size_t(sequence) * cols;
+                                d.expansionBytes = d.expansionSize * sizeof(uint16_t);
+                            }
+                        };
+                        trimRows(mtpPreKey, kCols);
+                        trimRows(mtpPreValue, vCols);
+                        trimRows(mtpPreIdxKey, idxKCols);
+
+                        attentionInput.FreeSpace();
+                        attentionInput.dataType = DataType::FLOAT16;
+                        attentionInput.UpdateUnitSize();
+                        attentionInput.dims = {1, sequence, this->embed_dim};
+                        attentionInput.strides = {size_t(sequence) * this->embed_dim, size_t(this->embed_dim), 1};
+                        attentionInput.dataDevice = DataDevice::CUDA;
+                        attentionInput.dataDeviceIds = {dev};
+                        mtpHasPrecomputedKv = true;
+                        return;
+                    }
+                }
+
                 attentionInput.FreeSpace();
                 attentionInput.dataType = DataType::FLOAT16;
                 attentionInput.UpdateUnitSize();
                 attentionInput.Resize({1, sp4PaddedSeq, this->embed_dim});
                 attentionInput.ToDevice(DataDevice::CUDA, {dev}, false);
                 attentionInput.Allocate(false);
-                auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
                 AssertInFastLLM(FastllmCudaQwen4Tp4P2PAllGatherRaw(
                     threadTpRank, threadTpOwner->devices.data(),
                     localAttnIn.cudaData, attentionInput.cudaData,
@@ -8744,11 +8860,19 @@ namespace fastllm {
                 mtpMaskValues);
             mtpAttentionMask = denseAttentionMask.get();
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        Qwen4MtpPrecomputedKv mtpPreKv{&mtpPreKey, &mtpPreValue, &mtpPreIdxKey};
+        Qwen4MtpPrecomputedKv *prevPreKv = g_qwen4MtpPrecomputedKv;
+        if (mtpHasPrecomputedKv) g_qwen4MtpPrecomputedKv = &mtpPreKv;
+#endif
         RunFullAttentionWithPrefix(
             this->block_cnt, layerPrefix + "self_attn.",
             attentionInput, *mtpAttentionMask, mtpPositionIds, true,
             state.key, state.value, state.attentionState,
             attentionOutput, nullptr, 0, nullptr, nullptr, kvOnly);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        g_qwen4MtpPrecomputedKv = prevPreKv;
+#endif
 
         // Prompt-only draft calls need just the attention/KV state. Later
         // proposals consume only the final row of a committed target prefix;

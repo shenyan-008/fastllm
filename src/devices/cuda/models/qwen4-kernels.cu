@@ -62,6 +62,27 @@ namespace {
             output4[i] = make_uint2(lo, hi);
         }
     }
+    // Wave 3D-1: Unpack TP4 AllGathered [4][localK, localV, localIdxK] into contiguous fullK, fullV, fullIdxK.
+    __global__ void Qwen4UnpackMtpSp4KvVec8Kernel(
+            const uint4 * __restrict__ fullPack8,
+            uint4 * __restrict__ fullK8,
+            uint4 * __restrict__ fullV8,
+            uint4 * __restrict__ fullIdxK8,
+            int kVecs, int vVecs, int idxVecs) {
+        const int rank = blockIdx.y;
+        const int totalVecs = kVecs + vVecs + idxVecs;
+        const uint4 *src = fullPack8 + size_t(rank) * totalVecs;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < totalVecs; i += gridDim.x * blockDim.x) {
+            const uint4 val = __ldg(src + i);
+            if (i < kVecs) {
+                fullK8[size_t(rank) * kVecs + i] = val;
+            } else if (i < kVecs + vVecs) {
+                fullV8[size_t(rank) * vVecs + (i - kVecs)] = val;
+            } else {
+                fullIdxK8[size_t(rank) * idxVecs + (i - kVecs - vVecs)] = val;
+            }
+        }
+    }
 
     struct PageTableTile {
         static constexpr int capacity = 192;
@@ -260,6 +281,31 @@ bool FastllmCudaDecodeFp8LookupHalf(const uint8_t *input, void *outputHalf, int 
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool FastllmCudaQwen4UnpackMtpSp4Kv(
+        const void *fullPackHalf, void *fullKHalf, void *fullVHalf, void *fullIdxKHalf,
+        int myRows, int kCols, int vCols, int idxKCols) {
+    if (!fullPackHalf || !fullKHalf || !fullVHalf || !fullIdxKHalf ||
+        myRows <= 0 || kCols <= 0 || vCols <= 0 || idxKCols <= 0 ||
+        ((size_t(myRows) * kCols) & 7u) != 0u ||
+        ((size_t(myRows) * vCols) & 7u) != 0u ||
+        ((size_t(myRows) * idxKCols) & 7u) != 0u ||
+        ((uintptr_t(fullPackHalf) | uintptr_t(fullKHalf) | uintptr_t(fullVHalf) | uintptr_t(fullIdxKHalf)) & 15u) != 0u) {
+        return false;
+    }
+    const int kVecs = int((size_t(myRows) * kCols) >> 3);
+    const int vVecs = int((size_t(myRows) * vCols) >> 3);
+    const int idxVecs = int((size_t(myRows) * idxKCols) >> 3);
+    const int totalVecs = kVecs + vVecs + idxVecs;
+    const int blocksX = std::min(1024, (totalVecs + 255) / 256);
+    Qwen4UnpackMtpSp4KvVec8Kernel<<<dim3(blocksX, 4), 256, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint4 *>(fullPackHalf),
+        reinterpret_cast<uint4 *>(fullKHalf),
+        reinterpret_cast<uint4 *>(fullVHalf),
+        reinterpret_cast<uint4 *>(fullIdxKHalf),
+        kVecs, vVecs, idxVecs);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
 bool FastllmCudaWritePageTableEntries(const FastllmPageTableEntry *entries, int count) {
     for (int first = 0; first < count; first += PageTableTile::capacity) {
         const int n = std::min(count-first, PageTableTile::capacity);
@@ -372,7 +418,7 @@ namespace {
             half * __restrict__ outQ, half * __restrict__ outK,
             float * __restrict__ outG,
             int keyHeads, int valueHeads, int sequence, int numChunks,
-            float eps, float inv, bool betaIsProb) {
+            float eps, float inv, bool betaIsProb, int gateRowStride = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         using namespace nvcuda;
         const int chunk = blockIdx.x;
@@ -387,6 +433,7 @@ namespace {
         const size_t rowBase = size_t(chunk) * 64;
         const size_t chunkIdx = size_t(head) * numChunks + chunk;
         const size_t khChunkIdx = size_t(keyHead) * numChunks + chunk;
+        const size_t effGateStride = size_t(gateRowStride > 0 ? gateRowStride : valueHeads);
 
         __shared__ __align__(32) half shK[64][136];       // 17,408 B
         __shared__ __align__(32) union {
@@ -406,7 +453,7 @@ namespace {
         if (tid < 64) {
             const size_t tIdx = rowBase + tid;
             if (tIdx < (size_t)sequence) {
-                const size_t gi = tIdx * valueHeads + head;
+                const size_t gi = tIdx * effGateStride + head;
                 const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
                 const float sp = x > 20.0f ? x : log1pf(__expf(x));
                 shG[tid] = -expf(aLog[head]) * sp;
@@ -709,6 +756,508 @@ namespace {
             const int i = tid + s * 256;
             const int r = i >> 4, c8 = (i & 15) << 3;
             *reinterpret_cast<uint4 *>(dstU + r * 128 + c8) = *reinterpret_cast<const uint4 *>(shOutHalf + r * 128 + c8);
+        }
+#endif
+    }
+
+    // Wave 3D-2B: 2-value-heads-per-CTA bank-conflict-free SM75 PTX GDN PrepareWU (43,008 B SMEM <= 48 KiB).
+    // Halves CTAs, Q/K HBM loads & RMSNorm, Q@K^T (80 MMAs), and K@K^T (80 MMAs), and doubles WY inversion warp utilization!
+    // Supports arbitrary gateRowStride (valueHeads for contiguous, 3088 for packed [qkv; z; b; a]).
+    template <typename GateT>
+    __global__ __launch_bounds__(256, 1)
+    void Qwen4GdnChunkPrepareWU_2H_Sm75Ptx(
+            const half * __restrict__ qkv,
+            const GateT * __restrict__ alpha, const GateT * __restrict__ beta,
+            int gateRowStride,
+            const float * __restrict__ aLog, const float * __restrict__ dtBias,
+            half * __restrict__ outW, half * __restrict__ outU,
+            half * __restrict__ outM,
+            half * __restrict__ outQ, half * __restrict__ outK,
+            float * __restrict__ outG,
+            int keyHeads, int valueHeads, int sequence, int numChunks,
+            float eps, float inv, bool betaIsProb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        const int chunk = blockIdx.x;
+        const int keyHead = blockIdx.y;
+        const int head0 = keyHead * 2;
+        const int head1 = head0 + 1;
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;   // 0..7
+        const int lane = tid & 31;   // 0..31
+        const size_t channels = size_t(2 * keyHeads + valueHeads) * 128;
+        const size_t rowBase = size_t(chunk) * 64;
+        const size_t chunkIdx0 = size_t(head0) * numChunks + chunk;
+        const size_t chunkIdx1 = size_t(head1) * numChunks + chunk;
+        const size_t khChunkIdx = size_t(keyHead) * numChunks + chunk;
+
+        __shared__ __align__(32) half shK[64][128];               // 16,384 B (XOR-swizzled)
+        __shared__ __align__(32) union {
+            half shQ[64][128];                                    // 16,384 B (XOR-swizzled)
+            half shM[2][64][64];                                  // 16,384 B (flat [2][64][64] for coalesced outM)
+            struct {
+                half shL[2][64][64];                              // 16,384 B (XOR-swizzled)
+                union {
+                    float shDiag[2][4][16][17];                   //  8,704 B (0-BC diagonal triangular solve)
+                    half shTmpL[64][64];                          //  8,192 B (XOR-swizzled scaled L for W)
+                } aux;
+            } wy;
+        } u;
+        __shared__ float shG[2][64], shBeta[2][64], shExpG[2][64]; //  1,536 B (Total = 43,008 B <= 48 KiB!)
+
+        auto swiz64 = [](int r, int c) -> int { return (((c >> 3) ^ (r & 7)) << 3) | (c & 7); };
+
+        // 1. Gates & inclusive prefix sum for BOTH value heads in parallel (tid < 128)
+        if (tid < 128) {
+            const int h = tid >> 6;
+            const int t = tid & 63;
+            const int head = head0 + h;
+            const size_t tIdx = rowBase + t;
+            if (tIdx < (size_t)sequence) {
+                const size_t gi = tIdx * size_t(gateRowStride) + head;
+                const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
+                const float sp = x > 20.0f ? x : log1pf(__expf(x));
+                shG[h][t] = -expf(aLog[head]) * sp;
+                const float bv = Qwen4GdnGateToFloat(beta[gi]);
+                shBeta[h][t] = betaIsProb ? bv : (1.0f / (1.0f + __expf(-bv)));
+            } else {
+                shG[h][t] = 0.0f;
+                shBeta[h][t] = 0.0f;
+            }
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int h = tid >> 6;
+            const int t = tid & 63;
+            float val = shG[h][t];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float up = __shfl_up_sync(0xffffffffu, val, off);
+                if (lane >= off) val += up;
+            }
+            shG[h][t] = val;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int h = tid >> 6;
+            const int t = tid & 63;
+            if (t >= 32) shG[h][t] += shG[h][31];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int h = tid >> 6;
+            const int t = tid & 63;
+            outG[(h == 0 ? chunkIdx0 : chunkIdx1) * 64 + t] = shG[h][t];
+            shExpG[h][t] = __expf(shG[h][t]);
+        }
+
+        // 2. Load & RMSNorm Q and K ONCE for both value heads -> XOR-swizzled shQ, shK + coalesced outQ, outK
+        const float inv2 = inv * inv;
+        for (int r = warp; r < 64; r += 8) {
+            const size_t tRow = rowBase + r;
+            half2 qh0 = __floats2half2_rn(0.0f, 0.0f), qh1 = __floats2half2_rn(0.0f, 0.0f);
+            half2 kh0 = __floats2half2_rn(0.0f, 0.0f), kh1 = __floats2half2_rn(0.0f, 0.0f);
+            if (tRow < (size_t)sequence) {
+                const half *qp = qkv + tRow * channels + keyHead * 128;
+                const half *kp = qp + keyHeads * 128;
+                const float4 q = Qwen4GdnLoad4(qp, lane);
+                const float4 k = Qwen4GdnLoad4(kp, lane);
+                float qs = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+                float ks = k.x * k.x + k.y * k.y + k.z * k.z + k.w * k.w;
+#pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    qs += __shfl_xor_sync(0xffffffffu, qs, sh);
+                    ks += __shfl_xor_sync(0xffffffffu, ks, sh);
+                }
+                const float qn = rsqrtf(qs * (1.0f / 128.0f) + eps) * inv2;
+                const float kn = rsqrtf(ks * (1.0f / 128.0f) + eps) * inv;
+                qh0 = __floats2half2_rn(q.x * qn, q.y * qn);
+                qh1 = __floats2half2_rn(q.z * qn, q.w * qn);
+                kh0 = __floats2half2_rn(k.x * kn, k.y * kn);
+                kh1 = __floats2half2_rn(k.z * kn, k.w * kn);
+            }
+            const int c4 = lane << 2;
+            const int swizC = (((c4 >> 3) ^ (r & 7)) << 3) | (c4 & 7);
+            *reinterpret_cast<half2 *>(&u.shQ[r][swizC + 0]) = qh0;
+            *reinterpret_cast<half2 *>(&u.shQ[r][swizC + 2]) = qh1;
+            *reinterpret_cast<half2 *>(&shK[r][swizC + 0]) = kh0;
+            *reinterpret_cast<half2 *>(&shK[r][swizC + 2]) = kh1;
+            const size_t dstOff = khChunkIdx * (64 * 128) + r * 128 + c4;
+            union { half2 h2[2]; uint2 u2; } qpck, kpck;
+            qpck.h2[0] = qh0; qpck.h2[1] = qh1;
+            kpck.h2[0] = kh0; kpck.h2[1] = kh1;
+            *reinterpret_cast<uint2 *>(outQ + dstOff) = qpck.u2;
+            *reinterpret_cast<uint2 *>(outK + dstOff) = kpck.u2;
+        }
+        __syncthreads();
+
+        auto getTri = [](int t, int &br, int &bc) {
+            if (t == 0) { br = 0; bc = 0; }
+            else if (t < 3) { br = 1; bc = t - 1; }
+            else if (t < 6) { br = 2; bc = t - 3; }
+            else { br = 3; bc = t - 6; }
+        };
+
+        const int rA = lane & 15;
+        const int cABit = lane >> 4;
+        const int gRow = lane >> 2;
+        const int gPair = 2 * (lane & 3);
+        const int bRowTr = (((lane >> 3) & 1) * 8) + (lane & 7);
+        const int bColTr = lane >> 4;
+
+        // 3. Q @ K^T ONCE for both heads (PTX m16n8k8, 0 BC, results held in registers -> shM[0..1] -> outM[0..1])
+        uint32_t fm[2][2][2] = {};
+        const int numTri = (warp < 2) ? 2 : 1;
+        for (int ti = 0; ti < numTri; ++ti) {
+            int br, bc; getTri(warp + ti * 8, br, bc);
+#pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                const int rq = br * 16 + rA;
+                const int swizQ = ((d >> 3) + cABit) ^ (rq & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&u.shQ[rq][swizQ << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+                const int rk = bc * 16 + rA;
+                const int swizK = ((d >> 3) + cABit) ^ (rk & 7);
+                unsigned b0, b1, b2, b3;
+                const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shK[rk][swizK << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                    : "+r"(fm[ti][0][0]), "+r"(fm[ti][0][1])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b2));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                    : "+r"(fm[ti][1][0]), "+r"(fm[ti][1][1])
+                    : "r"(a0), "r"(a1), "r"(b1), "r"(a2), "r"(a3), "r"(b3));
+            }
+        }
+        __syncthreads(); // shQ is now dead -> reuse union as shM[2][64][64]
+        for (int ti = 0; ti < numTri; ++ti) {
+            int br, bc; getTri(warp + ti * 8, br, bc);
+            const int r0 = br * 16 + gRow, r1 = r0 + 8;
+#pragma unroll
+            for (int wn = 0; wn < 2; ++wn) {
+                const int c0 = bc * 16 + wn * 8 + gPair;
+                const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&fm[ti][wn][0]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&fm[ti][wn][1]));
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    u.shM[h][r0][c0 + 0] = __float2half_rn(r0 >= c0 + 0 ? f0.x * __expf(shG[h][r0] - shG[h][c0 + 0]) : 0.0f);
+                    u.shM[h][r0][c0 + 1] = __float2half_rn(r0 >= c0 + 1 ? f0.y * __expf(shG[h][r0] - shG[h][c0 + 1]) : 0.0f);
+                    u.shM[h][r1][c0 + 0] = __float2half_rn(r1 >= c0 + 0 ? f1.x * __expf(shG[h][r1] - shG[h][c0 + 0]) : 0.0f);
+                    u.shM[h][r1][c0 + 1] = __float2half_rn(r1 >= c0 + 1 ? f1.y * __expf(shG[h][r1] - shG[h][c0 + 1]) : 0.0f);
+                }
+            }
+        }
+        __syncthreads();
+        half *dstM0 = outM + chunkIdx0 * 4096;
+        half *dstM1 = outM + chunkIdx1 * 4096;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int i = tid + s * 256;
+            const int r = i >> 3, c8 = (i & 7) << 3;
+            const bool lower = ((r >> 4) >= (c8 >> 4));
+            *reinterpret_cast<uint4 *>(dstM0 + r * 64 + c8) = lower ? *reinterpret_cast<const uint4 *>(&u.shM[0][r][c8]) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(dstM1 + r * 64 + c8) = lower ? *reinterpret_cast<const uint4 *>(&u.shM[1][r][c8]) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        // 4. K @ K^T ONCE for both heads -> shDiag[2][4][16][17] (diag) & shL[2][64][64] (off-diag upper)
+        uint32_t fk[2][2][2] = {};
+        for (int ti = 0; ti < numTri; ++ti) {
+            int br, bc; getTri(warp + ti * 8, br, bc);
+#pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                const int r1 = br * 16 + rA;
+                const int swiz1 = ((d >> 3) + cABit) ^ (r1 & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shK[r1][swiz1 << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+                unsigned b0 = a0, b1 = a1, b2 = a2, b3 = a3;
+                if (br != bc) {
+                    const int r2 = bc * 16 + rA;
+                    const int swiz2 = ((d >> 3) + cABit) ^ (r2 & 7);
+                    const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shK[r2][swiz2 << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                    : "+r"(fk[ti][0][0]), "+r"(fk[ti][0][1])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b2));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                    : "+r"(fk[ti][1][0]), "+r"(fk[ti][1][1])
+                    : "r"(a0), "r"(a1), "r"(b1), "r"(a2), "r"(a3), "r"(b3));
+            }
+        }
+        for (int ti = 0; ti < numTri; ++ti) {
+            int br, bc; getTri(warp + ti * 8, br, bc);
+            const int lr0 = gRow, lr1 = gRow + 8;
+#pragma unroll
+            for (int wn = 0; wn < 2; ++wn) {
+                const int lc = wn * 8 + gPair;
+                const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&fk[ti][wn][0]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&fk[ti][wn][1]));
+                const int row0 = br * 16 + lr0, row1 = br * 16 + lr1;
+                const int col0 = bc * 16 + lc, col1 = col0 + 1;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const float a00 = row0 > col0 ? shBeta[h][row0] * __expf(shG[h][row0] - shG[h][col0]) * f0.x : 0.0f;
+                    const float a01 = row0 > col1 ? shBeta[h][row0] * __expf(shG[h][row0] - shG[h][col1]) * f0.y : 0.0f;
+                    const float a10 = row1 > col0 ? shBeta[h][row1] * __expf(shG[h][row1] - shG[h][col0]) * f1.x : 0.0f;
+                    const float a11 = row1 > col1 ? shBeta[h][row1] * __expf(shG[h][row1] - shG[h][col1]) * f1.y : 0.0f;
+                    if (br == bc) {
+                        u.wy.aux.shDiag[h][br][lr0][lc + 0] = a00;
+                        u.wy.aux.shDiag[h][br][lr0][lc + 1] = a01;
+                        u.wy.aux.shDiag[h][br][lr1][lc + 0] = a10;
+                        u.wy.aux.shDiag[h][br][lr1][lc + 1] = a11;
+                    } else {
+                        const int tr0 = bc * 16 + lr0, tr1 = bc * 16 + lr1;
+                        const int tc0 = br * 16 + lc, tc1 = tc0 + 1;
+                        u.wy.shL[h][tr0][swiz64(tr0, tc0)] = __float2half_rn(a00);
+                        u.wy.shL[h][tr0][swiz64(tr0, tc1)] = __float2half_rn(a01);
+                        u.wy.shL[h][tr1][swiz64(tr1, tc0)] = __float2half_rn(a10);
+                        u.wy.shL[h][tr1][swiz64(tr1, tc1)] = __float2half_rn(a11);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 5. Parallel 2-head WY inversion: all 8 warps invert 8 diagonal 16x16 blocks simultaneously (0 BC)!
+        {
+            const int h = warp >> 2;
+            const int b = warp & 3;
+            for (int i = 1; i < 16; ++i) {
+                float s = 0.0f;
+                if (lane < i) {
+                    s = -u.wy.aux.shDiag[h][b][i][lane];
+                    for (int m = lane + 1; m < i; ++m) {
+                        s = fmaf(-u.wy.aux.shDiag[h][b][i][m], u.wy.aux.shDiag[h][b][m][lane], s);
+                    }
+                }
+                __syncwarp();
+                if (lane < i) u.wy.aux.shDiag[h][b][i][lane] = s;
+                __syncwarp();
+            }
+            if (lane < 16) u.wy.aux.shDiag[h][b][lane][lane] = 1.0f;
+            __syncwarp();
+            for (int idx = lane; idx < 256; idx += 32) {
+                const int r = idx >> 4, c = idx & 15;
+                const int gr = b * 16 + r, gc = b * 16 + c;
+                u.wy.shL[h][gr][swiz64(gr, gc)] = __float2half_rn(u.wy.aux.shDiag[h][b][r][c]);
+            }
+        }
+        __syncthreads();
+
+        // 6. Parallel 2-head 3-phase FP32-accum PTX off-diagonal solve (2x warp utilization!)
+        auto solveOff = [&](int h, int br, int bc) {
+            float c0[4] = {}, c1[4] = {};
+            for (int k = bc; k < br; ++k) {
+                const int rA_l = k * 16 + rA;
+                const int swA = ((br * 2) + cABit) ^ (rA_l & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.shL[h][rA_l][swA << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+                const int rB_l = k * 16 + bRowTr;
+                const int swB = ((bc * 2) + bColTr) ^ (rB_l & 7);
+                unsigned b0, b1, b2, b3;
+                const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.shL[h][rB_l][swB << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])
+                    : "r"(a0), "r"(a1), "r"(b2), "r"(a2), "r"(a3), "r"(b3));
+            }
+            const int r0 = br * 16 + gRow, r1 = r0 + 8;
+            const int col0 = bc * 16 + gPair, col1 = col0 + 8;
+            u.wy.shL[h][r0][swiz64(r0, col0 + 0)] = __float2half_rn(-c0[0]);
+            u.wy.shL[h][r0][swiz64(r0, col0 + 1)] = __float2half_rn(-c0[1]);
+            u.wy.shL[h][r1][swiz64(r1, col0 + 0)] = __float2half_rn(-c0[2]);
+            u.wy.shL[h][r1][swiz64(r1, col0 + 1)] = __float2half_rn(-c0[3]);
+            u.wy.shL[h][r0][swiz64(r0, col1 + 0)] = __float2half_rn(-c1[0]);
+            u.wy.shL[h][r0][swiz64(r0, col1 + 1)] = __float2half_rn(-c1[1]);
+            u.wy.shL[h][r1][swiz64(r1, col1 + 0)] = __float2half_rn(-c1[2]);
+            u.wy.shL[h][r1][swiz64(r1, col1 + 1)] = __float2half_rn(-c1[3]);
+            __syncwarp();
+            float d0[4] = {}, d1[4] = {};
+            {
+                const int rA_l = br * 16 + rA;
+                const int swA = ((br * 2) + cABit) ^ (rA_l & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.shL[h][rA_l][swA << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+                const int rB_l = br * 16 + bRowTr;
+                const int swB = ((bc * 2) + bColTr) ^ (rB_l & 7);
+                unsigned b0, b1, b2, b3;
+                const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.shL[h][rB_l][swB << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3])
+                    : "r"(a0), "r"(a1), "r"(b2), "r"(a2), "r"(a3), "r"(b3));
+            }
+            u.wy.shL[h][r0][swiz64(r0, col0 + 0)] = __float2half_rn(d0[0]);
+            u.wy.shL[h][r0][swiz64(r0, col0 + 1)] = __float2half_rn(d0[1]);
+            u.wy.shL[h][r1][swiz64(r1, col0 + 0)] = __float2half_rn(d0[2]);
+            u.wy.shL[h][r1][swiz64(r1, col0 + 1)] = __float2half_rn(d0[3]);
+            u.wy.shL[h][r0][swiz64(r0, col1 + 0)] = __float2half_rn(d1[0]);
+            u.wy.shL[h][r0][swiz64(r0, col1 + 1)] = __float2half_rn(d1[1]);
+            u.wy.shL[h][r1][swiz64(r1, col1 + 0)] = __float2half_rn(d1[2]);
+            u.wy.shL[h][r1][swiz64(r1, col1 + 1)] = __float2half_rn(d1[3]);
+        };
+        const int hSolve = warp >> 2;
+        const int w4 = warp & 3;
+        if (w4 == 0) solveOff(hSolve, 1, 0);
+        else if (w4 == 1) solveOff(hSolve, 2, 1);
+        else if (w4 == 2) solveOff(hSolve, 3, 2);
+        __syncthreads();
+        if (w4 == 0) solveOff(hSolve, 2, 0);
+        else if (w4 == 1) solveOff(hSolve, 3, 1);
+        __syncthreads();
+        if (w4 == 0) solveOff(hSolve, 3, 0);
+        __syncthreads();
+
+        // 7. Compute W[h0] and W[h1] against untouched shK via column-scaled shTmpL (reusing shDiag!)
+        const int wr = warp >> 1; // 0..3
+        const int wc = warp & 1;  // 0..1
+        const int dMax = (wr + 1) * 16;
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 3, c8 = i & 7;
+                const int swiz = c8 ^ (r & 7);
+                union { uint4 u4; half h[8]; } lv;
+                lv.u4 = *reinterpret_cast<const uint4 *>(&u.wy.shL[h][r][swiz << 3]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int col = (c8 << 3) + j;
+                    lv.h[j] = __float2half_rn(__half2float(lv.h[j]) * (shBeta[h][col] * shExpG[h][col]));
+                }
+                *reinterpret_cast<uint4 *>(&u.wy.aux.shTmpL[r][swiz << 3]) = lv.u4;
+            }
+            __syncthreads();
+            uint32_t fw[8][2] = {};
+            for (int d = 0; d < dMax; d += 16) {
+                const int rL = wr * 16 + rA;
+                const int swL = ((d >> 3) + cABit) ^ (rL & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.aux.shTmpL[rL][swL << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int rK = d + bRowTr;
+                    const int col8K = ((wc * 64 + n * 16) >> 3) + bColTr;
+                    const int swK = col8K ^ (rK & 7);
+                    unsigned b0, b1, b2, b3;
+                    const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shK[rK][swK << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                        : "+r"(fw[n * 2 + 0][0]), "+r"(fw[n * 2 + 0][1])
+                        : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                        : "+r"(fw[n * 2 + 1][0]), "+r"(fw[n * 2 + 1][1])
+                        : "r"(a0), "r"(a1), "r"(b2), "r"(a2), "r"(a3), "r"(b3));
+                }
+            }
+            half *dstW = outW + (h == 0 ? chunkIdx0 : chunkIdx1) * (64 * 128);
+            const int or0 = wr * 16 + gRow, or1 = or0 + 8;
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int oc = wc * 64 + n * 8 + gPair;
+                *reinterpret_cast<uint32_t *>(dstW + or0 * 128 + oc) = fw[n][0];
+                *reinterpret_cast<uint32_t *>(dstW + or1 * 128 + oc) = fw[n][1];
+            }
+            __syncthreads();
+        }
+
+        // 8. Compute U[h0] and U[h1] = L[h] @ (beta[h] * V[h])
+        for (int h = 0; h < 2; ++h) {
+            const size_t vOff = size_t(2 * keyHeads + head0 + h) * 128;
+            for (int r = warp; r < 64; r += 8) {
+                const size_t tRow = rowBase + r;
+                const int c4 = lane << 2;
+                const int swizC = (((c4 >> 3) ^ (r & 7)) << 3) | (c4 & 7);
+                if (tRow < (size_t)sequence) {
+                    const float b = shBeta[h][r];
+                    const float4 vv = Qwen4GdnLoad4(qkv + tRow * channels + vOff, lane);
+                    *reinterpret_cast<half2 *>(&shK[r][swizC + 0]) = __floats2half2_rn(vv.x * b, vv.y * b);
+                    *reinterpret_cast<half2 *>(&shK[r][swizC + 2]) = __floats2half2_rn(vv.z * b, vv.w * b);
+                } else {
+                    *reinterpret_cast<half2 *>(&shK[r][swizC + 0]) = __floats2half2_rn(0.0f, 0.0f);
+                    *reinterpret_cast<half2 *>(&shK[r][swizC + 2]) = __floats2half2_rn(0.0f, 0.0f);
+                }
+            }
+            __syncthreads();
+            uint32_t fu[8][2] = {};
+            for (int d = 0; d < dMax; d += 16) {
+                const int rL = wr * 16 + rA;
+                const int swL = ((d >> 3) + cABit) ^ (rL & 7);
+                unsigned a0, a1, a2, a3;
+                const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&u.wy.shL[h][rL][swL << 3]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int rV = d + bRowTr;
+                    const int col8V = ((wc * 64 + n * 16) >> 3) + bColTr;
+                    const int swV = col8V ^ (rV & 7);
+                    unsigned b0, b1, b2, b3;
+                    const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shK[rV][swV << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                        : "+r"(fu[n * 2 + 0][0]), "+r"(fu[n * 2 + 0][1])
+                        : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                        : "+r"(fu[n * 2 + 1][0]), "+r"(fu[n * 2 + 1][1])
+                        : "r"(a0), "r"(a1), "r"(b2), "r"(a2), "r"(a3), "r"(b3));
+                }
+            }
+            half *dstU = outU + (h == 0 ? chunkIdx0 : chunkIdx1) * (64 * 128);
+            const int or0 = wr * 16 + gRow, or1 = or0 + 8;
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int oc = wc * 64 + n * 8 + gPair;
+                *reinterpret_cast<uint32_t *>(dstU + or0 * 128 + oc) = fu[n][0];
+                *reinterpret_cast<uint32_t *>(dstU + or1 * 128 + oc) = fu[n][1];
+            }
+            if (h == 0) __syncthreads();
         }
 #endif
     }
@@ -1204,6 +1753,344 @@ namespace {
                     stateOut + stateBase + size_t(mBase + wm * 16 + gRow + 8) * 128 + wn * 8 + gPair) =
                     make_float2(sReg[wm][wn][2], sReg[wm][wn][3]);
             }
+        }
+#endif
+    }
+
+    // Wave 3D-2A: 32-CTA (dim3(4, valueHeads=8)), 8-warp (256T) vTile=32 SM75 PTX RecurrentWU (38,912 B SMEM).
+    // Eliminates 2-CTA/SM stragglers on 56-SM TU102 (32<=56 -> 1 CTA/SM everywhere), halves W/M/Q/K L2/HBM traffic,
+    // and software-pipelines ALL 4 global loads (W/M/Q/K) in registers behind Tensor Core MMAs (STACK:0)!
+    template <typename OutT>
+    __global__ __launch_bounds__(256, 1)
+    void Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx(
+            const half * __restrict__ inW, const half * __restrict__ inU,
+            const half * __restrict__ inM,
+            const half * __restrict__ inQ, const half * __restrict__ inK,
+            const float * __restrict__ inG,
+            const float * __restrict__ stateIn, float * __restrict__ stateOut,
+            OutT * __restrict__ output,
+            int keyHeads, int valueHeads, int sequence, int numChunks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        const int head = blockIdx.y;
+        const int vTile = blockIdx.x;
+        const int vBase = vTile * 32;
+        const int keyHead = head / (valueHeads / keyHeads);
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;          // 0..7
+        const int lane = tid & 31;          // 0..31
+        const int warpRow = warp >> 1;      // 0..3
+        const int warpCol = warp & 1;       // 0..1
+        const int rBase = warpRow * 16;     // 0, 16, 32, 48
+        const int cBase = warpCol * 16;     // 0, 16
+        const int mBase = warp * 16;        // 0, 16, ..., 112 (Step 3 & state S)
+        const int rA = lane & 15;
+        const int cABit = lane >> 4;
+        const int gRow = lane >> 2;
+        const int gPair = 2 * (lane & 3);
+        const int qTrans = lane >> 3;
+        const int r8Trans = lane & 7;
+        const int b8Row = lane & 7;
+        const int b8Half = (lane >> 3) & 1;
+
+        const size_t stateBase = size_t(head) * 128 * 128 + vBase;
+        float sReg[4][4];
+#pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            const float2 v0 = *reinterpret_cast<const float2 *>(
+                stateIn + stateBase + size_t(mBase + gRow) * 128 + wn * 8 + gPair);
+            const float2 v1 = *reinterpret_cast<const float2 *>(
+                stateIn + stateBase + size_t(mBase + gRow + 8) * 128 + wn * 8 + gPair);
+            sReg[wn][0] = v0.x; sReg[wn][1] = v0.y;
+            sReg[wn][2] = v1.x; sReg[wn][3] = v1.y;
+        }
+
+        __shared__ __align__(32) half shX[64][128];   // 16,384 B (XOR-swizzled, 0 BC)
+        __shared__ __align__(32) half shM[64][64];    //  8,192 B (XOR-swizzled, 0 BC)
+        __shared__ __align__(32) half shST[32][136];  //  8,704 B (transposed S, 0 BC)
+        __shared__ __align__(32) half shV[64][40];    //  5,120 B (0 BC)
+        __shared__ float shExpG[64], shExpDecay[64];  //    512 B (Total = 38,912 B <= 48 KiB)
+
+        const size_t headChunkBase = size_t(head) * numChunks;
+        const size_t khChunkBase = size_t(keyHead) * numChunks;
+
+        uint4 wReg[4], mReg[2];
+        if (numChunks > 0) {
+            const half *wPtr0 = inW + headChunkBase * (64 * 128);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 4, c8 = i & 15;
+                wReg[s] = __ldg(reinterpret_cast<const uint4 *>(wPtr0 + r * 128 + (c8 << 3)));
+            }
+            const half *mPtr0 = inM + headChunkBase * 4096;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 3, c8 = i & 7;
+                mReg[s] = __ldg(reinterpret_cast<const uint4 *>(mPtr0 + r * 64 + (c8 << 3)));
+            }
+        }
+
+        for (int c = 0; c < numChunks; ++c) {
+            const size_t cid = headChunkBase + c;
+            const size_t khCid = khChunkBase + c;
+            const size_t rowBase = size_t(c) * 64;
+
+            if (tid < 64) {
+                const float g = __ldg(&inG[cid * 64 + tid]);
+                const float gLast = __ldg(&inG[cid * 64 + 63]);
+                shExpG[tid] = __expf(g);
+                shExpDecay[tid] = __expf(gLast - g);
+            }
+            {
+                const int kr0 = mBase + gRow;
+                const int kr1 = kr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 4; ++wn) {
+                    const int vc = wn * 8 + gPair;
+                    shST[vc + 0][kr0] = __float2half_rn(sReg[wn][0]);
+                    shST[vc + 1][kr0] = __float2half_rn(sReg[wn][1]);
+                    shST[vc + 0][kr1] = __float2half_rn(sReg[wn][2]);
+                    shST[vc + 1][kr1] = __float2half_rn(sReg[wn][3]);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 4, c8 = i & 15;
+                *reinterpret_cast<uint4 *>(&shX[r][(c8 ^ (r & 7)) << 3]) = wReg[s];
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 3, c8 = i & 7;
+                *reinterpret_cast<uint4 *>(&shM[r][(c8 ^ (r & 7)) << 3]) = mReg[s];
+            }
+            __syncthreads();
+            const float decay = shExpG[63];
+
+            uint4 qReg[4];
+            {
+                const half *qPtr = inQ + khCid * (64 * 128);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int i = tid + s * 256;
+                    const int r = i >> 4, c8 = i & 15;
+                    qReg[s] = __ldg(reinterpret_cast<const uint4 *>(qPtr + r * 128 + (c8 << 3)));
+                }
+            }
+
+            {
+                uint32_t fc[2][2] = {};
+#pragma unroll
+                for (int d = 0; d < 128; d += 16) {
+                    const int rowW = rBase + rA;
+                    const int swizW = ((d >> 3) + cABit) ^ (rowW & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowW][swizW << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shST[cBase + wn * 8 + b8Row][d + b8Half * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fc[wn][0]), "+r"(fc[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const half *uPtr = inU + cid * (64 * 128) + vBase + cBase;
+                const int vr0 = rBase + gRow;
+                const int vr1 = vr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 2; ++wn) {
+                    const int vc = wn * 8 + gPair;
+                    const half2 u0 = __ldg(reinterpret_cast<const half2 *>(uPtr + vr0 * 128 + vc));
+                    const half2 u1 = __ldg(reinterpret_cast<const half2 *>(uPtr + vr1 * 128 + vc));
+                    const float2 uf0 = __half22float2(u0);
+                    const float2 uf1 = __half22float2(u1);
+                    const float2 ff0 = __half22float2(*reinterpret_cast<const half2 *>(&fc[wn][0]));
+                    const float2 ff1 = __half22float2(*reinterpret_cast<const half2 *>(&fc[wn][1]));
+                    *reinterpret_cast<half2 *>(&shV[vr0][cBase + vc]) = __floats2half2_rn(uf0.x - ff0.x, uf0.y - ff0.y);
+                    *reinterpret_cast<half2 *>(&shV[vr1][cBase + vc]) = __floats2half2_rn(uf1.x - ff1.x, uf1.y - ff1.y);
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 4, c8 = i & 15;
+                const half2 sc2 = __float2half2_rn(shExpG[r]);
+                union { uint4 u4; half2 h2[4]; } v;
+                v.u4 = qReg[s];
+                v.h2[0] = __hmul2(v.h2[0], sc2); v.h2[1] = __hmul2(v.h2[1], sc2);
+                v.h2[2] = __hmul2(v.h2[2], sc2); v.h2[3] = __hmul2(v.h2[3], sc2);
+                *reinterpret_cast<uint4 *>(&shX[r][(c8 ^ (r & 7)) << 3]) = v.u4;
+            }
+            __syncthreads();
+
+            uint4 kReg[4];
+            {
+                const half *kPtr = inK + khCid * (64 * 128);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int i = tid + s * 256;
+                    const int r = i >> 4, c8 = i & 15;
+                    kReg[s] = __ldg(reinterpret_cast<const uint4 *>(kPtr + r * 128 + (c8 << 3)));
+                }
+            }
+
+            {
+                uint32_t fo[2][2] = {};
+#pragma unroll
+                for (int d = 0; d < 128; d += 16) {
+                    const int rowQ = rBase + rA;
+                    const int swizQ = ((d >> 3) + cABit) ^ (rowQ & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowQ][swizQ << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shST[cBase + wn * 8 + b8Row][d + b8Half * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fo[wn][0]), "+r"(fo[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const int dMax = rBase + 16;
+                for (int d = 0; d < dMax; d += 16) {
+                    const int rowM = rBase + rA;
+                    const int swizM = ((d >> 3) + cABit) ^ (rowM & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shM[rowM][swizM << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shV[d + b8Half * 8 + b8Row][cBase + wn * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fo[wn][0]), "+r"(fo[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const size_t gr0 = rowBase + rBase + gRow;
+                const size_t gr1 = gr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 2; ++wn) {
+                    const int vc = vBase + cBase + wn * 8 + gPair;
+                    if (gr0 < (size_t)sequence) {
+                        if constexpr (std::is_same_v<OutT, half>) {
+                            *reinterpret_cast<half2 *>(output + (gr0 * valueHeads + head) * 128 + vc) =
+                                *reinterpret_cast<const half2 *>(&fo[wn][0]);
+                        } else {
+                            *reinterpret_cast<float2 *>(output + (gr0 * valueHeads + head) * 128 + vc) =
+                                __half22float2(*reinterpret_cast<const half2 *>(&fo[wn][0]));
+                        }
+                    }
+                    if (gr1 < (size_t)sequence) {
+                        if constexpr (std::is_same_v<OutT, half>) {
+                            *reinterpret_cast<half2 *>(output + (gr1 * valueHeads + head) * 128 + vc) =
+                                *reinterpret_cast<const half2 *>(&fo[wn][1]);
+                        } else {
+                            *reinterpret_cast<float2 *>(output + (gr1 * valueHeads + head) * 128 + vc) =
+                                __half22float2(*reinterpret_cast<const half2 *>(&fo[wn][1]));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = tid + s * 256;
+                const int r = i >> 4, c8 = i & 15;
+                const half2 sc2 = __float2half2_rn(shExpDecay[r]);
+                union { uint4 u4; half2 h2[4]; } v;
+                v.u4 = kReg[s];
+                v.h2[0] = __hmul2(v.h2[0], sc2); v.h2[1] = __hmul2(v.h2[1], sc2);
+                v.h2[2] = __hmul2(v.h2[2], sc2); v.h2[3] = __hmul2(v.h2[3], sc2);
+                *reinterpret_cast<uint4 *>(&shX[r][(c8 ^ (r & 7)) << 3]) = v.u4;
+            }
+            __syncthreads();
+
+            if (c + 1 < numChunks) {
+                const half *wPtrN = inW + (cid + 1) * (64 * 128);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int i = tid + s * 256;
+                    const int r = i >> 4, c8 = i & 15;
+                    wReg[s] = __ldg(reinterpret_cast<const uint4 *>(wPtrN + r * 128 + (c8 << 3)));
+                }
+                const half *mPtrN = inM + (cid + 1) * 4096;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int i = tid + s * 256;
+                    const int r = i >> 3, c8 = i & 7;
+                    mReg[s] = __ldg(reinterpret_cast<const uint4 *>(mPtrN + r * 64 + (c8 << 3)));
+                }
+            }
+
+            {
+                uint32_t ds[4][2] = {};
+#pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    const int rowK = ks + ((qTrans >> 1) * 8) + r8Trans;
+                    const int col8K = (mBase >> 3) + (qTrans & 1);
+                    const int swizK = col8K ^ (rowK & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowK][swizK << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 4; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shV[ks + b8Half * 8 + b8Row][wn * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(ds[wn][0]), "+r"(ds[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+#pragma unroll
+                for (int wn = 0; wn < 4; ++wn) {
+                    const float2 d0 = __half22float2(*reinterpret_cast<const half2 *>(&ds[wn][0]));
+                    const float2 d1 = __half22float2(*reinterpret_cast<const half2 *>(&ds[wn][1]));
+                    sReg[wn][0] = fmaf(sReg[wn][0], decay, d0.x);
+                    sReg[wn][1] = fmaf(sReg[wn][1], decay, d0.y);
+                    sReg[wn][2] = fmaf(sReg[wn][2], decay, d1.x);
+                    sReg[wn][3] = fmaf(sReg[wn][3], decay, d1.y);
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            *reinterpret_cast<float2 *>(
+                stateOut + stateBase + size_t(mBase + gRow) * 128 + wn * 8 + gPair) =
+                make_float2(sReg[wn][0], sReg[wn][1]);
+            *reinterpret_cast<float2 *>(
+                stateOut + stateBase + size_t(mBase + gRow + 8) * 128 + wn * 8 + gPair) =
+                make_float2(sReg[wn][2], sReg[wn][3]);
         }
 #endif
     }
@@ -3214,17 +4101,19 @@ namespace {
     __global__ void CausalDepthwiseConv1DPrefillHalfVec4Kernel(
             const half * __restrict__ input, const float * __restrict__ weight,
             float * __restrict__ state, OutputT * __restrict__ output,
-            int sequence, int channels, int tiles) {
+            int sequence, int channels, int tiles, int inRowStride = 0) {
         static_assert(Tile >= 4, "Tile must cover 4-tap history");
         static_assert(std::is_same_v<OutputT, half> || std::is_same_v<OutputT, float>);
         const int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
         const int chBase = vecIdx * 4;
         if (chBase >= channels) return;
         const int vecCols = channels >> 2;
+        const int effInStride = (inRowStride > 0) ? inRowStride : channels;
+        const int inVecStride = effInStride >> 2;
         const int batch = blockIdx.y / tiles;
         const int begin = (blockIdx.y % tiles) * Tile;
 
-        const uint2 *x4 = reinterpret_cast<const uint2 *>(input + uint64_t(batch) * sequence * channels);
+        const uint2 *x4 = reinterpret_cast<const uint2 *>(input + uint64_t(batch) * sequence * effInStride);
         using OutVec4 = std::conditional_t<std::is_same_v<OutputT, half>, ushort4, float4>;
         OutVec4 *y4 = reinterpret_cast<OutVec4 *>(output + uint64_t(batch) * sequence * channels);
         float *histBase = state + (uint64_t(batch) * channels + chBase) * 4;
@@ -3232,7 +4121,7 @@ namespace {
         const float4 wc0 = __ldg(w4 + 0), wc1 = __ldg(w4 + 1), wc2 = __ldg(w4 + 2), wc3 = __ldg(w4 + 3);
 
         auto loadToken4 = [&](int tok) -> float4 {
-            const uint2 u = __ldg(x4 + uint64_t(tok) * vecCols + vecIdx);
+            const uint2 u = __ldg(x4 + uint64_t(tok) * inVecStride + vecIdx);
             const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&u.x));
             const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&u.y));
             return make_float4(f0.x, f0.y, f1.x, f1.y);
@@ -4565,6 +5454,41 @@ namespace {
         const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
         const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
         *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
+            *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+    }
+
+    // Wave 3D-3: In-place FP16 GDN OutputGate reading strided z from packed [qkv; z; b; a] (0 gatedCore alloc, 0 z copy!).
+    __global__ __launch_bounds__(128) void Qwen4GdnOutputGateExact4WStridedInPlaceKernel(
+            half * __restrict__ coreInOut, const float * __restrict__ weight,
+            const half * __restrict__ zBase, int zRowStride,
+            int valueHeads, int totalRows, float eps) {
+        const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if (row >= totalRows) return;
+        const int lane = threadIdx.x & 31;
+        const int tok = row / valueHeads;
+        const int head = row - tok * valueHeads;
+        half *inOutRow = coreInOut + uint64_t(row) * 128;
+        const half *gateRow = zBase + uint64_t(tok) * zRowStride + head * 128;
+
+        const uint2 raw = *reinterpret_cast<const uint2 *>(inOutRow + lane * 4);
+        const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        float sum = v0.x * v0.x + v0.y * v0.y + v1.x * v1.x + v1.y * v1.y;
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
+        const float scale = rsqrtf(sum * (1.0f / 128.0f) + eps);
+
+        const float4 w = __ldg(reinterpret_cast<const float4 *>(weight) + lane);
+        const uint2 graw = __ldg(reinterpret_cast<const uint2 *>(gateRow + lane * 4));
+        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
+        const float sig0 = 1.0f / (1.0f + __expf(-g0.x));
+        const float sig1 = 1.0f / (1.0f + __expf(-g0.y));
+        const float sig2 = 1.0f / (1.0f + __expf(-g1.x));
+        const float sig3 = 1.0f / (1.0f + __expf(-g1.y));
+        const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
+        const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
+        *reinterpret_cast<uint2 *>(inOutRow + lane * 4) = make_uint2(
             *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
     }
 
@@ -11387,6 +12311,57 @@ bool FastllmCudaCausalDepthwiseConv1DPrefill(
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool FastllmCudaCausalDepthwiseConv1DPrefillHalfStrided(
+        const void *inputHalf, int inRowStride,
+        const fastllm::Data &weight, fastllm::Data &state, fastllm::Data &output,
+        int sequence, int channels, bool initializeState) {
+    if (!inputHalf || inRowStride < channels || (inRowStride & 3) != 0 || (channels & 3) != 0 ||
+        sequence < 128 || weight.dataDevice != fastllm::DataDevice::CUDA ||
+        state.dataDevice != fastllm::DataDevice::CUDA || output.dataDevice != fastllm::DataDevice::CUDA ||
+        weight.dataType != fastllm::DataType::FLOAT32 || state.dataType != fastllm::DataType::FLOAT32 ||
+        output.dataType != fastllm::DataType::FLOAT16 ||
+        !weight.cudaData || !state.cudaData || !output.cudaData ||
+        weight.Count(0) != uint64_t(channels) * 4 ||
+        state.dims != std::vector<int>({1, channels, 4}) ||
+        output.dims != std::vector<int>({1, sequence, channels}) ||
+        ((uintptr_t(inputHalf) | uintptr_t(output.cudaData)) & 7u) != 0u) {
+        return false;
+    }
+    if (initializeState) {
+        FastllmCudaMemset0(state.cudaData, state.GetBytes());
+    }
+    constexpr int vecTile = 64;
+    const int tiles = (sequence + vecTile - 1) / vecTile;
+    const int vecCols = channels >> 2;
+    CausalDepthwiseConv1DPrefillHalfVec4Kernel<vecTile, half><<<
+        dim3((vecCols + 255) / 256, tiles), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(inputHalf), static_cast<const float *>(weight.cudaData),
+        static_cast<float *>(state.cudaData), static_cast<half *>(output.cudaData),
+        sequence, channels, tiles, inRowStride);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4GdnOutputGateExactHalfStridedInPlace(
+        void *coreHalfInOut, const fastllm::Data &normWeight,
+        const void *zHalfBase, int zRowStride,
+        int sequence, int valueHeads, float eps) {
+    if (!coreHalfInOut || !zHalfBase || zRowStride < valueHeads * 128 || (zRowStride & 3) != 0 ||
+        sequence <= 0 || valueHeads <= 0 || !(eps > 0.0f) ||
+        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
+        normWeight.dataType != fastllm::DataType::FLOAT32 || !normWeight.cudaData ||
+        normWeight.Count(0) != 128 ||
+        ((uintptr_t(coreHalfInOut) | uintptr_t(zHalfBase)) & 7u) != 0u ||
+        (uintptr_t(normWeight.cudaData) & 15u) != 0u) {
+        return false;
+    }
+    const int totalRows = sequence * valueHeads;
+    Qwen4GdnOutputGateExact4WStridedInPlaceKernel<<<
+        (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+        static_cast<half *>(coreHalfInOut), static_cast<const float *>(normWeight.cudaData),
+        static_cast<const half *>(zHalfBase), zRowStride, valueHeads, totalRows, eps);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
 bool FastllmCudaQwen4GatedDeltaRuleDecode(
         const fastllm::Data &qkv, const fastllm::Data &alpha,
         const fastllm::Data &beta,
@@ -11529,11 +12504,16 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<__nv_bfloat16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<__nv_bfloat16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaGetLastError();
                 gdnCarveoutDev = curDev;
             }
@@ -11547,6 +12527,18 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 const char *e = std::getenv("FASTLLM_QWEN4_GDN_STEP_CHUNKS");
                 if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 64) ? v : 64; }
                 return 64;
+            }();
+            static const bool useGdnPrep2H = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_GDN_PREP2H");
+                return !(e && e[0] == '0');
+            }();
+            static const bool useGdnRec8W32 = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_GDN_REC8W32");
+                return !(e && e[0] == '0');
+            }();
+            static const bool useGdnSm75Ptx = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_GDN_SM75_PTX");
+                return !(e && e[0] == '0');
             }();
             const int stepChunks = std::min<size_t>(std::min(numChunks, gdnMaxStepChunks), (size_t(64) << 20) / chunkBytes);
             if (stepChunks > 0) {
@@ -11564,6 +12556,8 @@ bool FastllmCudaGatedDeltaRuleSequence(
                     auto *bufG = reinterpret_cast<float *>(base);
                     const size_t qkvChannels = size_t(2 * keyHeads + valueHeads) * 128;
                     auto *stateDst = (float *)(stateOutput ? stateOutput->cudaData : state.cudaData);
+                    const bool canPrep2H = useGdnPrep2H && FastllmCudaRuntimeArch() >= 75 && valueHeads == 2 * keyHeads;
+                    const bool canRec8W32 = useGdnRec8W32 && useGdnSm75Ptx && FastllmCudaRuntimeArch() >= 75;
                     for (int chunkStart = 0; chunkStart < numChunks; chunkStart += stepChunks) {
                         const int curChunks = std::min(stepChunks, numChunks - chunkStart);
                         const size_t tokOff = size_t(chunkStart) * 64;
@@ -11571,12 +12565,22 @@ bool FastllmCudaGatedDeltaRuleSequence(
                         auto launchPrep = [&](auto *typedAlpha, auto *typedBeta) {
                             using GateT = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
                             const half *qkvPtr = (const half *)qkv.cudaData + tokOff * qkvChannels;
-                            Qwen4GdnChunkPrepareWU_8W<GateT><<<dim3(curChunks, valueHeads), 256, 0, cudaStreamPerThread>>>(
-                                qkvPtr, typedAlpha + tokOff * valueHeads, typedBeta + tokOff * valueHeads,
-                                (const float *)aLog.cudaData, (const float *)dtBias.cudaData,
-                                bufW, bufU, bufM, bufQ, bufK, bufG,
-                                keyHeads, valueHeads, curSeq, curChunks,
-                                recurrentEps, inverseHead, betaIsProbability);
+                            if (canPrep2H) {
+                                Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<GateT><<<dim3(curChunks, keyHeads), 256, 0, cudaStreamPerThread>>>(
+                                    qkvPtr, typedAlpha + tokOff * valueHeads, typedBeta + tokOff * valueHeads,
+                                    valueHeads,
+                                    (const float *)aLog.cudaData, (const float *)dtBias.cudaData,
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    keyHeads, valueHeads, curSeq, curChunks,
+                                    recurrentEps, inverseHead, betaIsProbability);
+                            } else {
+                                Qwen4GdnChunkPrepareWU_8W<GateT><<<dim3(curChunks, valueHeads), 256, 0, cudaStreamPerThread>>>(
+                                    qkvPtr, typedAlpha + tokOff * valueHeads, typedBeta + tokOff * valueHeads,
+                                    (const float *)aLog.cudaData, (const float *)dtBias.cudaData,
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    keyHeads, valueHeads, curSeq, curChunks,
+                                    recurrentEps, inverseHead, betaIsProbability, valueHeads);
+                            }
                         };
                         if (alpha.dataType == fastllm::FLOAT32)
                             launchPrep((const float *)alpha.cudaData, (const float *)beta.cudaData);
@@ -11584,12 +12588,15 @@ bool FastllmCudaGatedDeltaRuleSequence(
                             launchPrep((const half *)alpha.cudaData, (const half *)beta.cudaData);
                         else
                             launchPrep((const __nv_bfloat16 *)alpha.cudaData, (const __nv_bfloat16 *)beta.cudaData);
-                        static const bool useGdnSm75Ptx = []() {
-                            const char *e = std::getenv("FASTLLM_QWEN4_GDN_SM75_PTX");
-                            return !(e && e[0] == '0');
-                        }();
                         if (output.dataType == fastllm::DataType::FLOAT16) {
-                            if (useGdnSm75Ptx && FastllmCudaRuntimeArch() >= 75) {
+                            if (canRec8W32) {
+                                Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<half><<<dim3(4, valueHeads), 256, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (half *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            } else if (useGdnSm75Ptx && FastllmCudaRuntimeArch() >= 75) {
                                 Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
                                     bufW, bufU, bufM, bufQ, bufK, bufG,
                                     chunkStart == 0 ? (const float *)state.cudaData : stateDst,
@@ -11605,7 +12612,14 @@ bool FastllmCudaGatedDeltaRuleSequence(
                                     keyHeads, valueHeads, curSeq, curChunks);
                             }
                         } else if (FastllmCudaRuntimeArch() == 75) {
-                            if (useGdnSm75Ptx) {
+                            if (canRec8W32) {
+                                Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<float><<<dim3(4, valueHeads), 256, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (float *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            } else if (useGdnSm75Ptx) {
                                 Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<float><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
                                     bufW, bufU, bufM, bufQ, bufK, bufG,
                                     chunkStart == 0 ? (const float *)state.cudaData : stateDst,
@@ -11708,6 +12722,119 @@ bool FastllmCudaGatedDeltaRuleSequence(
     }
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaGatedDeltaRuleSequenceHalfStrided(
+        const fastllm::Data &qkv, const void *alphaHalf, const void *betaHalf, int gateRowStride,
+        const fastllm::Data &aLog, const fastllm::Data &dtBias,
+        fastllm::Data &state, fastllm::Data &output,
+        int keyHeads, int valueHeads, float recurrentEps) {
+    if (!alphaHalf || !betaHalf || gateRowStride < valueHeads ||
+        qkv.dataDevice != fastllm::DataDevice::CUDA || qkv.dataType != fastllm::DataType::FLOAT16 ||
+        output.dataDevice != fastllm::DataDevice::CUDA || output.dataType != fastllm::DataType::FLOAT16 ||
+        state.dataDevice != fastllm::DataDevice::CUDA || state.dataType != fastllm::DataType::FLOAT32 ||
+        aLog.dataDevice != fastllm::DataDevice::CUDA || aLog.dataType != fastllm::DataType::FLOAT32 ||
+        dtBias.dataDevice != fastllm::DataDevice::CUDA || dtBias.dataType != fastllm::DataType::FLOAT32 ||
+        !qkv.cudaData || !output.cudaData || !state.cudaData || !aLog.cudaData || !dtBias.cudaData ||
+        qkv.dims.size() != 3 || qkv.dims[0] != 1 || qkv.dims[1] < 64 ||
+        qkv.dims[2] != (2 * keyHeads + valueHeads) * 128 ||
+        output.dims != std::vector<int>({1, qkv.dims[1], valueHeads * 128}) ||
+        FastllmCudaRuntimeArch() < 75) {
+        return false;
+    }
+    const int sequence = qkv.dims[1];
+    const float inverseHead = 1.0f / std::sqrt(128.0f);
+    static thread_local int gdnStridedCarveDev = -1;
+    const int curDev = FastllmCudaGetDevice();
+    if (gdnStridedCarveDev != curDev) {
+        cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaGetLastError();
+        gdnStridedCarveDev = curDev;
+    }
+    const int numChunks = (sequence + 63) / 64;
+    const size_t valueTile = size_t(valueHeads) * 64 * 128 * sizeof(half);
+    const size_t keyTile = size_t(keyHeads) * 64 * 128 * sizeof(half);
+    const size_t matrixTile = size_t(valueHeads) * 64 * 64 * sizeof(half);
+    const size_t gateTile = size_t(valueHeads) * 64 * sizeof(float);
+    const size_t chunkBytes = 2 * (valueTile + keyTile) + matrixTile + gateTile;
+    static const int gdnMaxStepChunks = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_GDN_STEP_CHUNKS");
+        if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 64) ? v : 64; }
+        return 64;
+    }();
+    static const bool useGdnPrep2H = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_GDN_PREP2H");
+        return !(e && e[0] == '0');
+    }();
+    static const bool useGdnRec8W32 = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_GDN_REC8W32");
+        return !(e && e[0] == '0');
+    }();
+    const int stepChunks = std::min<size_t>(std::min(numChunks, gdnMaxStepChunks), (size_t(64) << 20) / chunkBytes);
+    if (stepChunks <= 0) return false;
+    const size_t wyNeed = stepChunks * chunkBytes;
+    size_t available = 0;
+    bool own = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(wyNeed, &available, &own);
+    if (!scratch || available < wyNeed) {
+        if (own) DeviceSync();
+        FastllmReleaseCudaTempBuffer(scratch, own);
+        return false;
+    }
+    auto *base = static_cast<uint8_t *>(scratch);
+    auto *bufW = reinterpret_cast<half *>(base); base += stepChunks * valueTile;
+    auto *bufU = reinterpret_cast<half *>(base); base += stepChunks * valueTile;
+    auto *bufM = reinterpret_cast<half *>(base); base += stepChunks * matrixTile;
+    auto *bufQ = reinterpret_cast<half *>(base); base += stepChunks * keyTile;
+    auto *bufK = reinterpret_cast<half *>(base); base += stepChunks * keyTile;
+    auto *bufG = reinterpret_cast<float *>(base);
+    const size_t qkvChannels = size_t(2 * keyHeads + valueHeads) * 128;
+    auto *stateDst = static_cast<float *>(state.cudaData);
+    const bool canPrep2H = useGdnPrep2H && valueHeads == 2 * keyHeads;
+    const auto *alphaPtr0 = static_cast<const half *>(alphaHalf);
+    const auto *betaPtr0 = static_cast<const half *>(betaHalf);
+    for (int chunkStart = 0; chunkStart < numChunks; chunkStart += stepChunks) {
+        const int curChunks = std::min(stepChunks, numChunks - chunkStart);
+        const size_t tokOff = size_t(chunkStart) * 64;
+        const int curSeq = std::min<int>(curChunks * 64, sequence - int(tokOff));
+        const half *qkvPtr = static_cast<const half *>(qkv.cudaData) + tokOff * qkvChannels;
+        if (canPrep2H) {
+            Qwen4GdnChunkPrepareWU_2H_Sm75Ptx<half><<<dim3(curChunks, keyHeads), 256, 0, cudaStreamPerThread>>>(
+                qkvPtr, alphaPtr0 + tokOff * gateRowStride, betaPtr0 + tokOff * gateRowStride,
+                gateRowStride,
+                static_cast<const float *>(aLog.cudaData), static_cast<const float *>(dtBias.cudaData),
+                bufW, bufU, bufM, bufQ, bufK, bufG,
+                keyHeads, valueHeads, curSeq, curChunks,
+                recurrentEps, inverseHead, false);
+        } else {
+            Qwen4GdnChunkPrepareWU_8W<half><<<dim3(curChunks, valueHeads), 256, 0, cudaStreamPerThread>>>(
+                qkvPtr, alphaPtr0 + tokOff * gateRowStride, betaPtr0 + tokOff * gateRowStride,
+                static_cast<const float *>(aLog.cudaData), static_cast<const float *>(dtBias.cudaData),
+                bufW, bufU, bufM, bufQ, bufK, bufG,
+                keyHeads, valueHeads, curSeq, curChunks,
+                recurrentEps, inverseHead, false, gateRowStride);
+        }
+        if (useGdnRec8W32) {
+            Qwen4GdnChunkRecurrentWU_8W_V32_Sm75Ptx<half><<<dim3(4, valueHeads), 256, 0, cudaStreamPerThread>>>(
+                bufW, bufU, bufM, bufQ, bufK, bufG,
+                stateDst, stateDst,
+                static_cast<half *>(output.cudaData) + tokOff * valueHeads * 128,
+                keyHeads, valueHeads, curSeq, curChunks);
+        } else {
+            Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
+                bufW, bufU, bufM, bufQ, bufK, bufG,
+                stateDst, stateDst,
+                static_cast<half *>(output.cudaData) + tokOff * valueHeads * 128,
+                keyHeads, valueHeads, curSeq, curChunks);
+        }
+    }
+    const auto launch = cudaGetLastError();
+    if (own) DeviceSync();
+    FastllmReleaseCudaTempBuffer(scratch, own);
+    return launch == cudaSuccess;
 }
 
 namespace {

@@ -13,6 +13,12 @@ bool FastllmCudaQwen4PrepareIndexerVec8(
         const fastllm::Data &packed, const fastllm::Data &weight, const fastllm::Data &positions,
         int heads, int channels, int rotary, float eps, float theta,
         fastllm::Data &query, fastllm::Data &key);
+struct Qwen4MtpPrecomputedKv {
+    fastllm::Data *key = nullptr;
+    fastllm::Data *value = nullptr;
+    fastllm::Data *rawIdxKeys = nullptr;
+};
+extern thread_local Qwen4MtpPrecomputedKv *g_qwen4MtpPrecomputedKv;
 bool FastllmCudaQwen4QSASelectTp4(
         int rank, const int *devices4,
         const fastllm::Data &query, const fastllm::Data &compressedKeys,
@@ -347,49 +353,58 @@ namespace fastllm {
 
         const std::string indexer = attentionPrefix + "indexer.";
         Data typedInput, projected, query, currentRawKeys;
-        Qwen4AttentionInput(input, typedInput, this->dataType);
-        Linear(typedInput,
-               this->weight[indexer + "index_qk_proj.weight"],
-               Data(), projected);
-        const int queryColumns =
-            this->indexerHeads * this->indexerHeadDim;
-        Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
-        if (skipSelection) {
-            Split(projected, -1, queryColumns,
-                  queryColumns +
-                      this->indexerKvHeads * this->indexerHeadDim,
-                  currentRawKeys);
-            currentRawKeys.Reshape(
-                {batch, sequence, this->indexerHeadDim});
-        } else {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            bool prepared = false;
-            if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
-                Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
-                prepared = FastllmCudaQwen4PrepareIndexerVec8(projected, indexNorm, positionIds,
-                    this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
-                    this->rms_norm_eps, this->rope_base, query, currentRawKeys);
-                if (!prepared) {
-                    prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
-                        this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
-                        this->rms_norm_eps, this->rope_base, query, currentRawKeys);
-                }
-            }
-            if (!prepared)
+        if (skipSelection && g_qwen4MtpPrecomputedKv && g_qwen4MtpPrecomputedKv->rawIdxKeys &&
+            g_qwen4MtpPrecomputedKv->rawIdxKeys->cudaData != nullptr) {
+            std::swap(currentRawKeys, *g_qwen4MtpPrecomputedKv->rawIdxKeys);
+            currentRawKeys.Reshape({batch, sequence, this->indexerHeadDim});
+        } else
 #endif
-            {
-                Split(projected, -1, 0, queryColumns, query);
+        {
+            Qwen4AttentionInput(input, typedInput, this->dataType);
+            Linear(typedInput,
+                   this->weight[indexer + "index_qk_proj.weight"],
+                   Data(), projected);
+            const int queryColumns =
+                this->indexerHeads * this->indexerHeadDim;
+            Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
+            if (skipSelection) {
                 Split(projected, -1, queryColumns,
                       queryColumns +
                           this->indexerKvHeads * this->indexerHeadDim,
                       currentRawKeys);
-                query.Reshape({batch, sequence, this->indexerHeads,
-                               this->indexerHeadDim});
                 currentRawKeys.Reshape(
                     {batch, sequence, this->indexerHeadDim});
-                RMSNorm(query, indexNorm,
-                        this->rms_norm_eps, query);
-                ApplyTextRotary(query, positionIds);
+            } else {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                bool prepared = false;
+                if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
+                    Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
+                    prepared = FastllmCudaQwen4PrepareIndexerVec8(projected, indexNorm, positionIds,
+                        this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                        this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+                    if (!prepared) {
+                        prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
+                            this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                            this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+                    }
+                }
+                if (!prepared)
+#endif
+                {
+                    Split(projected, -1, 0, queryColumns, query);
+                    Split(projected, -1, queryColumns,
+                          queryColumns +
+                              this->indexerKvHeads * this->indexerHeadDim,
+                          currentRawKeys);
+                    query.Reshape({batch, sequence, this->indexerHeads,
+                                   this->indexerHeadDim});
+                    currentRawKeys.Reshape(
+                        {batch, sequence, this->indexerHeadDim});
+                    RMSNorm(query, indexNorm,
+                            this->rms_norm_eps, query);
+                    ApplyTextRotary(query, positionIds);
+                }
             }
         }
 
@@ -1667,7 +1682,22 @@ namespace fastllm {
         const auto qT0 = subNow();
         Data typedInput;
         Qwen4PrefillTemporaries({&typedInput});
-        Qwen4AttentionInput(input, typedInput, this->dataType);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool hasPrecomputedKv = skipOutput && g_qwen4MtpPrecomputedKv &&
+            g_qwen4MtpPrecomputedKv->key && g_qwen4MtpPrecomputedKv->value &&
+            g_qwen4MtpPrecomputedKv->rawIdxKeys &&
+            g_qwen4MtpPrecomputedKv->key->cudaData != nullptr &&
+            g_qwen4MtpPrecomputedKv->value->cudaData != nullptr;
+        if (hasPrecomputedKv) {
+            typedInput.dataDevice = input.dataDevice;
+            typedInput.dataDeviceIds = input.dataDeviceIds;
+            typedInput.dataType = input.dataType;
+            typedInput.dims = input.dims;
+        } else
+#endif
+        {
+            Qwen4AttentionInput(input, typedInput, this->dataType);
+        }
         Data qsaMask, qsaIndices;
         Qwen4PrefillTemporaries({&qsaMask, &qsaIndices});
 #ifdef USE_CUDA
@@ -1759,8 +1789,16 @@ namespace fastllm {
             key.CopyFrom(*projections->key);
             value.CopyFrom(*projections->value);
         } else if (skipOutput) {
-            Linear(typedInput, this->weight[attention + "k_proj.weight"], Data(), key);
-            Linear(typedInput, this->weight[attention + "v_proj.weight"], Data(), value);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (hasPrecomputedKv) {
+                std::swap(key, *g_qwen4MtpPrecomputedKv->key);
+                std::swap(value, *g_qwen4MtpPrecomputedKv->value);
+            } else
+#endif
+            {
+                Linear(typedInput, this->weight[attention + "k_proj.weight"], Data(), key);
+                Linear(typedInput, this->weight[attention + "v_proj.weight"], Data(), value);
+            }
         } else if (qkvProjectedH0) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const int halfTotal = sequence / 2;

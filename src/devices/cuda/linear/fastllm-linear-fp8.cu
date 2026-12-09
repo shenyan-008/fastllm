@@ -4111,6 +4111,90 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
     return true;
 }
 
+// Wave 3D-3: Single packed FP16 GEMM for GDN30 [in_proj_qkv; in_proj_z; in_proj_b; in_proj_a] ([3088, 2048]).
+// Cuts 16 MiB input HBM reads 3x->1x (5.3 ms/8K) and eliminates 120 launches/8K; 1-slot per-device FP16 cache hits 100% on Half 1.
+bool FastllmCudaQwen4GdnPackedProj(
+        const void *inputHalf,
+        const fastllm::Data &qkvWeight, const fastllm::Data &zWeight,
+        const fastllm::Data &betaWeight, const fastllm::Data &alphaWeight,
+        void *packedOutHalf, int rows, int width) {
+    if (!inputHalf || !packedOutHalf || rows < 64 || width <= 0 || (width % 128) != 0 ||
+        FastllmCudaGraphIsCapturingFast() ||
+        qkvWeight.dataDevice != fastllm::DataDevice::CUDA || zWeight.dataDevice != fastllm::DataDevice::CUDA ||
+        betaWeight.dataDevice != fastllm::DataDevice::CUDA || alphaWeight.dataDevice != fastllm::DataDevice::CUDA ||
+        qkvWeight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+        zWeight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+        betaWeight.dataType != fastllm::DataType::FLOAT16 ||
+        alphaWeight.dataType != fastllm::DataType::FLOAT16 ||
+        !qkvWeight.cudaData || !zWeight.cudaData || !betaWeight.cudaData || !alphaWeight.cudaData ||
+        qkvWeight.dims.size() != 2 || zWeight.dims.size() != 2 ||
+        betaWeight.dims.size() != 2 || alphaWeight.dims.size() != 2 ||
+        qkvWeight.dims[1] != width || zWeight.dims[1] != width ||
+        betaWeight.dims[1] != width || alphaWeight.dims[1] != width) {
+        return false;
+    }
+    const int kQkv = qkvWeight.dims[0];
+    const int kZ = zWeight.dims[0];
+    const int kB = betaWeight.dims[0];
+    const int kA = alphaWeight.dims[0];
+    const int totalK = kQkv + kZ + kB + kA;
+    if ((totalK & 7) != 0) return false;
+    const size_t fullNeedBytes = size_t(totalK) * size_t(width) * sizeof(half);
+    if (fullNeedBytes > (16ULL << 20)) return false;
+
+    struct PackedGdnSlot {
+        const void *pQkv = nullptr, *pZ = nullptr, *pB = nullptr, *pA = nullptr;
+        int totalK = 0, width = 0;
+        half *buf = nullptr;
+        size_t bytes = 0;
+    };
+    thread_local std::map<int, PackedGdnSlot> s_packedGdnMap;
+    const int dev = FastllmCudaGetDevice();
+    PackedGdnSlot &slot = s_packedGdnMap[dev];
+    const bool hit = (slot.buf != nullptr && slot.bytes >= fullNeedBytes &&
+                      slot.pQkv == qkvWeight.cudaData && slot.pZ == zWeight.cudaData &&
+                      slot.pB == betaWeight.cudaData && slot.pA == alphaWeight.cudaData &&
+                      slot.totalK == totalK && slot.width == width);
+    if (!hit) {
+        if (slot.bytes < fullNeedBytes || slot.buf == nullptr) {
+            if (slot.buf) cudaFree(slot.buf);
+            slot.buf = nullptr;
+            slot.bytes = 0;
+            slot.pQkv = slot.pZ = slot.pB = slot.pA = nullptr;
+            if (cudaMalloc(&slot.buf, fullNeedBytes) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            slot.bytes = fullNeedBytes;
+        }
+        FastllmCudaFP8E4M3Block128ToHalfScaled(
+            static_cast<const uint8_t *>(qkvWeight.cudaData), slot.buf, kQkv, width);
+        FastllmCudaFP8E4M3Block128ToHalfScaled(
+            static_cast<const uint8_t *>(zWeight.cudaData), slot.buf + size_t(kQkv) * width, kZ, width);
+        cudaMemcpyAsync(slot.buf + size_t(kQkv + kZ) * width, betaWeight.cudaData,
+                        size_t(kB) * width * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        cudaMemcpyAsync(slot.buf + size_t(kQkv + kZ + kB) * width, alphaWeight.cudaData,
+                        size_t(kA) * width * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        slot.pQkv = qkvWeight.cudaData;
+        slot.pZ = zWeight.cudaData;
+        slot.pB = betaWeight.cudaData;
+        slot.pA = alphaWeight.cudaData;
+        slot.totalK = totalK;
+        slot.width = width;
+    }
+    auto handle = getFastllmCublasHandle();
+    const __half h_alpha = __float2half_rn(1.0f);
+    const __half h_beta = __float2half_rn(0.0f);
+    cublasStatus_t status = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        totalK, rows, width,
+        &h_alpha, slot.buf, CUDA_R_16F, width,
+        inputHalf, CUDA_R_16F, width,
+        &h_beta, packedOutHalf, CUDA_R_16F, totalK,
+        CUDA_R_16F, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return status == CUBLAS_STATUS_SUCCESS && cudaPeekAtLastError() == cudaSuccess;
+}
+
 bool FastllmCudaHalfMatMulFloatFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
