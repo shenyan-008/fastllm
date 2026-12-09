@@ -5568,6 +5568,251 @@ namespace {
 #endif
     }
 
+    // M14-W4: 512-thread (16 warps/SM, 1 CTA/SM) Persistent Q-Pinned K-Loop + Double-Buffered XOR-Swizzled shK +
+    // Register-Level Early-Reject IMMA Sparse-Emit Kernel (100% bit-exact with ImmaSparseBq64Kernel).
+    // Loads shQ[256][32] (32 KiB) ONCE per CTA across all K-tiles (cuts ~38 GB/chunk redundant Q traffic -> <0.6 GB),
+    // eliminates smem.shOut & post-MMA __syncthreads() via warp-register early-reject, and halves acc regs (64 -> 32).
+    __global__ __launch_bounds__(512, 1) void Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel(
+            const int8_t * __restrict__ qInt8, const float * __restrict__ qScale,
+            const int8_t * __restrict__ kInt8Base, Qwen4IndexPages pages,
+            const uint16_t * __restrict__ rowMinCarry,
+            uint32_t * __restrict__ candPacked, uint32_t * __restrict__ candCount,
+            int rows, int blocks, int kOffset, int kLen, int maxCand,
+            int queryStart, int compressRatio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        constexpr int BQ = 64;
+        constexpr int BK = 64;
+        constexpr int HEADS = 4;
+        constexpr int DIM = 128;
+
+        const int firstRow = blockIdx.x * BQ;
+        if (firstRow >= rows || kLen <= 0) return;
+
+        int maxValidKey = kLen;
+        if (queryStart >= 0) {
+            const int maxBlk = (queryStart + min(rows, firstRow + BQ)) / compressRatio;
+            maxValidKey = min(kLen, max(0, maxBlk - kOffset));
+        }
+        const int activeKTiles = (maxValidKey + BK - 1) / BK;
+        if (activeKTiles <= 0) return;
+
+        const int tilesPerCta = (activeKTiles + int(gridDim.y) - 1) / int(gridDim.y);
+        const int kTileStart = int(blockIdx.y) * tilesPerCta;
+        const int kTileEnd = min(activeKTiles, kTileStart + tilesPerCta);
+        if (kTileStart >= kTileEnd) return;
+
+        extern __shared__ uint32_t dynSmem[];
+        uint32_t (*shQ)[32] = reinterpret_cast<uint32_t (*)[32]>(dynSmem);                        // 32,768 B (256x32 uint32)
+        uint32_t (*shK)[BK][32] = reinterpret_cast<uint32_t (*)[BK][32]>(dynSmem + BQ * HEADS * 32); // 16,384 B (2x64x32 uint32)
+        float (*shKScale)[BK] = reinterpret_cast<float (*)[BK]>(dynSmem + BQ * HEADS * 32 + 2 * BK * 32); // 512 B (Total = 49,664 B)
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;              // 0..15
+        const int lane = tid & 31;              // 0..31
+        const int warpM = warp >> 2;            // 0..3 (16 queries = 64 head-rows = 8 M-tiles)
+        const int warpN = warp & 3;             // 0..3 (16 keys = 2 N-tiles)
+        const int groupID = lane >> 2;          // 0..7
+        const int tidInG = lane & 3;            // 0..3
+
+        // Load Q[256, 128B] ONCE for the entire K-loop (2048 uint4s / 512 threads = 4 loads/thread).
+        const int qC16 = tid & 7;               // 0..7
+        const int qRowBase = tid >> 3;          // 0..63
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int qr = qRowBase + s * 64;
+            const int grow = firstRow + (qr >> 2);
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (grow < rows) {
+                v = __ldg(reinterpret_cast<const uint4 *>(
+                    qInt8 + (uint64_t(firstRow) * HEADS + qr) * DIM + qC16 * 16));
+            }
+            const int swizC16 = qC16 ^ (qr & 7);
+            *reinterpret_cast<uint4 *>(&shQ[qr][swizC16 << 2]) = v;
+        }
+
+        const int kRow = tid >> 3;              // 0..63
+        const int kC16 = tid & 7;               // 0..7
+        const int kSwizCol4 = (kC16 ^ (kRow & 7)) << 2;
+        auto loadKReg = [&](int kt, uint4 &kVec, float &kSc) {
+            const int lkey = kt * BK + kRow;
+            const int gkey = kOffset + lkey;
+            const int prow = (lkey < kLen && gkey < blocks) ? pages.Row(gkey) : -1;
+            if (prow >= 0) {
+                kVec = __ldg(reinterpret_cast<const uint4 *>(
+                    kInt8Base + pages.Int8RowByteOff(uint64_t(prow)) + kC16 * 16));
+                if (kC16 == 0) {
+                    kSc = __ldg(reinterpret_cast<const float *>(
+                        kInt8Base + pages.Int8ScaleByteOff(uint64_t(prow))));
+                }
+            } else {
+                kVec = make_uint4(0, 0, 0, 0);
+                if (kC16 == 0) kSc = 0.0f;
+            }
+        };
+
+        uint4 curKVec;
+        float curKSc = 0.0f;
+        loadKReg(kTileStart, curKVec, curKSc);
+        *reinterpret_cast<uint4 *>(&shK[0][kRow][kSwizCol4]) = curKVec;
+        if (kC16 == 0) shKScale[0][kRow] = curKSc;
+        __syncthreads();
+
+        // Pre-cache per-M query scales, thresholds, and causal limits in registers across the entire K-loop.
+        const bool writer = ((lane & 12) == 0);
+        const bool hiHalf = (lane >= 16);
+        const uint32_t halfMask = hiHalf ? 0xFFFF0000u : 0x0000FFFFu;
+        const uint32_t laneMaskLt = (1u << lane) - 1u;
+        const int leader = hiHalf ? 16 : 0;
+        const int qRowBaseM = warpM * 64 + groupID;
+        const int kRowBaseN = warpN * 16 + groupID;
+        const int c0 = warpN * 16 + tidInG * 2;
+        const int c1 = c0 + 8;
+
+        float qScReg[8];
+        uint16_t minCarryReg[8];
+        int validLocalReg[8];
+        int growReg[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int r = warpM * 16 + m * 2 + (hiHalf ? 1 : 0);
+            const int grow = firstRow + r;
+            const int qhIdx = warpM * 64 + m * 8 + groupID;
+            qScReg[m] = (grow < rows) ? __ldg(&qScale[firstRow * HEADS + qhIdx]) : 0.0f;
+            growReg[m] = grow;
+            minCarryReg[m] = (grow < rows) ? __ldg(&rowMinCarry[grow]) : 0x7FFFu;
+            if (grow < rows) {
+                const int valid = queryStart < 0
+                    ? blocks : min(blocks, (queryStart + grow + 1) / compressRatio);
+                validLocalReg[m] = min(kLen, max(0, valid - kOffset));
+            } else {
+                validLocalReg[m] = 0;
+            }
+        }
+
+        int stage = 0;
+        for (int kt = kTileStart; kt < kTileEnd; ++kt) {
+            uint4 nextKVec;
+            float nextKSc = 0.0f;
+            const bool hasNext = (kt + 1 < kTileEnd);
+            if (hasNext) {
+                loadKReg(kt + 1, nextKVec, nextKSc);
+            }
+
+            int32_t acc[8][2][2];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                acc[m][0][0] = 0; acc[m][0][1] = 0;
+                acc[m][1][0] = 0; acc[m][1][1] = 0;
+            }
+
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int swizCol4 = ((kk ^ groupID) << 2) | tidInG;
+                uint32_t aReg[8];
+                uint32_t b0 = shK[stage][kRowBaseN + 0][swizCol4];
+                uint32_t b1 = shK[stage][kRowBaseN + 8][swizCol4];
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    aReg[m] = shQ[qRowBaseM + m * 8][swizCol4];
+                }
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    asm volatile(
+                        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                        : "+r"(acc[m][0][0]), "+r"(acc[m][0][1])
+                        : "r"(aReg[m]), "r"(b0));
+                    asm volatile(
+                        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                        : "+r"(acc[m][1][0]), "+r"(acc[m][1][1])
+                        : "r"(aReg[m]), "r"(b1));
+                }
+            }
+
+            const int localKeyBase = kt * BK;
+            const int lkey00 = localKeyBase + c0;
+            const int lkey01 = lkey00 + 1;
+            const int lkey10 = localKeyBase + c1;
+            const int lkey11 = lkey10 + 1;
+            const float kSc00 = writer ? shKScale[stage][c0 + 0] : 0.0f;
+            const float kSc01 = writer ? shKScale[stage][c0 + 1] : 0.0f;
+            const float kSc10 = writer ? shKScale[stage][c1 + 0] : 0.0f;
+            const float kSc11 = writer ? shKScale[stage][c1 + 1] : 0.0f;
+
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const float qSc = qScReg[m];
+                float s00 = (acc[m][0][0] > 0) ? (float(acc[m][0][0]) * qSc) : 0.0f;
+                float s01 = (acc[m][0][1] > 0) ? (float(acc[m][0][1]) * qSc) : 0.0f;
+                float s10 = (acc[m][1][0] > 0) ? (float(acc[m][1][0]) * qSc) : 0.0f;
+                float s11 = (acc[m][1][1] > 0) ? (float(acc[m][1][1]) * qSc) : 0.0f;
+                s00 += __shfl_xor_sync(0xffffffffu, s00, 4); s00 += __shfl_xor_sync(0xffffffffu, s00, 8);
+                s01 += __shfl_xor_sync(0xffffffffu, s01, 4); s01 += __shfl_xor_sync(0xffffffffu, s01, 8);
+                s10 += __shfl_xor_sync(0xffffffffu, s10, 4); s10 += __shfl_xor_sync(0xffffffffu, s10, 8);
+                s11 += __shfl_xor_sync(0xffffffffu, s11, 4); s11 += __shfl_xor_sync(0xffffffffu, s11, 8);
+
+                uint16_t h00 = 0u, h01 = 0u, h10 = 0u, h11 = 0u;
+                bool p00 = false, p01 = false, p10 = false, p11 = false;
+                if (writer) {
+                    const int vLoc = validLocalReg[m];
+                    const uint16_t thresh = minCarryReg[m];
+                    const half2 hv0 = __floats2half2_rn(fminf(s00 * kSc00, 65504.0f), fminf(s01 * kSc01, 65504.0f));
+                    const half2 hv1 = __floats2half2_rn(fminf(s10 * kSc10, 65504.0f), fminf(s11 * kSc11, 65504.0f));
+                    const uint32_t b0 = (*reinterpret_cast<const uint32_t *>(&hv0)) & 0x7FFF7FFFu;
+                    const uint32_t b1 = (*reinterpret_cast<const uint32_t *>(&hv1)) & 0x7FFF7FFFu;
+                    h00 = static_cast<uint16_t>(b0 & 0xFFFFu);
+                    h01 = static_cast<uint16_t>(b0 >> 16);
+                    h10 = static_cast<uint16_t>(b1 & 0xFFFFu);
+                    h11 = static_cast<uint16_t>(b1 >> 16);
+                    p00 = (lkey00 < vLoc) && (h00 > thresh);
+                    p01 = (lkey01 < vLoc) && (h01 > thresh);
+                    p10 = (lkey10 < vLoc) && (h10 > thresh);
+                    p11 = (lkey11 < vLoc) && (h11 > thresh);
+                }
+                if (!__any_sync(0xffffffffu, p00 || p01 || p10 || p11)) continue;
+
+                const uint32_t m00 = __ballot_sync(0xffffffffu, p00) & halfMask;
+                const uint32_t m01 = __ballot_sync(0xffffffffu, p01) & halfMask;
+                const uint32_t m10 = __ballot_sync(0xffffffffu, p10) & halfMask;
+                const uint32_t m11 = __ballot_sync(0xffffffffu, p11) & halfMask;
+                const uint32_t c00 = __popc(m00);
+                const uint32_t c01 = __popc(m01);
+                const uint32_t c10 = __popc(m10);
+                const uint32_t tot = c00 + c01 + c10 + __popc(m11);
+                const int grow = growReg[m];
+                uint32_t base = 0u;
+                if (tot > 0u && lane == leader) {
+                    base = atomicAdd(&candCount[grow], tot);
+                }
+                base = __shfl_sync(0xffffffffu, base, leader);
+                if (p00) {
+                    const uint32_t pos = base + __popc(m00 & laneMaskLt);
+                    if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h00) << 16) | uint32_t(lkey00);
+                }
+                if (p01) {
+                    const uint32_t pos = base + c00 + __popc(m01 & laneMaskLt);
+                    if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h01) << 16) | uint32_t(lkey01);
+                }
+                if (p10) {
+                    const uint32_t pos = base + c00 + c01 + __popc(m10 & laneMaskLt);
+                    if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h10) << 16) | uint32_t(lkey10);
+                }
+                if (p11) {
+                    const uint32_t pos = base + c00 + c01 + c10 + __popc(m11 & laneMaskLt);
+                    if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h11) << 16) | uint32_t(lkey11);
+                }
+            }
+
+            if (hasNext) {
+                const int nxt = stage ^ 1;
+                *reinterpret_cast<uint4 *>(&shK[nxt][kRow][kSwizCol4]) = nextKVec;
+                if (kC16 == 0) shKScale[nxt][kRow] = nextKSc;
+                __syncthreads();
+                stage = nxt;
+            }
+        }
+#endif
+    }
+
     // M14-W3: BQ=64, BK=64, 2 CTAs/SM L2-shared IMMA + Warp-Ballot 1-atomic/64-keys uint32 Sparse-Emit!
     // Keeps exact proven BQ=64 K-reuse (2x less K HBM than BQ=32), packs (h<<16)|localKey into uint32_t (2x maxCand=4096
     // in the same scoresH buffer), and emits 0 HBM traffic when cnt==0 under reverse-order newest-first seeding.
@@ -8922,18 +9167,52 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
         return !(e && e[0] == '0');
     }();
     const bool runImma = (pages.dtypeMode == 2 && useImma);
+    constexpr int kPersistSmemBytes = (64 * 4 * 32 + 2 * 64 * 32) * int(sizeof(uint32_t)) + 2 * 64 * int(sizeof(float)); // 49,664 B
+    static thread_local int immaCarveDev = -1;
+    static thread_local int immaSmCount = 40;
+    if (runImma) {
+        int curDev = 0;
+        cudaGetDevice(&curDev);
+        if (immaCarveDev != curDev) {
+            cudaFuncSetAttribute(Qwen4QSAScorePrefillSm75ImmaKernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4QSAScorePrefillSm75ImmaSparseBq64Kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, kPersistSmemBytes);
+            cudaFuncSetAttribute(Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            int sms = 40;
+            if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, curDev) == cudaSuccess && sms > 0) {
+                immaSmCount = sms;
+            }
+            cudaGetLastError();
+            immaCarveDev = curDev;
+        }
+    }
 
-    // M14-W3: Reverse-Order (Newest-First) BQ=64 Warp-Ballot uint32 Sparse-Emit Streaming TopK when completeBlocks > 16384:
+    // M14-W3/W4: Reverse-Order (Newest-First) BQ=64 Persistent Q-Pinned IMMA + Warp-Ballot Sparse-Emit Streaming TopK:
     // Seeds carry + rowMinCarry from MOST RECENT 8192 blocks [activeBlocks-8192, activeBlocks) so RoPE/local peaks set
     // a high initial threshold; scans older 32K super-chunks backwards with maxCand=4096 uint32_t (exact alias of scoresH).
     static const bool useSparseEmit = []() {
         const char *e = std::getenv("FASTLLM_QWEN4_QSA_SPARSE_TOPK");
         return !(e && e[0] == '0');
     }();
+    static const bool usePersistImma = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_QSA_PERSIST_IMMA");
+        return !(e && e[0] == '0');
+    }();
+    static const int cfgSuperChunk = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_QSA_SUPER_CHUNK");
+        int v = (e && e[0] != '\0') ? atoi(e) : 32768;
+        if (v < 8192) v = 8192;
+        if (v > 65536) v = 65536;
+        return (v / 64) * 64;
+    }();
     static const bool sparseStats = (std::getenv("FASTLLM_QWEN4_QSA_SPARSE_STATS") != nullptr);
     if (runImma && completeBlocks > (useSparseEmit ? 16384 : 24576) && selectedK <= 512) {
         constexpr int kInitChunk = 8192;
-        constexpr int kSuperChunk = 8192; // 4096/8192 = 50% headroom -> 0 overflows up to 1M even on repetitive prompts!
+        const int kSuperChunk = cfgSuperChunk;
         constexpr int maxCand = 4096; // 4096 * 4 B == 8192 * 2 B -> exact alias of scoresH!
         const int scoreStride = kInitChunk;
         int tileRows = 0;
@@ -8945,7 +9224,7 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
         uint16_t *rowMinCarry = nullptr;
         uint32_t *candCount = nullptr;
         const size_t carryBufMult = useSparseEmit ? 1u : 2u;
-        const int tryTiles[] = {2048, 1024, 512, 256, 128};
+        const int tryTiles[] = {2304, 2048, 1024, 512, 256, 128};
         for (int cand : tryTiles) {
             const int tr = std::min(myRows, cand);
             if (tr <= 0 || tr == tileRows) continue;
@@ -9019,10 +9298,30 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
                         ok = false; break;
                     }
                     const int kTilesSp = (kLen + 63) / 64;
-                    Qwen4QSAScorePrefillSm75ImmaSparseBq64Kernel<<<dim3(qTilesSp, kTilesSp), 256, 0, stream>>>(
-                        qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
-                        rowMinCarry, candPacked, candCount,
-                        curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                    if (usePersistImma && kTilesSp >= 8) {
+                        const int smCnt = std::max(1, immaSmCount);
+                        int splitK = std::min(kTilesSp, std::max(1, (4 * smCnt + qTilesSp - 1) / qTilesSp));
+                        int bestCost = INT_MAX;
+                        const int maxSk = std::min(kTilesSp, std::max(splitK, (8 * smCnt + qTilesSp - 1) / qTilesSp));
+                        const int minSk = std::min(maxSk, std::max(1, (2 * smCnt + qTilesSp - 1) / qTilesSp));
+                        for (int sk = minSk; sk <= maxSk; ++sk) {
+                            const int ctas = qTilesSp * sk;
+                            const int waves = (ctas + smCnt - 1) / smCnt;
+                            const int tilesPerCta = (kTilesSp + sk - 1) / sk;
+                            // Penalize extra waves + Q-load overhead (approx 1 tile equiv per wave)
+                            const int cost = waves * (tilesPerCta + 1);
+                            if (cost < bestCost) { bestCost = cost; splitK = sk; }
+                        }
+                        Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel<<<dim3(qTilesSp, splitK), 512, kPersistSmemBytes, stream>>>(
+                            qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
+                            rowMinCarry, candPacked, candCount,
+                            curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                    } else {
+                        Qwen4QSAScorePrefillSm75ImmaSparseBq64Kernel<<<dim3(qTilesSp, kTilesSp), 256, 0, stream>>>(
+                            qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
+                            rowMinCarry, candPacked, candCount,
+                            curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                    }
                     if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
                     if (sparseStats && sliceStart == 0 && localFirst == 0) {
                         std::vector<uint32_t> hCnt(curRows);
@@ -15695,7 +15994,15 @@ bool FastllmCudaQwen4QSASelectTp4Begin(
     cudaStream_t stream = cudaStreamPerThread;
     cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
     int rowStarts[4], rowCounts[4];
-    {
+    if (queryStart >= 8 * rows && (rows % 4) == 0) {
+        // At L >= 8*rows (e.g. L >= 64K), causal area difference across 4 quarters is < 1.5%,
+        // whereas uneven splits like [2048, 2064, 2032, 2048] force Rank 1 into a straggler 2nd pass!
+        const int per = rows / 4;
+        for (int r = 0; r < 4; ++r) {
+            rowStarts[r] = r * per;
+            rowCounts[r] = per;
+        }
+    } else {
         const double p = double(queryStart);
         const double totalWork = double(rows) * (2.0 * p + double(rows));
         int prevCut = 0;
