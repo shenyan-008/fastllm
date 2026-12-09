@@ -8,7 +8,23 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
     static constexpr size_t kStagingBytes = size_t(8) << 20;
     static constexpr size_t kMaxWriteQueue = 16;
-    static constexpr int kDefaultDrainTimeoutMs = 30000;
+    static constexpr int kDefaultDrainTimeoutMs = 60000;
+
+    static uint64_t ReadMemAvailableBytes() {
+        FILE *f = std::fopen("/proc/meminfo", "r");
+        if (!f) return 0;
+        char line[256];
+        uint64_t availKb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long val = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+                availKb = uint64_t(val);
+                break;
+            }
+        }
+        std::fclose(f);
+        return availKb * 1024ULL;
+    }
 
     static std::string Env(const char *name, const char *fallback = "") {
         const char *v = std::getenv(name);
@@ -68,15 +84,28 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         size_t auxPageBytes = 0;
         bool hasAux = false;
         std::vector<int> ids;
+        size_t released = 0;
         bool picked = false;
 
         ~PageLease() { Release(); }
-        void Release() {
-            if (picked && pool && !ids.empty()) {
-                pool->ReleasePageIndices(ids);
+        void ReleaseUpTo(size_t endIndex) {
+            if (!picked || !pool) return;
+            const size_t clamped = std::min(endIndex, ids.size());
+            if (clamped <= released) return;
+            std::vector<int> slice(ids.begin() + released, ids.begin() + clamped);
+            pool->ReleasePageIndices(slice);
+            released = clamped;
+            if (released >= ids.size()) {
+                picked = false;
+                ids.clear();
+                released = 0;
             }
+        }
+        void Release() {
+            ReleaseUpTo(ids.size());
             picked = false;
             ids.clear();
+            released = 0;
         }
     };
 
@@ -163,6 +192,8 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
     std::atomic<bool> admissionClosed{false};
     std::atomic<bool> stopping{false};
     std::atomic<bool> shutdownStarted{false};
+    std::atomic<bool> abortExport{false};
+    int reclaimWaiters = 0;
 
     std::shared_ptr<DiskPrefixCache> store;
     std::shared_ptr<DiskPrefixCache> imageStore;
@@ -412,6 +443,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
             if (model->threadTpState) {
                 model->threadTpState->hasPersistentPrefixCache = true;
+                model->threadTpState->reclaimPersistentLeases = [this]() { return ReclaimWriteLeases(); };
             }
             writeThread = std::thread([this]() { WriteLoop(); });
             readThread = std::thread([this]() { ReadLoop(); });
@@ -713,17 +745,76 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         writeCv.notify_one();
     }
 
+    // Reclaim GPU KV page leases held by background SSD exports so foreground
+    // prefill or SSD restore never OOMs under tight KV pressure (e.g. 512K -> 1M).
+    bool ReclaimWriteLeases() {
+        if (!initialized) return false;
+        std::vector<WriteJob> dropped;
+        bool wasBusy = false;
+        {
+            std::lock_guard<std::mutex> lock(writeMutex);
+            ++reclaimWaiters;
+            std::deque<WriteJob> kept;
+            while (!writeQueue.empty()) {
+                WriteJob job = std::move(writeQueue.front());
+                writeQueue.pop_front();
+                if (job.isImage) {
+                    kept.push_back(std::move(job));
+                } else {
+                    pendingKeys.erase(job.key);
+                    writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                    dropped.push_back(std::move(job));
+                }
+            }
+            writeQueue = std::move(kept);
+            wasBusy = writeWorkerBusy;
+            if (wasBusy) {
+                abortExport.store(true, std::memory_order_release);
+                writeIdleCv.notify_all();
+            }
+        }
+        const bool hadQueued = !dropped.empty();
+        // Release queued GPU leases and snapshots outside writeMutex.
+        dropped.clear();
+        if (wasBusy) {
+            std::unique_lock<std::mutex> lock(writeMutex);
+            writeIdleCv.wait_for(lock, std::chrono::milliseconds(5000), [this]() {
+                return !writeWorkerBusy;
+            });
+            --reclaimWaiters;
+            if (reclaimWaiters == 0) {
+                abortExport.store(false, std::memory_order_release);
+                writeCv.notify_all();
+            }
+        } else {
+            std::lock_guard<std::mutex> lock(writeMutex);
+            --reclaimWaiters;
+            if (reclaimWaiters == 0) {
+                abortExport.store(false, std::memory_order_release);
+                writeCv.notify_all();
+            }
+        }
+        if (hadQueued || wasBusy) {
+            PrefixCacheInfo("[Prefix SSD] Qwen4 reclaimed background export GPU leases (queued=%d active=%d).\n",
+                            hadQueued ? 1 : 0, wasBusy ? 1 : 0);
+        }
+        return hadQueued || wasBusy;
+    }
+
     // ---- Background Write Worker ----
     void WriteLoop() {
         while (true) {
             WriteJob job;
             {
                 std::unique_lock<std::mutex> lock(writeMutex);
-                writeCv.wait(lock, [this]() { return stopping.load() || !writeQueue.empty(); });
+                writeCv.wait(lock, [this]() {
+                    return stopping.load() || (!writeQueue.empty() && reclaimWaiters == 0);
+                });
                 if (writeQueue.empty()) {
                     if (stopping.load()) break;
                     continue;
                 }
+                if (reclaimWaiters > 0) continue;
                 job = std::move(writeQueue.front());
                 writeQueue.pop_front();
                 writeWorkerBusy = true;
@@ -731,8 +822,10 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             try {
                 if (job.isImage) {
                     ExportImage(job);
-                } else {
+                } else if (!abortExport.load(std::memory_order_acquire)) {
                     ExportCheckpoint(job);
+                } else {
+                    writesSkipped.fetch_add(1, std::memory_order_relaxed);
                 }
             } catch (const std::exception &e) {
                 if (!job.isImage) {
@@ -853,6 +946,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
     void ExportCheckpoint(WriteJob &job) {
         const auto tStart = Clock::now();
+        auto checkAborted = [&]() -> bool {
+            return abortExport.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire);
+        };
         Qwen4CudaDeviceGuard devGuard;
         auto &st = *job.exportState;
         if (st.failed.load(std::memory_order_acquire)) {
@@ -882,6 +978,59 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             ((model->kvCacheDataType == DataType::FLOAT32) ? 4 : 2);
         const size_t headBytes = size_t(headDim) * kvElemBytes;
 
+        const int startPage = st.issued / pageLen;
+        const int endPage = job.length / pageLen;
+        // Release already-persisted parent KV pages immediately so they never pin VRAM.
+        if (startPage > 0) {
+            for (auto &l : job.targetLeases) l->ReleaseUpTo(size_t(startPage));
+        }
+
+        // For large deltas (>=32K tokens), wait for any prior async V5 commit to flush to disk
+        // so two multi-GB V5 staging payloads never coexist in host RAM.
+        const int deltaTokens = std::max(0, job.length - st.issued);
+        if (deltaTokens >= 32768) {
+            while (commitsInflight.load(std::memory_order_acquire) > 0) {
+                if (checkAborted()) {
+                    writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                    PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded before start (len=%d).\n", job.length);
+                    return;
+                }
+                std::unique_lock<std::mutex> lock(writeMutex);
+                writeIdleCv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                    return commitsInflight.load(std::memory_order_acquire) == 0 ||
+                           abortExport.load(std::memory_order_acquire) ||
+                           stopping.load(std::memory_order_acquire);
+                });
+            }
+        }
+        if (checkAborted()) {
+            writesSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        // Host RAM OOM guard: V5 stages all newly written bundles + state in RAM until Commit().
+        // Skip cleanly if MemAvailable lacks the estimated staging bytes + 3 GiB safety headroom.
+        {
+            int qsaLayers = 0;
+            for (int l = 0; l < model->block_cnt; ++l) {
+                if (!model->IsLinearAttentionLayer(l)) ++qsaLayers;
+            }
+            const uint64_t estKvBytes = uint64_t(deltaTokens) * uint64_t(qsaLayers) *
+                (2ULL * uint64_t(globalKvHeads) * headBytes + uint64_t(idxBlockBytes) / uint64_t(ratio));
+            const uint64_t estMtpBytes = (!job.mtpLeases.empty() && job.mtpKvTokens > 0)
+                ? uint64_t(job.mtpKvTokens) * (2ULL * uint64_t(globalKvHeads) * headBytes + uint64_t(idxBlockBytes) / uint64_t(ratio))
+                : 0ULL;
+            const uint64_t estTotal = estKvBytes + estMtpBytes + (uint64_t(256) << 20);
+            const uint64_t reserveBytes = uint64_t(3) << 30;
+            const uint64_t avail = ReadMemAvailableBytes();
+            if (avail > 0 && avail < estTotal + reserveBytes) {
+                writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                PrefixCacheInfo("[Prefix SSD] Qwen4 export skipped (low host RAM: len=%d need=%.2f GiB avail=%.2f GiB).\n",
+                                job.length, estTotal / 1073741824.0, avail / 1073741824.0);
+                return;
+            }
+        }
+
         // Index target leases by (layer, side).
         std::map<std::pair<int, int>, std::vector<std::shared_ptr<PageLease>>> leaseMap;
         for (const auto &l : job.targetLeases) {
@@ -891,11 +1040,22 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         auto writer = store->BeginWrite();
 
         // 1. Export incremental target QSA KV + Indexer bundles [st.issued .. job.length).
+        const int origIssued = st.issued;
+        const size_t origKvSize = st.kv.size();
+        auto rollbackSt = [&]() {
+            st.issued = origIssued;
+            st.kv.resize(origKvSize);
+        };
         const int bundlePages = std::max(1, 512 / pageLen);
-        const int startPage = st.issued / pageLen;
-        const int endPage = job.length / pageLen;
         std::vector<uint8_t> tmpPage;
         for (int pBegin = startPage; pBegin < endPage; pBegin += bundlePages) {
+            if (checkAborted()) {
+                rollbackSt();
+                writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded for foreground KV pressure (len=%d at=%d).\n",
+                                job.length, pBegin * pageLen);
+                return;
+            }
             const int pCount = std::min(bundlePages, endPage - pBegin);
             const int tokBegin = pBegin * pageLen;
             const int tokCount = pCount * pageLen;
@@ -968,6 +1128,8 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     }
                 }
             }
+            // Incrementally release copied GPU pages immediately so VRAM pressure drops continuously.
+            for (auto &l : job.targetLeases) l->ReleaseUpTo(size_t(pBegin + pCount));
 
             auto chunks = writer.StoreBytes(bundlePayload.size(), [&](size_t off, char *out, size_t n) {
                 std::memcpy(out, bundlePayload.data() + off, n);
@@ -1086,9 +1248,11 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             std::memcpy(linearPacked.data() + pleOff, r0State.convHistory.data(), pleBytes);
         }
 
-        auto linearChunks = writer.StoreBytes(linearPacked.size(), [&](size_t off, char *out, size_t n) {
+        const size_t linearPackedBytes = linearPacked.size();
+        auto linearChunks = writer.StoreBytes(linearPackedBytes, [&](size_t off, char *out, size_t n) {
             std::memcpy(out, linearPacked.data() + off, n);
         });
+        std::vector<char>().swap(linearPacked);
 
         // 3. Pack speculative state (MTP or DFlash2).
         std::vector<char> specPacked;
@@ -1133,21 +1297,33 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     const std::pair<int, int> keyCov{lease->kvHeadStart, lease->kvShardHalf};
                     if (!covered.insert(keyCov).second) continue;
                     const int tokOffInPage = (lease->kvShardHalf == 1) ? (pageLen / 2) : 0;
-                    tmpPage.resize(lease->physPageBytes);
-                    for (int pi = 0; pi < mtpPages; ++pi) {
-                        const int pg = lease->ids[pi];
-                        const uint8_t *srcGpu = static_cast<const uint8_t *>(lease->pool->cudaData) +
-                                                size_t(pg) * lease->physPageBytes;
-                        CopyGpuPageToHost(lease->rank, lease->device, srcGpu, tmpPage.data(), lease->physPageBytes);
-                        const int validPageTok = (pi + 1 == mtpPages) ? lastPageLen : pageLen;
-                        for (int tp = 0; tp < lease->physPageLen; ++tp) {
-                            const int inPage = tokOffInPage + tp;
-                            if (inPage >= validPageTok) break;
-                            const int logTok = pi * pageLen + inPage;
-                            const size_t srcOff = size_t(tp) * lease->localKvHeads * headBytes;
-                            const size_t dstOff = (size_t(logTok) * globalKvHeads + lease->kvHeadStart) * headBytes;
-                            std::memcpy(dstBase + dstOff, tmpPage.data() + srcOff,
-                                        size_t(lease->localKvHeads) * headBytes);
+                    const int batchPages = 64;
+                    for (int pStart = 0; pStart < mtpPages; pStart += batchPages) {
+                        if (checkAborted()) {
+                            rollbackSt();
+                            writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                            PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP KV copy (len=%d).\n", job.length);
+                            return;
+                        }
+                        const int take = std::min(batchPages, mtpPages - pStart);
+                        tmpPage.resize(size_t(take) * lease->physPageBytes);
+                        CopyGpuPagesBatchToHost(lease->rank, lease->device,
+                                                static_cast<const uint8_t *>(lease->pool->cudaData),
+                                                lease->ids.data() + pStart, take,
+                                                lease->physPageBytes, tmpPage.data());
+                        for (int bi = 0; bi < take; ++bi) {
+                            const int pi = pStart + bi;
+                            const uint8_t *pageData = tmpPage.data() + size_t(bi) * lease->physPageBytes;
+                            const int validPageTok = (pi + 1 == mtpPages) ? lastPageLen : pageLen;
+                            for (int tp = 0; tp < lease->physPageLen; ++tp) {
+                                const int inPage = tokOffInPage + tp;
+                                if (inPage >= validPageTok) break;
+                                const int logTok = pi * pageLen + inPage;
+                                const size_t srcOff = size_t(tp) * lease->localKvHeads * headBytes;
+                                const size_t dstOff = (size_t(logTok) * globalKvHeads + lease->kvHeadStart) * headBytes;
+                                std::memcpy(dstBase + dstOff, pageData + srcOff,
+                                            size_t(lease->localKvHeads) * headBytes);
+                            }
                         }
                     }
                 }
@@ -1162,24 +1338,35 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     mtpIdxBytes = size_t(totalBlocks) * idxBlockBytes;
                     specPacked.resize(mtpIdxOff + mtpIdxBytes, 0);
                     uint8_t *auxDst = reinterpret_cast<uint8_t *>(specPacked.data() + mtpIdxOff);
-                    tmpPage.resize(kLease->auxPageBytes);
                     std::vector<uint8_t> deplanared(size_t(rowsPerPage) * idxBlockBytes);
                     int writtenBlocks = 0;
-                    for (int pi = 0; pi < mtpPages && writtenBlocks < totalBlocks; ++pi) {
-                        const int pg = kLease->ids[pi];
-                        const uint8_t *srcGpu = static_cast<const uint8_t *>(
-                            kLease->pool->auxiliaryPages->cudaData) + size_t(pg) * kLease->auxPageBytes;
-                        CopyGpuPageToHost(kLease->rank, kLease->device, srcGpu, tmpPage.data(), kLease->auxPageBytes);
-                        const int takeBlocks = std::min(rowsPerPage, totalBlocks - writtenBlocks);
-                        if (int8Idx) {
-                            DeplanarInt8AuxPage(tmpPage.data(), rowsPerPage, deplanared.data());
-                            std::memcpy(auxDst + size_t(writtenBlocks) * 132, deplanared.data(),
-                                        size_t(takeBlocks) * 132);
-                        } else {
-                            std::memcpy(auxDst + size_t(writtenBlocks) * idxBlockBytes, tmpPage.data(),
-                                        size_t(takeBlocks) * idxBlockBytes);
+                    const int batchPages = 64;
+                    for (int pStart = 0; pStart < mtpPages && writtenBlocks < totalBlocks; pStart += batchPages) {
+                        if (checkAborted()) {
+                            rollbackSt();
+                            writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                            PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP idx copy (len=%d).\n", job.length);
+                            return;
                         }
-                        writtenBlocks += takeBlocks;
+                        const int take = std::min(batchPages, mtpPages - pStart);
+                        tmpPage.resize(size_t(take) * kLease->auxPageBytes);
+                        CopyGpuPagesBatchToHost(kLease->rank, kLease->device,
+                                                static_cast<const uint8_t *>(kLease->pool->auxiliaryPages->cudaData),
+                                                kLease->ids.data() + pStart, take,
+                                                kLease->auxPageBytes, tmpPage.data());
+                        for (int bi = 0; bi < take && writtenBlocks < totalBlocks; ++bi) {
+                            const uint8_t *pageData = tmpPage.data() + size_t(bi) * kLease->auxPageBytes;
+                            const int takeBlocks = std::min(rowsPerPage, totalBlocks - writtenBlocks);
+                            if (int8Idx) {
+                                DeplanarInt8AuxPage(pageData, rowsPerPage, deplanared.data());
+                                std::memcpy(auxDst + size_t(writtenBlocks) * 132, deplanared.data(),
+                                            size_t(takeBlocks) * 132);
+                            } else {
+                                std::memcpy(auxDst + size_t(writtenBlocks) * idxBlockBytes, pageData,
+                                            size_t(takeBlocks) * idxBlockBytes);
+                            }
+                            writtenBlocks += takeBlocks;
+                        }
                     }
                 }
             }
@@ -1275,11 +1462,18 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             }
         }
 
+        const size_t specPackedBytes = specPacked.size();
         Json::array specChunks;
-        if (!specPacked.empty()) {
-            specChunks = writer.StoreBytes(specPacked.size(), [&](size_t off, char *out, size_t n) {
+        if (specPackedBytes > 0) {
+            specChunks = writer.StoreBytes(specPackedBytes, [&](size_t off, char *out, size_t n) {
                 std::memcpy(out, specPacked.data() + off, n);
             });
+        }
+        std::vector<char>().swap(specPacked);
+        if (checkAborted()) {
+            rollbackSt();
+            writesSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
 
         // 4. Qwen4 extra state metadata (PLE + MM).
@@ -1314,11 +1508,11 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             {"layout", BuildRuntimeLayout(specKind)},
             {"kv", st.kv},
             {"linear", linearMeta},
-            {"linear_bytes", double(linearPacked.size())},
+            {"linear_bytes", double(linearPackedBytes)},
             {"linear_chunks", linearChunks},
             {"qwen4_state", qwen4State},
             {"speculative", specObj},
-            {"speculative_bytes", double(specPacked.size())},
+            {"speculative_bytes", double(specPackedBytes)},
             {"speculative_chunks", specChunks},
             {"page_identity", pageIdentities},
         };
@@ -1643,26 +1837,33 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
         // Evict idle LRU snapshots (use_count == 1) across all ranks to make room.
         const auto ranks = Ranks();
-        for (int attempt = 0; attempt < 64; ++attempt) {
-            bool evictedAny = false;
-            for (auto *r : ranks) {
-                std::lock_guard<std::mutex> pLock(r->prefixCacheMutex);
-                auto victim = r->prefixSnapshots.end();
-                for (auto it = r->prefixSnapshots.begin(); it != r->prefixSnapshots.end(); ++it) {
-                    if (it->use_count() != 1) continue;
-                    if (victim == r->prefixSnapshots.end() ||
-                        std::tie((*it)->priority, (*it)->timestamp) <
-                        std::tie((*victim)->priority, (*victim)->timestamp)) {
-                        victim = it;
+        auto evictPass = [&]() -> bool {
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                bool evictedAny = false;
+                for (auto *r : ranks) {
+                    std::lock_guard<std::mutex> pLock(r->prefixCacheMutex);
+                    auto victim = r->prefixSnapshots.end();
+                    for (auto it = r->prefixSnapshots.begin(); it != r->prefixSnapshots.end(); ++it) {
+                        if (it->use_count() != 1) continue;
+                        if (victim == r->prefixSnapshots.end() ||
+                            std::tie((*it)->priority, (*it)->timestamp) <
+                            std::tie((*victim)->priority, (*victim)->timestamp)) {
+                            victim = it;
+                        }
+                    }
+                    if (victim != r->prefixSnapshots.end()) {
+                        r->prefixSnapshots.erase(victim);
+                        evictedAny = true;
                     }
                 }
-                if (victim != r->prefixSnapshots.end()) {
-                    r->prefixSnapshots.erase(victim);
-                    evictedAny = true;
-                }
+                if (!evictedAny) break;
+                if (tryAlloc()) return true;
             }
-            if (!evictedAny) break;
-            if (tryAlloc()) return true;
+            return false;
+        };
+        if (evictPass()) return true;
+        if (ReclaimWriteLeases()) {
+            if (tryAlloc() || evictPass()) return true;
         }
         return false;
     }
@@ -2364,6 +2565,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
     void Stop() {
         bool expected = false;
         if (!shutdownStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+        if (model->threadTpState) {
+            model->threadTpState->reclaimPersistentLeases = nullptr;
+        }
         CloseAdmission();
         // Release all read pins before draining.
         std::map<ResponseContext *, std::shared_ptr<DiskPrefixCache::ReadSession>> holds;
@@ -2379,7 +2583,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         holds.clear();
 
         // Drain queued writes BEFORE setting stopping=true so pending commits finish cleanly!
-        const bool drained = Wait(kDefaultDrainTimeoutMs);
+        const int drainMs = EnvInt("FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_MS", kDefaultDrainTimeoutMs);
+        const bool drained = Wait(drainMs);
+        abortExport.store(true, std::memory_order_release);
         stopping.store(true, std::memory_order_release);
         writeCv.notify_all();
         readCv.notify_all();
@@ -2520,6 +2726,10 @@ void Qwen4ExpModel::SavePersistentImageEmbedding(
     if (persistentPrefixCache) persistentPrefixCache->SaveImage(key, data, count);
 }
 
+bool Qwen4ExpModel::ReclaimPersistentPrefixWriteLeases() {
+    return persistentPrefixCache ? persistentPrefixCache->ReclaimWriteLeases() : false;
+}
+
 #else
 struct Qwen4ExpModel::Qwen4PersistentCache {};
 void Qwen4ExpModel::InitPersistentPrefixCacheOnCreate() {}
@@ -2541,4 +2751,5 @@ void Qwen4ExpModel::CapturePersistentPrefixSnapshot(
         ResponseContext *, const std::shared_ptr<PrefixSnapshot> &, bool) {}
 size_t Qwen4ExpModel::LoadPersistentImageEmbedding(const std::string &, size_t, std::vector<float> &) { return 0; }
 void Qwen4ExpModel::SavePersistentImageEmbedding(const std::string &, const float *, size_t) {}
+bool Qwen4ExpModel::ReclaimPersistentPrefixWriteLeases() { return false; }
 #endif

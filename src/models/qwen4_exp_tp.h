@@ -14,6 +14,7 @@ namespace fastllm {
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
         bool hasPersistentPrefixCache = false;
+        std::function<bool()> reclaimPersistentLeases;
         int dflashLookahead = 0;
         bool bf16MoeReduce = false;
         bool bf16PrefillMoeReduce = false;

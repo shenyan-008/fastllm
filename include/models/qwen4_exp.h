@@ -637,6 +637,7 @@ namespace fastllm {
         size_t LoadPersistentImageEmbedding(const std::string &key, size_t expected,
             std::vector<float> &output);
         void SavePersistentImageEmbedding(const std::string &key, const float *data, size_t count);
+        bool ReclaimPersistentPrefixWriteLeases();
 
         std::vector<uint64_t> pleMultipliers;
 #if defined(USE_CUDA) && !defined(USE_ROCM)

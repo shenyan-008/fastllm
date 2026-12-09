@@ -14925,23 +14925,47 @@ namespace fastllm {
     void Qwen4ExpModel::CommitServingPages(Qwen4PagedAppendBatch &pages) {
 #ifdef USE_CUDA
         if (!servingCache) return;
-        bool ready = pages.TryReserve();
-        if (!ready && pages.FitsCapacity()) {
-            std::lock_guard<std::mutex> lock(prefixCacheMutex);
-            do {
-                auto victim = prefixSnapshots.end();
-                for (auto it = prefixSnapshots.begin(); it != prefixSnapshots.end(); ++it) {
-                    if (it->use_count() != 1) continue;
-                    if (victim == prefixSnapshots.end() ||
-                        std::tie((*it)->priority, (*it)->timestamp) <
-                        std::tie((*victim)->priority, (*victim)->timestamp)) victim = it;
+        auto tryReserveWithEviction = [&]() -> bool {
+            bool ok = pages.TryReserve();
+            if (!ok && pages.FitsCapacity()) {
+                std::lock_guard<std::mutex> lock(prefixCacheMutex);
+                do {
+                    auto victim = prefixSnapshots.end();
+                    for (auto it = prefixSnapshots.begin(); it != prefixSnapshots.end(); ++it) {
+                        if (it->use_count() != 1) continue;
+                        if (victim == prefixSnapshots.end() ||
+                            std::tie((*it)->priority, (*it)->timestamp) <
+                            std::tie((*victim)->priority, (*victim)->timestamp)) victim = it;
+                    }
+                    if (victim == prefixSnapshots.end()) break;
+                    prefixSnapshots.erase(victim);
+                    ok = pages.TryReserve();
+                } while (!ok);
+            }
+            return ok;
+        };
+        bool ready = tryReserveWithEviction();
+        bool allReady = ThreadTpAllTrue(ready);
+        if (!allReady) {
+            const bool canReclaim = threadTpOwner
+                ? bool(threadTpOwner->reclaimPersistentLeases)
+                : (persistentPrefixCache != nullptr);
+            if (canReclaim) {
+                if (threadTpOwner) {
+                    if (threadTpRank == 0) {
+                        threadTpOwner->reclaimPersistentLeases();
+                    }
+                    threadTpOwner->Barrier();
+                } else {
+                    ReclaimPersistentPrefixWriteLeases();
                 }
-                if (victim == prefixSnapshots.end()) break;
-                prefixSnapshots.erase(victim);
-                ready = pages.TryReserve();
-            } while (!ready);
+                if (!ready) {
+                    ready = tryReserveWithEviction();
+                }
+                allReady = ThreadTpAllTrue(ready);
+            }
         }
-        if (!ThreadTpAllTrue(ready))
+        if (!allReady)
             throw CudaWorkspaceExhausted("Qwen4: insufficient physical KV pages for the admitted batch.");
         pages.Commit();
 #endif
