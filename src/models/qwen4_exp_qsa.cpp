@@ -84,6 +84,14 @@ bool FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
         int rank, const int *devices4, void *blockBase,
         int spRows, int subRowOff, int subRows, int width, int slot,
         void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
+        int rank, const int *devices4,
+        const fastllm::Data &query, const fastllm::Data &key,
+        const fastllm::Data &value,
+        const fastllm::Data *gate, fastllm::Data &output, float scale,
+        int rows, int keyLength, int tokenBudget, int compressRatio, int queryStart,
+        void (*tp4BarrierFn)(void *), void *tp4BarrierCtx,
+        void (*pairBarrierFn)(void *), void *pairBarrierCtx);
 struct Qwen4SpHcPipeHook {
     int rank;
     const int *devs;
@@ -1884,31 +1892,49 @@ namespace fastllm {
         const int attentionGroup = query.dims[0] / pastKey.dims[0];
         const float attentionScale =
             1.0f / std::sqrt((float)this->head_dim);
+        const bool pairSplitKv = Qwen4IsPagedKV(pastKey) && pastKey.pagedKVCacheData &&
+            pastKey.pagedKVCacheData->kvShardHalf >= 0 && threadTpRank >= 0 &&
+            threadTpOwner && threadTpOwner->devices.size() == 4;
+        bool fusedQsaAsync = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (g_pendingQsaAsync.active) {
             PendingQsaAsync p = g_pendingQsaAsync;
             g_pendingQsaAsync.active = false;
             auto *tp = static_cast<ThreadTpState *>(p.tpOwner);
-            bool ok = false;
-            if (p.isTp2) {
-                struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.pairGroup};
-                ok = FastllmCudaQwen4QSASelectTp2Finish(
-                    p.rank, p.peerRank, p.devices4, *p.indices,
-                    p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
-                    [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); }, &pairCtx);
-            } else {
-                ok = FastllmCudaQwen4QSASelectTp4Finish(
-                    p.rank, p.devices4, *p.indices,
-                    p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
-                    [](void *c) { static_cast<ThreadTpState *>(c)->Barrier(); }, tp);
+            if (!p.isTp2 && pairSplitKv && batch == 1 && qsaDeviceCompatibleMask &&
+                query.dataDevice == DataDevice::CUDA && p.compressRatio == 4 && p.queryStart >= 0 &&
+                FastllmCudaRuntimeArch() == 75 && !FastllmCudaGraphIsCapturingFast()) {
+                Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
+                struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.rank >> 1};
+                auto tp4Bar = [](void *c) { static_cast<ThreadTpState *>(c)->Barrier(); };
+                auto pairBar = [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); };
+                fusedQsaAsync = FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
+                    p.rank, p.devices4, query, pastKey, pastValue, &gate, gatedContext,
+                    attentionScale, p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                    tp4Bar, tp, pairBar, &pairCtx);
+                if (fusedQsaAsync) fusedOutput = true;
             }
-            AssertInFastLLM(ok, "Qwen4 async TP QSA select finish failed.");
+            if (!fusedQsaAsync) {
+                bool ok = false;
+                if (p.isTp2) {
+                    struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.pairGroup};
+                    ok = FastllmCudaQwen4QSASelectTp2Finish(
+                        p.rank, p.peerRank, p.devices4, *p.indices,
+                        p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                        [](void *c) { auto *x = static_cast<PairCtx *>(c); x->tp->PairBarrier(x->group); }, &pairCtx);
+                } else {
+                    ok = FastllmCudaQwen4QSASelectTp4Finish(
+                        p.rank, p.devices4, *p.indices,
+                        p.rows, p.keyLength, p.tokenBudget, p.compressRatio, p.queryStart,
+                        [](void *c) { static_cast<ThreadTpState *>(c)->Barrier(); }, tp);
+                }
+                AssertInFastLLM(ok, "Qwen4 async TP QSA select finish failed.");
+            }
         }
 #endif
-        const bool pairSplitKv = Qwen4IsPagedKV(pastKey) && pastKey.pagedKVCacheData &&
-            pastKey.pagedKVCacheData->kvShardHalf >= 0 && threadTpRank >= 0 &&
-            threadTpOwner && threadTpOwner->devices.size() == 4;
-        if (!qsaIndices.dims.empty()) {
+        if (fusedQsaAsync) {
+            // Already computed directly from dQsaSel via PlanDirectBq4 + 4-quarter P2P G8Bq4Bn32V2!
+        } else if (!qsaIndices.dims.empty()) {
             bool splitCausalAttention = false;
 #ifdef USE_CUDA
             if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {

@@ -2772,7 +2772,7 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
 // Wave 2b-1b: Zero-bank-conflict stride 40 (shQkPart/shP), double-buffered loadTileMeta (hides 872K page-table misses),
 // zero-copy (localQ, peerQ), groupOffset for 4-quarter P2P pipelining.
 // Static SMEM = 8448 (shQ) + 16896 (shBuf) + 5120 (shQkPart) + 1280 (shP) + 128 (Alpha/Max) + 576 (DB meta) = 32,448 B <= 32 KiB.
-template<bool Fp8 = false>
+template<bool Fp8 = false, bool Mask8 = false>
 __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         const half * __restrict__ query, const half * __restrict__ key,
         const half * __restrict__ value,
@@ -2814,6 +2814,7 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
     if (numActivePages < 0) return;
     const int32_t *myPages = planPages + size_t(g) * maxPlanPages;
     const uint32_t *myMasks = planMasks + size_t(g) * maxPlanPages;
+    const uint8_t *myMasks8 = reinterpret_cast<const uint8_t *>(planMasks) + size_t(g) * maxPlanPages;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;        // 0..7
@@ -2874,13 +2875,21 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
             if (tid < 8) {
                 const int pIdx = pBase + tid;
                 if (pIdx < numActivePages) {
-                    const uint32_t m4 = myMasks[pIdx];
                     const int tok0 = myPages[pIdx] * 4;
                     shPageBaseK[mSlot][tid] = address.Offset(false, kvHead, tok0, keyStride);
                     shPageBaseV[mSlot][tid] = address.Offset(true, kvHead, tok0, valueStride);
-                    #pragma unroll
-                    for (int si = 0; si < 4; ++si) {
-                        shTokMask[mSlot][tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                    if constexpr (Mask8) {
+                        const uint32_t m8 = myMasks8[pIdx];
+                        #pragma unroll
+                        for (int si = 0; si < 4; ++si) {
+                            shTokMask[mSlot][tid * 4 + si] = static_cast<uint8_t>((m8 >> (si * 2)) & 0x03u);
+                        }
+                    } else {
+                        const uint32_t m4 = myMasks[pIdx];
+                        #pragma unroll
+                        for (int si = 0; si < 4; ++si) {
+                            shTokMask[mSlot][tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                        }
                     }
                 } else {
                     #pragma unroll
@@ -2893,8 +2902,13 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
                 const int si = tid & 3;
                 const int pIdx = pBase + pi;
                 if (pIdx < numActivePages) {
-                    const uint32_t m4 = myMasks[pIdx];
-                    shTokMask[mSlot][tid] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                    if constexpr (Mask8) {
+                        const uint32_t m8 = myMasks8[pIdx];
+                        shTokMask[mSlot][tid] = static_cast<uint8_t>((m8 >> (si * 2)) & 0x03u);
+                    } else {
+                        const uint32_t m4 = myMasks[pIdx];
+                        shTokMask[mSlot][tid] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                    }
                     shTok[mSlot][tid] = myPages[pIdx] * 4 + si;
                 } else {
                     shTokMask[mSlot][tid] = 0;
@@ -3477,6 +3491,182 @@ __global__ __launch_bounds__(512, 1) void Qwen4SparseFlashPage4Sm75G8Bq4Bn32(
         __syncthreads();
     }
 #endif
+}
+
+// Wave 2b-2: 0-Atomic Direct-from-dQsaSel 2-Way Merge-Path Planner for Bq=2 (64 threads, 5,184 B SMEM -> 8+ CTAs/SM).
+// Reads bitonic-sorted dQsaSel [rows, selectedK] directly (eliminating Qwen4QSAExpandIndicesKernel + 64 MiB qsaIndices),
+// emits strictly ascending planPages & compact uint8_t planMasks8 (4x smaller than uint32_t) for 2-CTA/SM G8Bq2Bn32!
+__global__ __launch_bounds__(64, 8) void Qwen4SparsePage4PlanDirectBq2(
+        const int32_t * __restrict__ selectedBlocks,
+        int32_t * __restrict__ planPages,
+        uint8_t * __restrict__ planMasks8,
+        int32_t * __restrict__ planCounts,
+        int rows, int selectedK, int keyLength, int queryStart,
+        int maxPlanPages, int kvShardHalf, int kvPageLen) {
+    constexpr int MAX_ROW_PAGES = 516;
+    __shared__ int32_t shRowPages[2][MAX_ROW_PAGES];   // 4,128 B
+    __shared__ uint8_t shRowMasks[2][MAX_ROW_PAGES];   // 1,032 B
+    __shared__ int shRowCnt[2];
+    __shared__ int shWarpOff[2];
+
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..1
+    const int lane = tid & 31;
+    const unsigned lanePrefixMask = (1u << lane) - 1u;
+
+    const bool pow2Page = (kvPageLen > 0) && ((kvPageLen & (kvPageLen - 1)) == 0);
+    const int pageShiftMask = (kvPageLen >> 2) - 1;
+    const int halfBlocks4 = kvPageLen >> 3;
+    auto ownsPage = [&](int page) -> bool {
+        if (kvShardHalf < 0 || kvPageLen <= 0) return true;
+        const int inPageBlk = pow2Page ? (page & pageShiftMask) : (((page << 2) % kvPageLen) >> 2);
+        return (inPageBlk >= halfBlocks4) == (kvShardHalf != 0);
+    };
+
+    bool fastOk = (selectedK <= 512);
+    int myCnt = 0;
+    const int row = g * 2 + warp;
+    if (fastOk && row < rows) {
+        const int visibleLen = (queryStart >= 0) ? (queryStart + row + 1) : keyLength;
+        const int rowBlocks = visibleLen >> 2;
+        const int numSel = min(selectedK, rowBlocks);
+        const int rem = visibleLen & 3;
+        const int32_t *rowSel = selectedBlocks + uint64_t(row) * selectedK;
+        for (int base = 0; base < numSel; base += 32) {
+            const int j = base + lane;
+            int p = -1;
+            bool valid = false;
+            if (j < numSel) {
+                p = __ldg(rowSel + j);
+                valid = (p >= 0 && (p * 4 + 3) < keyLength && ownsPage(p));
+            }
+            const unsigned ballot = __ballot_sync(0xffffffffu, valid);
+            if (ballot) {
+                const int added = __popc(ballot);
+                if (myCnt + added > MAX_ROW_PAGES) {
+                    fastOk = false;
+                } else if (valid) {
+                    const int dst = myCnt + __popc(ballot & lanePrefixMask);
+                    shRowPages[warp][dst] = p;
+                    shRowMasks[warp][dst] = 0x0Fu;
+                }
+                myCnt += added;
+            }
+        }
+        if (rem > 0) {
+            if (lane == 0) {
+                uint8_t tailMask = 0u;
+                #pragma unroll
+                for (int t = 0; t < 3; ++t) {
+                    if (t < rem && (rowBlocks * 4 + t) < keyLength) tailMask |= uint8_t(1u << t);
+                }
+                if (tailMask && ownsPage(rowBlocks)) {
+                    if (myCnt < MAX_ROW_PAGES) {
+                        shRowPages[warp][myCnt] = rowBlocks;
+                        shRowMasks[warp][myCnt] = tailMask;
+                        ++myCnt;
+                    } else {
+                        fastOk = false;
+                    }
+                }
+            }
+            myCnt = __shfl_sync(0xffffffffu, myCnt, 0);
+        }
+        for (int i = lane; i < myCnt - 1; i += 32) {
+            if (shRowPages[warp][i] >= shRowPages[warp][i + 1]) fastOk = false;
+        }
+    }
+    if (lane == 0) shRowCnt[warp] = myCnt;
+    if (__syncthreads_or(!fastOk)) {
+        if (tid == 0) planCounts[g] = -1;
+        return;
+    }
+
+    const int n0 = shRowCnt[0];
+    const int n1 = shRowCnt[1];
+    const int M = n0 + n1;
+    if (M == 0) {
+        if (tid == 0) planCounts[g] = 0;
+        return;
+    }
+    const int32_t *A = shRowPages[0];
+    const int32_t *B = shRowPages[1];
+    const uint8_t *mA = shRowMasks[0];
+    const uint8_t *mB = shRowMasks[1];
+    auto coRank = [&](int d, int &iOut, int &jOut) {
+        int lo = max(0, d - n1);
+        int hi = min(d, n0);
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            const int j = d - mid;
+            if (A[mid] <= B[j - 1]) lo = mid + 1;
+            else hi = mid;
+        }
+        iOut = lo;
+        jOut = d - lo;
+    };
+    const int chunk = (M + 63) >> 6;
+    const int d0 = min(M, tid * chunk);
+    const int d1 = min(M, d0 + chunk);
+    int i0 = 0, j0 = 0, i1 = 0, j1 = 0;
+    coRank(d0, i0, j0);
+    coRank(d1, i1, j1);
+
+    int locCnt = 0;
+    {
+        int i = i0, j = j0;
+        while (i < i1 || j < j1) {
+            const bool takeA = (i < i1) && (j == j1 || A[i] <= B[j]);
+            if (takeA) { ++locCnt; ++i; }
+            else { if (!(i > 0 && A[i - 1] == B[j])) ++locCnt; ++j; }
+        }
+    }
+    int scan = locCnt;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, scan, off);
+        if (lane >= off) scan += v;
+    }
+    if (lane == 31) shWarpOff[warp] = scan;
+    __syncthreads();
+    const int total = shWarpOff[0] + shWarpOff[1];
+    if (total > maxPlanPages) {
+        if (tid == 0) planCounts[g] = -1;
+        return;
+    }
+    int outPos = (warp ? shWarpOff[0] : 0) + (scan - locCnt);
+    int32_t *outPages = planPages + size_t(g) * maxPlanPages;
+    uint8_t *outMasks = planMasks8 + size_t(g) * maxPlanPages;
+    auto spread4 = [](uint32_t x) -> uint32_t {
+        x = (x | (x << 2)) & 0x33u;
+        x = (x | (x << 1)) & 0x55u;
+        return x;
+    };
+    {
+        int i = i0, j = j0;
+        while (i < i1 || j < j1) {
+            const bool takeA = (i < i1) && (j == j1 || A[i] <= B[j]);
+            if (takeA) {
+                const int32_t p = A[i];
+                const uint32_t a4 = mA[i];
+                const uint32_t b4 = (j < n1 && B[j] == p) ? mB[j] : 0u;
+                outPages[outPos] = p;
+                outMasks[outPos] = static_cast<uint8_t>(spread4(a4) | (spread4(b4) << 1));
+                ++outPos;
+                ++i;
+            } else {
+                const int32_t p = B[j];
+                if (!(i > 0 && A[i - 1] == p)) {
+                    outPages[outPos] = p;
+                    outMasks[outPos] = static_cast<uint8_t>(spread4(mB[j]) << 1);
+                    ++outPos;
+                }
+                ++j;
+            }
+        }
+    }
+    if (tid == 0) planCounts[g] = total;
 }
 
 // M13-E: Exact base-2 LSE merge + optional sigmoid output gate for prefill Pair-Split-KV.
