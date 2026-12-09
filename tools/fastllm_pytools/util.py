@@ -2540,7 +2540,9 @@ def make_normal_llm_model(args, startup_progress = None):
     library_path = getattr(native_library, "_name", "")
     model = None
     try:
-        with persistent_prefix_environment(args, is_qwen35_model, library_path, native_library):
+        prefix_model_family = ("qwen3_5" if is_qwen35_model
+                               else ("qwen4_exp" if is_qwen38_flash_next_model else None))
+        with persistent_prefix_environment(args, prefix_model_family, library_path, native_library):
             model = llm.model(args.path, dtype = args.dtype, kv_cache_dtype = args.kv_cache_dtype,
                                 moe_dtype = args.moe_dtype, graph = graph, tokenizer_type = "auto", lora = args.lora,
                                 dtype_config = args.dtype_config, ori_model_path = args.ori,

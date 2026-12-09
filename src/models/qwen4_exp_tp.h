@@ -13,6 +13,7 @@ namespace fastllm {
         HybridTpState hybrid;
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
+        bool hasPersistentPrefixCache = false;
         int dflashLookahead = 0;
         bool bf16MoeReduce = false;
         bool bf16PrefillMoeReduce = false;

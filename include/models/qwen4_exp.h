@@ -139,11 +139,21 @@ namespace fastllm {
         bool PopPendingResponseToken(ResponseContext *context, int previousToken,
                                      int &token) override;
         bool UseGenericHistoryCache() const override { return false; }
+        void InitializePersistentPrefixCache() override;
+        void PreparePersistentPrefixCache(ResponseContext *context) override;
+        bool PersistentPrefixRestorePending(const ResponseContext *context) const override;
+        void ResetPersistentPrefixRestore(ResponseContext *context) override;
+        void OnPersistentPrefixRestored(ResponseContext *context) override;
+        bool WaitPersistentPrefixCache(int timeoutMs) override;
+        void ClosePersistentPrefixAdmission() override;
+        std::string PersistentPrefixCacheStatistics() const override;
 
     private:
         friend struct Qwen4PrefixCacheTestAccess;
         friend struct Qwen4MtpSamplingTestAccess;
         friend struct Qwen4GGUFTestAccess;
+        struct Qwen4PersistentCache;
+        friend struct Qwen4PersistentCache;
         struct PrefixSnapshot;
         struct DecodeCudaGraphState;
         struct DecodeGraphExecution;
@@ -292,6 +302,8 @@ namespace fastllm {
             std::vector<int> processedTokens;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
+            int lastPersistedPrefixLen = 0;
+            ResponseContext *responseContext = nullptr;
             // Keeps snapshot storage alive while restoring fixed linear slots
             // and request-local QSA state. Nonlinear KV retains page references
             // and detaches only a shared partial page before append.
@@ -614,6 +626,17 @@ namespace fastllm {
         std::deque<PendingPrefixRestore> pendingPrefixRestores;
         long long prefixSnapshotTimestamp = 0;
         int prefixRequestCounter = 0;
+        std::shared_ptr<Qwen4PersistentCache> persistentPrefixCache;
+        void InitPersistentPrefixCacheOnCreate();
+        void StopPersistentPrefixCache();
+        void NotifyPersistentPrefixCreated(ResponseContext *context);
+        void NotifyPersistentPrefixRemoved(ResponseContext *context);
+        void ReleaseStalePersistentHold(ResponseContext *context);
+        void CapturePersistentPrefixSnapshot(ResponseContext *context,
+            const std::shared_ptr<PrefixSnapshot> &snapshot, bool promptEnd);
+        size_t LoadPersistentImageEmbedding(const std::string &key, size_t expected,
+            std::vector<float> &output);
+        void SavePersistentImageEmbedding(const std::string &key, const float *data, size_t count);
 
         std::vector<uint64_t> pleMultipliers;
 #if defined(USE_CUDA) && !defined(USE_ROCM)

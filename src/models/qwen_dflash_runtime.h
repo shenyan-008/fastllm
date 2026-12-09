@@ -64,6 +64,9 @@ namespace fastllm {
         int SlidingWindow() const { return dflashSlidingWindow; }
         int BoundDevice() const { return bound ? boundDevice : -1; }
         int SelectorTopK() const { return dflashSelectorTopK; }
+        int Layers() const { return dflashLayers; }
+        int KvHeads() const { return dflashKvHeads; }
+        int HeadDim() const { return dflashHeadDim; }
         size_t PrefillFeatureBytes(int rows, DataType activation) const {
             const int cappedRows = (dflashSlidingWindow > 1)
                 ? std::min(rows, dflashSlidingWindow - 1) : rows;

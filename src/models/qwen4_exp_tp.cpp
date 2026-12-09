@@ -1426,11 +1426,14 @@ namespace fastllm {
         // Keep unsharded / final TP4 prefill chunks <= 2048 tokens so targetMultiHidden
         // and non-multiple-of-8 chunks never exceed the prefill reservation after bs=1..4
         // CUDA graphs are cached, while routing the aligned prefix through SP4-TwoHalf.
+        // When SSD persistent prefix cache is active, also align the penultimate text
+        // boundary to an exact multiple of pageLen so every prompt persists cleanly.
+        const bool persistSplitEligible = (persistentPrefixCache != nullptr && !hasMultimodalInput && !hasVisualPatch);
         if (!autoWarmupRunning.load() && precomputedEmbedding == nullptr &&
-            batch == 1 && tp.devices.size() == 4 && attentionMask.dims.empty() &&
+            batch == 1 && (tp.devices.size() == 4 || persistSplitEligible) && attentionMask.dims.empty() &&
             inputIds.dataDevice == DataDevice::CPU && inputIds.dataType == DataType::FLOAT32 &&
             inputIds.cpuData != nullptr && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
-            inputIds.dims[1] > 2048 &&
+            (inputIds.dims[1] > 2048 || (persistSplitEligible && inputIds.dims[1] > 1)) &&
             positionIds.dataDevice == DataDevice::CPU && positionIds.dataType == DataType::FLOAT32 &&
             positionIds.cpuData != nullptr && positionIds.dims.size() == 2 &&
             positionIds.dims[1] == inputIds.dims[1]) {
@@ -1452,12 +1455,26 @@ namespace fastllm {
             }
             const bool isFinalChunk = (generationConfig.input_token_length <= 0) ||
                                       (pastLen + seqLen >= generationConfig.input_token_length);
-            if (isFinalChunk || (seqLen % 8) != 0) {
-                const int headLen = ((seqLen - 1) / 256) * 256;
-                if (headLen >= 2048 && headLen < seqLen) {
+            int headLen = 0;
+            if (persistSplitEligible && isFinalChunk) {
+                const int pageLen = std::max(1, GetPageLen());
+                const int alignedTotal = ((pastLen + seqLen - 1) / pageLen) * pageLen;
+                if (alignedTotal > pastLen && alignedTotal < pastLen + seqLen) {
+                    headLen = alignedTotal - pastLen;
+                }
+            } else if (tp.devices.size() == 4 && seqLen > 2048 && (isFinalChunk || (seqLen % 8) != 0)) {
+                const int candidate = ((seqLen - 1) / 256) * 256;
+                if (candidate >= 2048 && candidate < seqLen) {
+                    headLen = candidate;
+                }
+            }
+            if (headLen > 0 && headLen < seqLen) {
                     auto slice2d = [](const Data &src, int s, int e, Data &dst) {
                         const int rows = src.dims[0], cols = src.dims[1], w = e - s;
-                        dst = Data(DataType::FLOAT32, {rows, w});
+                        dst.FreeSpace();
+                        dst.dataType = DataType::FLOAT32;
+                        dst.UpdateUnitSize();
+                        dst.Resize({rows, w});
                         dst.Allocate();
                         const float *in = reinterpret_cast<const float *>(src.cpuData);
                         float *out = reinterpret_cast<float *>(dst.cpuData);
@@ -1500,7 +1517,6 @@ namespace fastllm {
                     return ForwardThreadTp(1, tailIds, attentionMask, tailPos, pastKeyValues,
                                            generationConfig, lastTokens, logits, nullptr,
                                            tailPatch.tokenOffsets.empty() ? nullptr : &tailPatch);
-                }
             }
         }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
@@ -1783,6 +1799,68 @@ namespace fastllm {
             if (it0 != tp.ranks[0]->requestStates.end() && it0->second.mmDecodeScalarReady) {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 requestStates[key].mmDecodeScalarReady = true;
+            }
+        }
+        if (persistentPrefixCache != nullptr && !autoWarmupRunning.load() && !tp.ranks.empty()) {
+            ResponseContext *respCtx = nullptr;
+            int lastPersisted = 0;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                auto itOuter = requestStates.find(key);
+                if (itOuter != requestStates.end()) {
+                    respCtx = itOuter->second.responseContext;
+                    lastPersisted = itOuter->second.lastPersistedPrefixLen;
+                }
+            }
+            const int pageLen = std::max(1, GetPageLen());
+            if (respCtx != nullptr && respCtx->inputTokens > 0 && pageLen > 0) {
+                const Data *rank0Key = !entry->ownsRankZero ? key : &caches[0].front().first;
+                int curSnapLen = 0;
+                std::vector<int> snapTokens;
+                std::vector<ResponseContext::PrefixImage> snapImages;
+                {
+                    std::lock_guard<std::mutex> lock0(tp.ranks[0]->stateMutex);
+                    auto it0 = tp.ranks[0]->requestStates.find(rank0Key);
+                    if (it0 != tp.ranks[0]->requestStates.end()) {
+                        curSnapLen = it0->second.lastPrefixSnapshotLen;
+                        if (curSnapLen > lastPersisted && (curSnapLen % pageLen) == 0 &&
+                            (int)it0->second.processedTokens.size() >= curSnapLen) {
+                            snapTokens.assign(it0->second.processedTokens.begin(),
+                                              it0->second.processedTokens.begin() + curSnapLen);
+                            snapImages = it0->second.prefixImages;
+                        }
+                    }
+                }
+                if (curSnapLen > lastPersisted && (curSnapLen % pageLen) == 0 &&
+                    (int)snapTokens.size() == curSnapLen) {
+                    std::vector<std::shared_ptr<PrefixSnapshot>> rankSnaps;
+                    rankSnaps.reserve(tp.ranks.size());
+                    bool allFound = true;
+                    for (size_t r = 0; r < tp.ranks.size(); ++r) {
+                        std::lock_guard<std::mutex> pLock(tp.ranks[r]->prefixCacheMutex);
+                        auto snap = tp.ranks[r]->FindPrefixSnapshotLocked(
+                            snapTokens, curSnapLen, curSnapLen, snapImages);
+                        if (!snap || snap->cachedLen != curSnapLen) {
+                            allFound = false;
+                            break;
+                        }
+                        rankSnaps.push_back(std::move(snap));
+                    }
+                    if (allFound && rankSnaps.size() == tp.ranks.size()) {
+                        auto common = std::make_shared<PrefixSnapshot>();
+                        common->cachedLen = curSnapLen;
+                        common->tokens = std::move(snapTokens);
+                        common->state.prefixImages = std::move(snapImages);
+                        common->ranks = std::move(rankSnaps);
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            requestStates[key].lastPersistedPrefixLen = curSnapLen;
+                        }
+                        const bool promptEnd = (curSnapLen == respCtx->inputTokens) ||
+                            (curSnapLen + pageLen > respCtx->inputTokens);
+                        CapturePersistentPrefixSnapshot(respCtx, common, promptEnd);
+                    }
+                }
             }
         }
         return result;

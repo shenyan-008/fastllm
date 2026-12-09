@@ -109,6 +109,12 @@ thread_local Qwen4SpHcPipeHook *g_qwen4SpHcPipe = nullptr;
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/recurrent_prefix_cache.h"
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+#include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_v5.h"
+#include "utils/prefix_cache_logging.h"
+#include <sys/stat.h>
+#endif
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -2355,6 +2361,7 @@ namespace fastllm {
 
     Qwen4ExpModel::~Qwen4ExpModel() {
         ShutdownRuntime();
+        StopPersistentPrefixCache();
         threadTpState.reset();
         for (auto &item : decodeServingSlots) ReleaseDecodeServingSlot(item.second);
         decodeServingSlots.clear();
@@ -2467,7 +2474,10 @@ namespace fastllm {
         this->indexerCompressRatio = Qwen4DictInt(weight.dicts, "indexer_compress_ratio", 4);
 
         InitThreadTp();
-        if (threadTpRank < 0) InitExecutionMode();
+        if (threadTpRank < 0) {
+            InitExecutionMode();
+            InitPersistentPrefixCacheOnCreate();
+        }
 
         auto parseIntegerArray = [&](const std::string &key,
                                      std::vector<int> &values) {
@@ -5056,11 +5066,25 @@ namespace fastllm {
             }
             AssertInFastLLM(!cachedRows, "Qwen4 image checkpoint splits a visual item.");
             std::string cacheKey;
-            if (keyed && imageEmbeddingCache->Capacity()) {
+            if (!warming && keyed) {
                 cacheKey.assign((const char *)imageKeys->cpuData + 32 * media, 32);
                 cacheKey += std::to_string((int)visionDataType);
-                size_t count = imageEmbeddingCache->Append(cacheKey, allFeatures);
-                if (count) { featureCount += count / visionOutHiddenSize; continue; }
+                if (imageEmbeddingCache && imageEmbeddingCache->Capacity()) {
+                    size_t count = imageEmbeddingCache->Append(cacheKey, allFeatures);
+                    if (count) { featureCount += count / visionOutHiddenSize; continue; }
+                }
+                if (persistentPrefixCache && rows > 0) {
+                    const size_t expected = size_t(rows) * size_t(visionOutHiddenSize);
+                    const size_t beforeSz = allFeatures.size();
+                    const size_t loaded = LoadPersistentImageEmbedding(cacheKey, expected, allFeatures);
+                    if (loaded == expected) {
+                        if (imageEmbeddingCache && imageEmbeddingCache->Capacity()) {
+                            imageEmbeddingCache->Put(cacheKey, allFeatures.data() + beforeSz, expected);
+                        }
+                        featureCount += rows;
+                        continue;
+                    }
+                }
             }
 
 #ifdef USE_CUDA
@@ -5472,7 +5496,14 @@ namespace fastllm {
                 "Qwen4-Exp vision merger output shape is invalid.");
             const float *values =
                 reinterpret_cast<float *>(mergerOutput.cpuData);
-            if (!cacheKey.empty()) imageEmbeddingCache->Put(cacheKey, values, mergerOutput.Count(0));
+            if (!cacheKey.empty()) {
+                if (imageEmbeddingCache && imageEmbeddingCache->Capacity()) {
+                    imageEmbeddingCache->Put(cacheKey, values, mergerOutput.Count(0));
+                }
+                if (persistentPrefixCache) {
+                    SavePersistentImageEmbedding(cacheKey, values, mergerOutput.Count(0));
+                }
+            }
             allFeatures.insert(allFeatures.end(), values, values + mergerOutput.Count(0));
             featureCount += mergerOutput.dims[0];
             if (visProf) {
@@ -9243,6 +9274,13 @@ namespace fastllm {
             return true;
         }
         if (promptLength > 0 && cachedLen < promptLength) {
+            const bool persistentActive = persistentPrefixCache != nullptr ||
+                (threadTpOwner != nullptr && threadTpOwner->hasPersistentPrefixCache);
+            const int pageLen = std::max(1, GetPageLen());
+            if (persistentActive && cachedLen > state.lastPrefixSnapshotLen &&
+                (cachedLen % pageLen) == 0 && (promptLength - cachedLen) <= pageLen) {
+                return true;
+            }
             // M14-W2: Avoid synchronous 95 MiB D2H GDN copies on intermediate chunks that
             // will be immediately evicted by FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST
             // before prefill even finishes. Keep the final page boundary + prompt end.
@@ -9631,6 +9669,16 @@ namespace fastllm {
         }
 
         state.lastPrefixSnapshotLen = cachedLen;
+        if (threadTpRank < 0 && persistentPrefixCache != nullptr && !autoWarmupRunning.load() &&
+            state.responseContext != nullptr && cachedLen > state.lastPersistedPrefixLen) {
+            const int pageLen = std::max(1, GetPageLen());
+            if (pageLen > 0 && (cachedLen % pageLen) == 0) {
+                state.lastPersistedPrefixLen = cachedLen;
+                const bool promptEnd = (promptLength > 0) &&
+                    (cachedLen == promptLength || cachedLen + pageLen > promptLength);
+                CapturePersistentPrefixSnapshot(state.responseContext, snapshot, promptEnd);
+            }
+        }
     }
 
     bool Qwen4ExpModel::TryRestoreHistoryCache(
@@ -14002,6 +14050,7 @@ namespace fastllm {
             this->decodeCudaGraphStates.erase(
                 &context->pastKeyValues[0].first);
         }
+        const bool hadCacheLen = context->cacheLen > 0;
         std::shared_ptr<PrefixSnapshot> snapshot;
         if (context->cacheLen > 0) {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
@@ -14030,6 +14079,8 @@ namespace fastllm {
                 std::lock_guard<std::mutex> guard(stateMutex);
                 auto &state = requestStates[&context->pastKeyValues.front().first];
                 state.cacheOwner = &context->pastKeyValues;
+                state.responseContext = context;
+                state.lastPersistedPrefixLen = context->cacheLen;
                 state.prefixImages = context->prefixImages;
                 const RequestState &srcState = (!snapshot->ranks.empty() && snapshot->ranks[0])
                     ? snapshot->ranks[0]->state : snapshot->state;
@@ -14055,7 +14106,12 @@ namespace fastllm {
                     context->cacheLen + context->currentTokens.size();
                 context->intParams["index"] = -1;
             }
+            OnPersistentPrefixRestored(context);
             return;
+        }
+
+        if (hadCacheLen) {
+            ReleaseStalePersistentHold(context);
         }
 
         if (context->cacheLen > 0) {
@@ -14089,6 +14145,7 @@ namespace fastllm {
                 auto &state = this->requestStates[&context->pastKeyValues[0].first];
                 state = RequestState();
                 state.cacheOwner = &context->pastKeyValues;
+                state.responseContext = context;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
                 state.prefixImages = context->prefixImages;
 #ifdef USE_CUDA
@@ -14104,6 +14161,9 @@ namespace fastllm {
                     (int)context->allTokens.size() >= indexerBudget;
 #endif
             }
+        }
+        if (!hadCacheLen) {
+            NotifyPersistentPrefixCreated(context);
         }
     }
 
@@ -14165,22 +14225,25 @@ namespace fastllm {
             RemoveDecodeServingRequest(&context->pastKeyValues.front().first, completed);
             RemoveThreadTpRequest(&context->pastKeyValues[0].first, completed);
         }
-        std::lock_guard<std::mutex> guard(this->stateMutex);
-        if (!context->pastKeyValues.empty()) {
-            this->decodeCudaGraphStates.erase(
-                &context->pastKeyValues[0].first);
+        {
+            std::lock_guard<std::mutex> guard(this->stateMutex);
+            if (!context->pastKeyValues.empty()) {
+                this->decodeCudaGraphStates.erase(
+                    &context->pastKeyValues[0].first);
 #ifdef USE_CUDA
-            if (completed)
-                RecycleQsaHostMirrors(&context->pastKeyValues[0].first);
+                if (completed)
+                    RecycleQsaHostMirrors(&context->pastKeyValues[0].first);
 #endif
-            this->requestStates.erase(&context->pastKeyValues[0].first);
-            if (requestStates.empty()) peakVerifyBatch.store(0, std::memory_order_relaxed);
+                this->requestStates.erase(&context->pastKeyValues[0].first);
+                if (requestStates.empty()) peakVerifyBatch.store(0, std::memory_order_relaxed);
+            }
+            if (auto *cache = RequestAdmissionCache()) {
+                auto &owners = cache->requestOwners;
+                auto slot = std::find(owners.begin(), owners.end(), context);
+                if (slot != owners.end()) *slot = nullptr;
+            }
         }
-        if (auto *cache = RequestAdmissionCache()) {
-            auto &owners = cache->requestOwners;
-            auto slot = std::find(owners.begin(), owners.end(), context);
-            if (slot != owners.end()) *slot = nullptr;
-        }
+        NotifyPersistentPrefixRemoved(context);
     }
 
     void Qwen4ExpModel::PreCaptureServingGraphs() {
@@ -15096,6 +15159,7 @@ namespace fastllm {
 #if defined(__GLIBC__)
         if (threadTpState) malloc_trim(0);
 #endif
+        InitializePersistentPrefixCache();
         std::printf("finish.\n");
     }
 
@@ -15126,4 +15190,6 @@ namespace fastllm {
         stream.write(reinterpret_cast<const char *>(cpu.cpuData),
                      (std::streamsize)cpu.Count(0) * sizeof(float));
     }
+
+#include "qwen4_exp_persistent.inc"
 }

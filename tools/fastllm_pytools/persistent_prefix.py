@@ -64,6 +64,9 @@ STATE_ABI = {"version": 4, "target": "ordinary_kv+linear_state+speculative"}
 # pre-repair checkpoints out of the new lookup family without deleting or
 # migrating the old data in the existing directory.
 CACHE_NAMESPACE = "qwen35-ssd-request-restore-v1"
+QWEN4_CACHE_NAMESPACE = "qwen4-exp-ssd-v1"
+QWEN4_TARGET_MATH_VERSION = "qwen4-exp-target-v1"
+QWEN4_STATE_ABI = {"version": 1, "target": "qsa_kv+qsa_indexer+gdn+ple+speculative"}
 
 
 def _fields(names, scope, reason, category=None):
@@ -131,7 +134,7 @@ EXECUTION_FIELDS = {
               "prefill_fairness_ms prefix_cache_l2_bytes prefix_cache_l2_kv_bytes prefix_cache_l2_swa_bytes "
               "visible_gpus", "runtime-only",
               "v1.9.3 kernel policy, prefill scheduling and L2 cache sizing; not dense target mathematics"),
-    **_fields("base_model dspark_dp_size dspark_tp_size duo_assets duo_intent_cache engram_path "
+    **_fields("base_model deploy_fastipc dspark_dp_size dspark_tp_size duo_assets duo_intent_cache engram_path "
               "indexer_compute_dtype nomas_pe_model nomas_pe_prompts nomas_pe_url nomas_text_encoder "
               "output_dir video_gpu_memory_limit video_host_memory_limit video_parallel_mode "
               "world_weight_residency", "runtime-only",
@@ -237,6 +240,12 @@ FASTLLM_QWEN35_MTP_PROFILE FASTLLM_QWEN35_MTP_TOKEN_MAJOR_CONV FASTLLM_QWEN35_MT
 FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH FASTLLM_QWEN35_MTP_WARMUP
 FASTLLM_QWEN35_MTP_WORKER_PROFILE FASTLLM_QWEN35_SKIP_INTERMEDIATE_CHUNK_HEAD
 FASTLLM_QWEN35_THREAD_TP FASTLLM_QWEN35_TRACE_DIR
+FASTLLM_QWEN4_QSA_PAIR_SPLIT_KV FASTLLM_QWEN4_QSA_LAYER_SPLIT FASTLLM_QWEN4_RUNTIME_HEADROOM_MB
+FASTLLM_QWEN4_TP4_WARMUP FASTLLM_QWEN4_VISION_EPHEMERAL FASTLLM_QWEN4_VISION_DEVICE
+FASTLLM_QWEN4_INT8_INDEXER FASTLLM_QWEN4_FP16_INDEXER FASTLLM_QWEN4_ENABLE_MTP
+FASTLLM_QWEN4_MTP_MIN_P FASTLLM_QWEN4_ENABLE_DFLASH FASTLLM_QWEN4_NGRAM_PEER_DEVICE
+FASTLLM_QWEN4_NGRAM_PEER_RESERVE_MB FASTLLM_DFLASH_DRAFT_DEVICE FASTLLM_ENABLE_FUSED_PUSH16B_NORM
+FASTLLM_OBSERVABILITY_MODE FASTLLM_PREFIX_CACHE_DIRECT_IO
 """, "runtime-only", "Kernel/deployment policy under the explicit target math ABI")
 FIELD_SCOPES = {"execution": EXECUTION_FIELDS, "text_config": TEXT_FIELDS,
                 "model_config": MODEL_FIELDS, "vision_config": VISION_FIELDS,
@@ -919,19 +928,338 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
     return manifest
 
 
+def _qwen4_hash_cache_path(cache_dir):
+    if not cache_dir:
+        return None
+    return Path(cache_dir).expanduser().resolve() / ".model_hash_cache.json"
+
+
+def _qwen4_read_hash_cache(cache_dir, cache_key):
+    path = _qwen4_hash_cache_path(cache_dir)
+    if path is None or not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(payload, dict) and payload.get("version") == 1 and
+                payload.get("key") == cache_key and isinstance(payload.get("value"), dict)):
+            return payload["value"]
+    except Exception:
+        return None
+    return None
+
+
+def _qwen4_write_hash_cache(cache_dir, cache_key, value):
+    path = _qwen4_hash_cache_path(cache_dir)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp.%d" % os.getpid())
+        tmp.write_text(json.dumps({"version": 1, "key": cache_key, "value": value},
+                                  sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _qwen4_hash_safetensors_shard(shard_info, progress_cb=None):
+    path, before, offset, tensors = shard_info
+    ordered = sorted(tensors, key=lambda t: (t[0], t[1], t[2]))
+    buf = bytearray(_READ_BYTES)
+    view = memoryview(buf)
+    target_entries, encoder_entries, spec_entries = [], [], []
+    with path.open("rb", buffering=0) as handle:
+        _check_unchanged(path, handle, before)
+        cursor = 0
+        for start, end, name, shape, dtype in ordered:
+            abs_start = offset + start
+            if abs_start != cursor:
+                handle.seek(abs_start)
+                cursor = abs_start
+            remaining = end - start
+            digest = hashlib.sha256()
+            while remaining:
+                n = handle.readinto(view[:min(remaining, len(view))])
+                if not n:
+                    raise ValueError("Truncated safetensors shard while hashing Qwen4 identity: " + str(path))
+                digest.update(view[:n])
+                remaining -= n
+                cursor += n
+                if progress_cb:
+                    progress_cb(n)
+            entry = [name, dtype, shape, end - start, digest.hexdigest()]
+            if _is_speculative_tensor(name):
+                spec_entries.append(entry)
+            elif _is_encoder_tensor(name):
+                encoder_entries.append(entry)
+            else:
+                target_entries.append(entry)
+        _check_unchanged(path, handle, before)
+    return target_entries, encoder_entries, spec_entries
+
+
+def _qwen4_hash_weights(model_path, mmproj_path=None, *, cache_dir=None, progress=False):
+    root = Path(model_path).expanduser().resolve()
+    if root.is_file() and root.suffix.lower() == ".gguf":
+        files = [root]
+        if mmproj_path:
+            mp = Path(mmproj_path).expanduser().resolve()
+            if not mp.is_file():
+                raise ValueError("mmproj file does not exist: " + str(mp))
+            files.append(mp)
+        stat_sig = [[str(p), *_stat_identity(p.stat())] for p in files]
+        cache_key = _digest({"kind": "gguf", "files": stat_sig})
+        cached = _qwen4_read_hash_cache(cache_dir, cache_key)
+        if cached is not None:
+            return cached, None
+        target_rec = _file_record(root)
+        enc_rec = _file_record(files[1]) if len(files) > 1 else None
+        result = {
+            "kind": "gguf",
+            "target_digest": target_rec["sha256"],
+            "encoder_digest": enc_rec["sha256"] if enc_rec else "none",
+            "spec_digest": target_rec["sha256"],
+            "target_count": 1,
+            "encoder_count": 1 if enc_rec else 0,
+            "spec_count": 0,
+        }
+        return result, (cache_key, result)
+
+    plan = _model_plan(model_path)
+    layouts = plan["layouts"]
+    stat_sig = [[str(path.relative_to(root)), *_stat_identity(before)]
+                for path, before, _, _ in layouts]
+    stat_sig.sort()
+    cache_key = _digest({"kind": "safetensors", "root": str(root), "shards": stat_sig})
+    cached = _qwen4_read_hash_cache(cache_dir, cache_key)
+    if cached is not None:
+        prefix_cache_debug("[Prefix SSD] Qwen4 weight hash cache hit (%d shards)" % len(layouts))
+        return cached, None
+
+    started = time.monotonic()
+    read_bytes = [0]
+    last_report = [started]
+    lock = threading.Lock()
+    total_bytes = sum(before.st_size for _, before, _, _ in layouts)
+
+    def on_read(n):
+        if not progress:
+            return
+        with lock:
+            read_bytes[0] += n
+            now = time.monotonic()
+            if now - last_report[0] >= 5.0:
+                prefix_cache_debug("[Prefix SSD] hashing Qwen4 %s: %.2f/%.2f GiB, elapsed=%.1fs" %
+                                   (root.name, read_bytes[0] / (1 << 30), total_bytes / (1 << 30),
+                                    now - started))
+                last_report[0] = now
+
+    target_entries, encoder_entries, spec_entries = [], [], []
+    workers = min(_HASH_WORKERS, max(1, len(layouts)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="qwen4-hash") as pool:
+        futures = [pool.submit(_qwen4_hash_safetensors_shard, info, on_read if progress else None)
+                   for info in layouts]
+        for fut in futures:
+            t, e, s = fut.result()
+            target_entries.extend(t)
+            encoder_entries.extend(e)
+            spec_entries.extend(s)
+    for path, before, _, _ in layouts:
+        if _stat_identity(path.stat()) != _stat_identity(before):
+            raise ValueError("Model file changed while building persistent-cache identity")
+    target_entries.sort()
+    encoder_entries.sort()
+    spec_entries.sort()
+    result = {
+        "kind": "safetensors",
+        "target_digest": _digest(target_entries),
+        "encoder_digest": _digest(encoder_entries) if encoder_entries else "none",
+        "spec_digest": _digest(spec_entries) if spec_entries else "none",
+        "target_count": len(target_entries),
+        "encoder_count": len(encoder_entries),
+        "spec_count": len(spec_entries),
+    }
+    if progress:
+        prefix_cache_debug("[Prefix SSD] Qwen4 weight hash done: target=%d encoder=%d spec=%d elapsed=%.1fs" %
+                           (len(target_entries), len(encoder_entries), len(spec_entries),
+                            time.monotonic() - started))
+    return result, (cache_key, result)
+
+
+def _qwen4_geometry(text_config):
+    keys = (
+        "hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads",
+        "head_dim", "rms_norm_eps", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "hc_count", "hc_lowrank", "ple_layer_ids", "ple_layer", "ple_embed_dim",
+        "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_heads",
+        "ngram_head_dim", "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by",
+        "split_ngram_parts", "ple_seed", "seed", "indexer_n_heads", "indexer_heads",
+        "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio",
+        "num_experts", "num_local_experts", "num_experts_per_tok", "moe_intermediate_size",
+        "shared_expert_intermediate_size", "routed_scaling_factor", "norm_topk_prob",
+        "full_attention_interval", "layer_types", "output_gate_type", "vocab_size",
+        "tie_word_embeddings", "hidden_act",
+    )
+    geom = {}
+    for k in keys:
+        if k in text_config and text_config[k] is not None:
+            v = text_config[k]
+            if k == "rms_norm_eps" and isinstance(v, (int, float)):
+                v = _float32(v)
+            geom[k] = v
+    return geom
+
+
+def _qwen4_effective_rope(text_config, execution):
+    rope = {}
+    for src in (text_config.get("rope_scaling"), text_config.get("rope_parameters")):
+        if isinstance(src, dict):
+            rope.update(src)
+    override = execution.get("rope_scaling")
+    if override:
+        if isinstance(override, str):
+            override = {"rope_type": "yarn"} if override == "yarn" else json.loads(override)
+        if isinstance(override, dict):
+            rope.update(override)
+    return {
+        "rope_type": rope.get("rope_type", rope.get("type", "default")) or "default",
+        "rope_theta": _float32(rope.get("rope_theta", text_config.get("rope_theta", 10000000))),
+        "partial_rotary_factor": _float32(rope.get("partial_rotary_factor",
+                                                   text_config.get("partial_rotary_factor", 0.25))),
+        "mrope_section": rope.get("mrope_section", text_config.get("mrope_section", [11, 11, 10])),
+        "mrope_interleaved": bool(rope.get("mrope_interleaved", True)),
+        "factor": _float32(rope.get("factor", 1.0)),
+        "original_max_position_embeddings": rope.get("original_max_position_embeddings", 0),
+        "max_position_embeddings": text_config.get("max_position_embeddings", 0),
+        "max_context_length": execution.get("max_context_length", -1),
+    }
+
+
+def _build_qwen4_identity(model_path, execution, library_path, draft_path=None, *,
+                          progress=False, storage_format=STORAGE_FORMAT_V4, cache_dir=None):
+    if storage_format != STORAGE_FORMAT_V4:
+        raise ValueError("Persistent prefix cache supports only storage format v4")
+    execution = copy.deepcopy(_classified(execution, "execution"))
+    _classified(execution.get("env", {}), "env")
+    for key in ("lora", "custom", "ori"):
+        if execution.get(key):
+            raise ValueError("Persistent cache cannot safely identify this weight/graph override: " + key)
+    if os.environ.get("FASTLLM_CUDA_TRITON_SERVER_SCRIPT"):
+        raise ValueError("Persistent cache cannot classify a custom Triton implementation")
+
+    root = Path(model_path).expanduser().resolve()
+    config = {}
+    if root.is_dir():
+        cfg_path = root / "config.json"
+        if cfg_path.is_file():
+            config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    elif root.is_file() and (root.parent / "config.json").is_file():
+        config = json.loads((root.parent / "config.json").read_text(encoding="utf-8"))
+    text_config = config.get("text_config", config) if isinstance(config, dict) else {}
+    if not isinstance(text_config, dict):
+        text_config = {}
+    if config:
+        model_type = str(config.get("model_type") or "")
+        text_type = str(text_config.get("model_type") or "")
+        archs = config.get("architectures") or []
+        valid_types = ("qwen4_exp", "qwen4_moe", "qwen3_8_flash_next",
+                       "qwen4_exp_text", "qwen4_moe_text", "qwen3_8_flash_next_text")
+        valid_archs = ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration",
+                       "Qwen3_8FlashNextForConditionalGeneration")
+        if model_type not in valid_types and text_type not in valid_types and not any(a in valid_archs for a in archs):
+            raise ValueError("Persistent prefix Qwen4 adapter requires Qwen4/Qwen3.8-Flash-Next layout")
+
+    hashed, pending_cache = _qwen4_hash_weights(
+        model_path, execution.get("mmproj") or None, cache_dir=cache_dir, progress=progress)
+    draft_identity = _draft_identity(draft_path, execution, {
+        "spec_digest": hashed["spec_digest"], "spec_count": hashed["spec_count"]})
+    runtime = _runtime_record(library_path)
+    atype = _dtype(execution.get("atype"))
+    atype = "float16" if atype == "auto" else atype
+    if atype not in ("float16", "bfloat16", "float32"):
+        raise ValueError("Unsupported activation precision")
+    moe_atype_raw = execution.get("moe_atype")
+    moe_atype = _dtype(moe_atype_raw) if moe_atype_raw else atype
+    if moe_atype == "auto":
+        moe_atype = atype
+    dtype = _dtype(execution.get("dtype"))
+    moe_dtype_raw = execution.get("moe_dtype")
+    moe_dtype = _dtype(moe_dtype_raw) if moe_dtype_raw else "auto"
+    kv_dtype = _dtype(execution.get("kv_cache_dtype"))
+    kv_dtype = atype if kv_dtype == "auto" else kv_dtype
+    if kv_dtype not in ("float16", "fp8_e4m3", "bfloat16"):
+        raise ValueError("Persistent cache supported encodings are float16, bfloat16 and fp8_e4m3")
+
+    geometry = _qwen4_geometry(text_config)
+    rope = _qwen4_effective_rope(text_config, execution)
+    target = {
+        "model_family": "qwen4_exp",
+        "weights_digest": hashed["target_digest"],
+        "weights_kind": hashed["kind"],
+        "config": geometry,
+        "dtype": dtype,
+        "moe_dtype": moe_dtype,
+        "dtype_config": execution.get("dtype_config") or "",
+        "activation_precision": atype,
+        "moe_activation_precision": moe_atype,
+        "rope": rope,
+        "math_version": QWEN4_TARGET_MATH_VERSION,
+    }
+    vision = config.get("vision_config") or {}
+    try:
+        from .qwen35_multimodal_native import get_qwen35_multimodal_config
+    except ImportError:
+        from qwen35_multimodal_native import get_qwen35_multimodal_config
+    proc_root = str(root if root.is_dir() else root.parent)
+    processor = get_qwen35_multimodal_config(proc_root, config) if config else {}
+    vision_defaults = {"depth": 0, "hidden_size": 0, "num_heads": 0, "intermediate_size": 0,
+                       "patch_size": 16, "temporal_patch_size": 2, "spatial_merge_size": 2,
+                       "out_hidden_size": geometry.get("hidden_size", 0), "num_position_embeddings": 0,
+                       "deepstack_visual_indexes": []}
+    encoder = {
+        "weights_digest": hashed["encoder_digest"],
+        "config": {key: vision.get(key, value) for key, value in vision_defaults.items()},
+        "processor": processor,
+        "math_version": "qwen4-vision-v1",
+        "activation_precision": atype,
+    }
+    manifest = {
+        "scope_version": SCOPE_VERSION,
+        "format_version": STORAGE_FORMAT_V4,
+        "cache_namespace": QWEN4_CACHE_NAMESPACE,
+        "target": target,
+        "encoder": encoder,
+        "draft": None if draft_identity == "none" else {"identity": draft_identity},
+        "execution": {"runtime": runtime,
+                      "options": {key: value for key, value in execution.items() if key != "api_key"}},
+        "encoding": {"kv_dtype": kv_dtype,
+                     "container_version": STORAGE_FORMAT_V4},
+        "state_abi": copy.deepcopy(QWEN4_STATE_ABI),
+    }
+    manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
+    manifest["storage_format_version"] = STORAGE_FORMAT_V4
+    manifest["target_identity"] = _digest(target)
+    manifest["encoder_identity"] = _digest({"encoder": encoder, "cache_namespace": QWEN4_CACHE_NAMESPACE})
+    manifest["draft_identity"] = draft_identity
+    return manifest, pending_cache
+
+
 def identity_keys(manifest):
+    namespace = manifest.get("cache_namespace", CACHE_NAMESPACE)
     semantic = {
         "target": manifest["target"],
         "state_abi": manifest["state_abi"],
-        "cache_namespace": CACHE_NAMESPACE,
+        "cache_namespace": namespace,
     }
     family_identity = _digest(semantic)
     # The native Qwen3.5 adapter derives its concrete target-store identity
     # from the semantic family and the persisted KV dtype. Keep the exported
     # identity identical so diagnostics and native catalog lookups describe the
     # same namespace; conversion provenance remains a checkpoint-level field.
+    tag = ":qwen4-state-v1:" if namespace == QWEN4_CACHE_NAMESPACE else ":target-state-v4:"
     identity = hashlib.sha256(
-        (family_identity + ":target-state-v4:" +
+        (family_identity + tag +
          manifest["encoding"]["kv_dtype"]).encode("utf-8")
     ).hexdigest()
     return {"identity": identity, "family_identity": family_identity,
@@ -1045,6 +1373,16 @@ def _negotiate_storage(args, native_library):
     return version, capabilities
 
 
+def _normalize_model_family(is_qwen35_or_family):
+    if is_qwen35_or_family is True:
+        return "qwen3_5"
+    if not is_qwen35_or_family:
+        return None
+    if is_qwen35_or_family in ("qwen3_5", "qwen4_exp"):
+        return is_qwen35_or_family
+    return None
+
+
 def configure_persistent_prefix(args, is_qwen35_model, library_path, native_library=None):
     """Validate and export startup settings; use the context manager in loaders."""
     for name in _DERIVED_ENV:
@@ -1062,14 +1400,16 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         # merely because the parser supplied its default directory.
         os.environ.pop("FASTLLM_PREFIX_CACHE_DIR", None)
         return None
-    if not is_qwen35_model:
-        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 target weights")
+    model_family = _normalize_model_family(is_qwen35_model)
+    if model_family is None:
+        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 or Qwen4 target weights")
     if "FASTLLM_PREFIX_CACHE_FILE_BYTES" in os.environ:
         raise ValueError("FASTLLM_PREFIX_CACHE_FILE_BYTES is removed: v4 has no container file limit")
     storage_format, capabilities = _negotiate_storage(args, native_library)
     # Reject programmatic callers that bypass the CLI with removed v3 fields.
     execution = _execution_record(args)
-    for name in ("lora", "custom", "ori", "mmproj"):
+    rejected_overrides = ("lora", "custom", "ori") if model_family == "qwen4_exp" else ("lora", "custom", "ori", "mmproj")
+    for name in rejected_overrides:
         if getattr(args, name, None):
             raise ValueError("Persistent cache cannot safely identify this weight/graph override: " + name)
     disk_gb = getattr(args, "prefix_cache_disk_gb", None)
@@ -1113,8 +1453,15 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     prefix_cache_info("[Prefix SSD] Checking model files for prefix-cache compatibility...")
     prefix_cache_debug("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
                        storage_format)
-    manifest = build_identity(args.path, execution, library_path, draft_path,
-                              progress=prefix_cache_log_level() == "debug", storage_format=storage_format)
+    pending_hash_cache = None
+    if model_family == "qwen4_exp":
+        manifest, pending_hash_cache = _build_qwen4_identity(
+            args.path, execution, library_path, draft_path,
+            progress=prefix_cache_log_level() == "debug", storage_format=storage_format,
+            cache_dir=root)
+    else:
+        manifest = build_identity(args.path, execution, library_path, draft_path,
+                                  progress=prefix_cache_log_level() == "debug", storage_format=storage_format)
     keys = identity_keys(manifest)
     if not _native_manifest_function(native_library)(_canonical(manifest)):
         raise RuntimeError("Native persistent-cache manifest initialization failed")
@@ -1125,6 +1472,8 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
             raise RuntimeError(
                 "Native persistent-cache storage configuration rejected: " +
                 (_storage_config_error(native_library) or "unknown"))
+    if pending_hash_cache is not None:
+        _qwen4_write_hash_cache(root, pending_hash_cache[0], pending_hash_cache[1])
     exported = {"FASTLLM_PREFIX_CACHE_" + name.upper(): value for name, value in keys.items()}
     exported.update({"FASTLLM_PREFIX_CACHE_DIR": str(root),
                      "FASTLLM_PREFIX_CACHE_DISK_BYTES": str(disk_bytes),

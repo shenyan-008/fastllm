@@ -4262,6 +4262,9 @@ namespace fastllm {
                             }
                         }
                         auto restartPrefill = [&](ResponseContext *ctx) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                            model->ResetPersistentPrefixRestore(ctx);
+#endif
                             if (ctx->replayingKV) {
                                 model->ReleaseKVForReplay(ctx);
                             } else {
@@ -4358,6 +4361,7 @@ namespace fastllm {
                         std::set<int> plannedPrefills;
                         std::map<int, int> plannedTokens;
                         bool deferPrefill = false;
+                        bool hasPendingPersistentRestore = false;
                         if (batchPrefill) {
                             inference_trace::DetailRegion previewRegion("prefill_preview");
                             int pendingRequests = 0;
@@ -4396,6 +4400,15 @@ namespace fastllm {
                                     const int group = model->GetPrefillBatchGroup(ctx);
                                     if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
                                         ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                    if (!ctx->prefillOffset && !model->kvMemConfig.enabled) {
+                                        model->PreparePersistentPrefixCache(ctx);
+                                        if (model->PersistentPrefixRestorePending(ctx)) {
+                                            hasPendingPersistentRestore = true;
+                                            continue;
+                                        }
+                                    }
+#endif
                                     if (!model->CanAdmitResponseContext(ctx)) continue;
                                     if (candidates >= requestLimit) { batchFull = capacityLimited = true; break; }
                                     if (!ctx->prefillOffset && newCandidates >= slots) {
@@ -4488,6 +4501,15 @@ namespace fastllm {
                                     auto *ctx = order.context;
                                     if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
                                         ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                    if (!ctx->prefillOffset && !model->kvMemConfig.enabled) {
+                                        model->PreparePersistentPrefixCache(ctx);
+                                        if (model->PersistentPrefixRestorePending(ctx)) {
+                                            hasPendingPersistentRestore = true;
+                                            continue;
+                                        }
+                                    }
+#endif
                                     if (!ctx->prefillOffset && (admitted >= slots || !model->CanAdmitResponseContext(ctx))) continue;
                                     if (!ctx->prefillOffset && (modelPageAdmission || model->DeferHistoryCacheRestore()) &&
                                         !restoreSelectedPrefix(ctx)) continue;
@@ -4590,6 +4612,16 @@ namespace fastllm {
                                     it.second->error = ResponseContextErrorPromptTooLong;
                                     continue;
                                 }
+
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                if (isPrompt && !batchPrefill && !it.second->prefillOffset && !model->kvMemConfig.enabled) {
+                                    model->PreparePersistentPrefixCache(it.second);
+                                    if (model->PersistentPrefixRestorePending(it.second)) {
+                                        hasPendingPersistentRestore = true;
+                                        continue;
+                                    }
+                                }
+#endif
 
                                 // The reserve is an admission-control heuristic.  It must not
                                 // reject the only pending request forever when the configured
@@ -5043,10 +5075,11 @@ namespace fastllm {
                             postRegion.Stop();
                             if (trace) trace->Mark("postprocess_ms");
                         } else {
-                            if (requestStorageBlocked) {
+                            if (requestStorageBlocked || hasPendingPersistentRestore) {
                                 // A retained slot may be released by an output
-                                // consumer or another owner. Retry without
-                                // terminating an unrelated active request.
+                                // consumer or another owner, or an async SSD
+                                // prefix restore may still be in flight. Retry
+                                // without terminating an unrelated active request.
                                 model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                                 continue;
                             }
@@ -5094,7 +5127,7 @@ namespace fastllm {
                             diagnosticSelect.Finish();
                             RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
                                 "scheduler_condition_wait", "model.dictCV");
-                            if (!waitingPD.empty() || pendingReceivers) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
+                            if (!waitingPD.empty() || pendingReceivers || hasPendingPersistentRestore) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                             else model->dictCV.wait(dictLocker);
                         }
                     }
