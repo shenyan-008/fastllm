@@ -6123,7 +6123,12 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         (input.dataType != FLOAT32 && input.dataType != FLOAT16) || !DenseOn(input, devices) || FastllmCudaGraphIsCapturing()) return false;
     const int rows = input.dims[0], width = input.dims[1];
-    if (gateUp.dataType == FP8_E4M3_BLOCK_128 || down.dataType == FP8_E4M3_BLOCK_128) {
+    const bool canDirectFp8GateUp = (gateUp.dataType == FP8_E4M3_BLOCK_128 &&
+        FastllmCudaRuntimeArch() == 75 && rows >= 64 && (width % 128) == 0 &&
+        router.dataType == FLOAT16 && gate.dataType == FLOAT16 &&
+        router.dims.size() == 2 && gateUp.dims.size() == 2 && DenseOn(gateUp, devices) &&
+        (((router.dims[0] + gateUp.dims[0] + 1 + 7) & ~7) <= 1024));
+    if ((gateUp.dataType == FP8_E4M3_BLOCK_128 && !canDirectFp8GateUp) || down.dataType == FP8_E4M3_BLOCK_128) {
         struct SeDeqEntry {
             const void *src = nullptr;
             int rows = 0, cols = 0;
@@ -6193,7 +6198,7 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                 static_cast<const uint8_t *>(w.cudaData), view.cudaData, w.dims[0], w.dims[1]);
             return true;
         };
-        if (gateUp.dataType == FP8_E4M3_BLOCK_128) {
+        if (gateUp.dataType == FP8_E4M3_BLOCK_128 && !canDirectFp8GateUp) {
             if (!borrowOrDeq(gateUp, false, gateUpScr)) return false;
             guPtr = &gateUpScr;
         }
@@ -6205,7 +6210,8 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                                       fusedIndex, fusedScore, fusedTopK, normTopkProb, routeScale, fusedRoutedOut);
     }
     for (const Data *w : {&router, &gateUp, &down, &gate}) {
-        if (w->dataType != FLOAT16 || w->dims.size() != 2 || !DenseOn(*w, devices)) return false;
+        const bool okType = (w->dataType == FLOAT16) || (w == &gateUp && canDirectFp8GateUp);
+        if (!okType || w->dims.size() != 2 || !DenseOn(*w, devices)) return false;
     }
     const int inner = down.dims[1], experts = router.dims[0];
     if (width % 2 || inner > INT_MAX/2 || down.dims[0] != width ||
@@ -6319,7 +6325,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                     const size_t gateUpBytes = size_t(2 * inner) * width * sizeof(half);
                     const size_t gateBytes = size_t(width) * sizeof(half);
                     cudaMemcpyAsync(packedW, router.cudaData, routerBytes, cudaMemcpyDeviceToDevice, st);
-                    cudaMemcpyAsync(packedW + size_t(experts) * width, gateUp.cudaData, gateUpBytes, cudaMemcpyDeviceToDevice, st);
+                    if (gateUp.dataType == FP8_E4M3_BLOCK_128) {
+                        FastllmCudaFP8E4M3Block128ToHalfScaled(
+                            static_cast<const uint8_t *>(gateUp.cudaData),
+                            packedW + size_t(experts) * width, 2 * inner, width);
+                    } else {
+                        cudaMemcpyAsync(packedW + size_t(experts) * width, gateUp.cudaData, gateUpBytes, cudaMemcpyDeviceToDevice, st);
+                    }
                     cudaMemcpyAsync(packedW + size_t(experts + 2 * inner) * width, gate.cudaData, gateBytes, cudaMemcpyDeviceToDevice, st);
                     entry.kRouter = router.cudaData;
                     entry.kGateUp = gateUp.cudaData;
@@ -6400,7 +6412,16 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
             FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
         }
         project(gate, activation, scalar);
-        project(gateUp, activation, projected);
+        if (gateUp.dataType == FP8_E4M3_BLOCK_128) {
+            Data gateUpFallback;
+            AssertInFastLLM(PrepareOutput(gateUpFallback, FLOAT16, gateUp.dims, devices.front()),
+                            "Qwen shared expert fallback gateUp allocation failed.");
+            FastllmCudaFP8E4M3Block128ToHalfScaled(
+                static_cast<const uint8_t *>(gateUp.cudaData), gateUpFallback.cudaData, gateUp.dims[0], gateUp.dims[1]);
+            project(gateUpFallback, activation, projected);
+        } else {
+            project(gateUp, activation, projected);
+        }
         SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
             (half *)projected.cudaData, (half *)hidden.cudaData, inner);
         Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
