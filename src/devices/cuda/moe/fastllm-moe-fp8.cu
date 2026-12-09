@@ -9210,7 +9210,8 @@ __global__ __launch_bounds__(512, 1) void Sm75W8A16DownDirectHalf2Atomic128Kerne
 #pragma unroll
                         for (int wm = 0; wm < 2; ++wm) {
                             const int row = wm * 16 + rA;
-                            const int cChunk = ks * 4 + ((kh * 2 + cABit) ^ (row & 3));
+                            const int cRaw = ks * 4 + kh * 2 + cABit;
+                            const int cChunk = (cRaw & 8) | ((cRaw & 7) ^ (row & 7));
                             const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[row][cChunk * 8]));
                             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                                          : "=r"(aF[wm][0]), "=r"(aF[wm][1]), "=r"(aF[wm][2]), "=r"(aF[wm][3])

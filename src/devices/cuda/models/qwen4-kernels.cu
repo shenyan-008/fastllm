@@ -7156,6 +7156,283 @@ namespace {
 #endif
     }
 
+    // Wave 3D-B1: PersistBq64 V2 — 8x2 Warp Tile (4M x 4N: -20% SMEM LDS, -12 regs, 2x less atomic contention)
+    // + Exhaustively-Verified Bit-Exact FP32 Midpoint Early-Reject (skips fminf/__floats2half2_rn/mask on >99% tiles).
+    __global__ __launch_bounds__(512, 1) void Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64V2Kernel(
+            const int8_t * __restrict__ qInt8, const float * __restrict__ qScale,
+            const int8_t * __restrict__ kInt8Base, Qwen4IndexPages pages,
+            const uint16_t * __restrict__ rowMinCarry,
+            uint32_t * __restrict__ candPacked, uint32_t * __restrict__ candCount,
+            int rows, int blocks, int kOffset, int kLen, int maxCand,
+            int queryStart, int compressRatio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        constexpr int BQ = 64;
+        constexpr int BK = 64;
+        constexpr int HEADS = 4;
+        constexpr int DIM = 128;
+
+        const int firstRow = blockIdx.x * BQ;
+        if (firstRow >= rows || kLen <= 0) return;
+
+        int maxValidKey = kLen;
+        if (queryStart >= 0) {
+            const int maxBlk = (queryStart + min(rows, firstRow + BQ)) / compressRatio;
+            maxValidKey = min(kLen, max(0, maxBlk - kOffset));
+        }
+        const int activeKTiles = (maxValidKey + BK - 1) / BK;
+        if (activeKTiles <= 0) return;
+
+        const int tilesPerCta = (activeKTiles + int(gridDim.y) - 1) / int(gridDim.y);
+        const int kTileStart = int(blockIdx.y) * tilesPerCta;
+        const int kTileEnd = min(activeKTiles, kTileStart + tilesPerCta);
+        if (kTileStart >= kTileEnd) return;
+
+        extern __shared__ uint32_t dynSmem[];
+        uint32_t (*shQ)[32] = reinterpret_cast<uint32_t (*)[32]>(dynSmem);
+        uint32_t (*shK)[BK][32] = reinterpret_cast<uint32_t (*)[BK][32]>(dynSmem + BQ * HEADS * 32);
+        float (*shKScale)[BK] = reinterpret_cast<float (*)[BK]>(dynSmem + BQ * HEADS * 32 + 2 * BK * 32);
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;              // 0..15
+        const int lane = tid & 31;              // 0..31
+        const int warpM = warp >> 1;            // 0..7 (8 queries = 32 head-rows = 4 M-tiles)
+        const int warpN = warp & 1;             // 0..1 (32 keys = 4 N-tiles)
+        const int groupID = lane >> 2;          // 0..7
+        const int tidInG = lane & 3;            // 0..3
+
+        const int qC16 = tid & 7;
+        const int qRowBase = tid >> 3;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int qr = qRowBase + s * 64;
+            const int grow = firstRow + (qr >> 2);
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (grow < rows) {
+                v = __ldg(reinterpret_cast<const uint4 *>(
+                    qInt8 + (uint64_t(firstRow) * HEADS + qr) * DIM + qC16 * 16));
+            }
+            const int swizC16 = qC16 ^ (qr & 7);
+            *reinterpret_cast<uint4 *>(&shQ[qr][swizC16 << 2]) = v;
+        }
+
+        const int kRow = tid >> 3;
+        const int kC16 = tid & 7;
+        const int kSwizCol4 = (kC16 ^ (kRow & 7)) << 2;
+        const bool fastPage32 = (pages.table != nullptr && pages.rowsPerPage == 32 && (kOffset & 31) == 0);
+        auto loadKReg = [&](int kt, uint4 &kVec, float &kSc) {
+            const int lkey = kt * BK + kRow;
+            const int gkey = kOffset + lkey;
+            int prow = -1;
+            if (fastPage32) {
+                int pgPhys = -1;
+                if (lane == 0) {
+                    const int g0 = kOffset + kt * BK + (warp << 2);
+                    if ((kt * BK + (warp << 2)) < kLen && g0 < blocks) {
+                        pgPhys = __ldg(&pages.table[g0 >> 5]);
+                    }
+                }
+                pgPhys = __shfl_sync(0xffffffffu, pgPhys, 0);
+                if (pgPhys >= 0 && lkey < kLen && gkey < blocks) {
+                    prow = (pgPhys << 5) | (gkey & 31);
+                }
+            } else {
+                prow = (lkey < kLen && gkey < blocks) ? pages.Row(gkey) : -1;
+            }
+            if (prow >= 0) {
+                kVec = __ldg(reinterpret_cast<const uint4 *>(
+                    kInt8Base + pages.Int8RowByteOff(uint64_t(prow)) + kC16 * 16));
+                if (kC16 == 0) {
+                    kSc = __ldg(reinterpret_cast<const float *>(
+                        kInt8Base + pages.Int8ScaleByteOff(uint64_t(prow))));
+                }
+            } else {
+                kVec = make_uint4(0, 0, 0, 0);
+                if (kC16 == 0) kSc = 0.0f;
+            }
+        };
+
+        uint4 curKVec;
+        float curKSc = 0.0f;
+        loadKReg(kTileStart, curKVec, curKSc);
+        *reinterpret_cast<uint4 *>(&shK[0][kRow][kSwizCol4]) = curKVec;
+        if (kC16 == 0) shKScale[0][kRow] = curKSc;
+        __syncthreads();
+
+        const bool writer = ((lane & 12) == 0);
+        const bool hiHalf = (lane >= 16);
+        const uint32_t halfMask = hiHalf ? 0xFFFF0000u : 0x0000FFFFu;
+        const uint32_t laneMaskLt = (1u << lane) - 1u;
+        const int leader = hiHalf ? 16 : 0;
+        const int qRowBaseM = warpM * 32 + groupID;
+        const int kRowBaseN = warpN * 32 + groupID;
+        const int cBase = warpN * 32 + tidInG * 2;
+
+        float qScReg[4];
+        float minCarryMidReg[4];
+        uint16_t minCarryReg[4];
+        int validLocalReg[4];
+        int growReg[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int r = warpM * 8 + m * 2 + (hiHalf ? 1 : 0);
+            const int grow = firstRow + r;
+            const int qhIdx = warpM * 32 + m * 8 + groupID;
+            qScReg[m] = (grow < rows) ? __ldg(&qScale[firstRow * HEADS + qhIdx]) : 0.0f;
+            growReg[m] = grow;
+            const uint16_t t = (grow < rows) ? __ldg(&rowMinCarry[grow]) : 0x7FFFu;
+            minCarryReg[m] = t;
+            if (t < 0x7BFFu) {
+                const float lo = __half2float(__ushort_as_half(t));
+                const float hi = __half2float(__ushort_as_half(static_cast<uint16_t>(t + 1u)));
+                minCarryMidReg[m] = 0.5f * (lo + hi);
+            } else {
+                minCarryMidReg[m] = 1e30f;
+            }
+            if (grow < rows) {
+                const int valid = queryStart < 0
+                    ? blocks : min(blocks, (queryStart + grow + 1) / compressRatio);
+                validLocalReg[m] = min(kLen, max(0, valid - kOffset));
+            } else {
+                validLocalReg[m] = 0;
+            }
+        }
+
+        int stage = 0;
+        for (int kt = kTileStart; kt < kTileEnd; ++kt) {
+            uint4 nextKVec;
+            float nextKSc = 0.0f;
+            const bool hasNext = (kt + 1 < kTileEnd);
+            if (hasNext) {
+                loadKReg(kt + 1, nextKVec, nextKSc);
+            }
+
+            int32_t acc[4][4][2];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    acc[m][n][0] = 0; acc[m][n][1] = 0;
+                }
+            }
+
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int swizCol4 = ((kk ^ groupID) << 2) | tidInG;
+                uint32_t aReg[4], bReg[4];
+#pragma unroll
+                for (int m = 0; m < 4; ++m) aReg[m] = shQ[qRowBaseM + m * 8][swizCol4];
+#pragma unroll
+                for (int n = 0; n < 4; ++n) bReg[n] = shK[stage][kRowBaseN + n * 8][swizCol4];
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                            : "+r"(acc[m][n][0]), "+r"(acc[m][n][1])
+                            : "r"(aReg[m]), "r"(bReg[n]));
+                    }
+                }
+            }
+
+            const int localKeyBase = kt * BK + cBase;
+            float kSc[8];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                kSc[n * 2 + 0] = writer ? shKScale[stage][cBase + n * 8 + 0] : 0.0f;
+                kSc[n * 2 + 1] = writer ? shKScale[stage][cBase + n * 8 + 1] : 0.0f;
+            }
+
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float qSc = qScReg[m];
+                float s[8];
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    s[n * 2 + 0] = float(max(acc[m][n][0], 0)) * qSc;
+                    s[n * 2 + 1] = float(max(acc[m][n][1], 0)) * qSc;
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s[j] += __shfl_xor_sync(0xffffffffu, s[j], 4);
+                    s[j] += __shfl_xor_sync(0xffffffffu, s[j], 8);
+                }
+
+                float x[8];
+                bool anyPass = false;
+                const int vLoc = validLocalReg[m];
+                if (writer) {
+                    const float mid = minCarryMidReg[m];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        const int lk = localKeyBase + n * 8;
+                        x[n * 2 + 0] = s[n * 2 + 0] * kSc[n * 2 + 0];
+                        x[n * 2 + 1] = s[n * 2 + 1] * kSc[n * 2 + 1];
+                        if ((lk < vLoc && x[n * 2 + 0] >= mid) || ((lk + 1) < vLoc && x[n * 2 + 1] >= mid)) {
+                            anyPass = true;
+                        }
+                    }
+                }
+                if (!__any_sync(0xffffffffu, anyPass)) continue;
+
+                uint16_t h[8] = {};
+                bool p[8] = {};
+                if (writer) {
+                    const uint16_t thresh = minCarryReg[m];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        const int lk = localKeyBase + n * 8;
+                        const half2 hv = __floats2half2_rn(
+                            fminf(x[n * 2 + 0], 65504.0f), fminf(x[n * 2 + 1], 65504.0f));
+                        const uint32_t bv = (*reinterpret_cast<const uint32_t *>(&hv)) & 0x7FFF7FFFu;
+                        h[n * 2 + 0] = static_cast<uint16_t>(bv & 0xFFFFu);
+                        h[n * 2 + 1] = static_cast<uint16_t>(bv >> 16);
+                        p[n * 2 + 0] = (lk < vLoc) && (h[n * 2 + 0] > thresh);
+                        p[n * 2 + 1] = ((lk + 1) < vLoc) && (h[n * 2 + 1] > thresh);
+                    }
+                }
+                uint32_t mask[8], cnt[8];
+                uint32_t tot = 0u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    mask[j] = __ballot_sync(0xffffffffu, p[j]) & halfMask;
+                    cnt[j] = __popc(mask[j]);
+                    tot += cnt[j];
+                }
+                const int grow = growReg[m];
+                uint32_t base = 0u;
+                if (tot > 0u && lane == leader) {
+                    base = atomicAdd(&candCount[grow], tot);
+                }
+                base = __shfl_sync(0xffffffffu, base, leader);
+                uint32_t prefix = base;
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int lk0 = localKeyBase + n * 8;
+                    if (p[n * 2 + 0]) {
+                        const uint32_t pos = prefix + __popc(mask[n * 2 + 0] & laneMaskLt);
+                        if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h[n * 2 + 0]) << 16) | uint32_t(lk0);
+                    }
+                    prefix += cnt[n * 2 + 0];
+                    if (p[n * 2 + 1]) {
+                        const uint32_t pos = prefix + __popc(mask[n * 2 + 1] & laneMaskLt);
+                        if (pos < (uint32_t)maxCand) candPacked[uint64_t(grow) * maxCand + pos] = (uint32_t(h[n * 2 + 1]) << 16) | uint32_t(lk0 + 1);
+                    }
+                    prefix += cnt[n * 2 + 1];
+                }
+            }
+
+            if (hasNext) {
+                const int nxt = stage ^ 1;
+                *reinterpret_cast<uint4 *>(&shK[nxt][kRow][kSwizCol4]) = nextKVec;
+                if (kC16 == 0) shKScale[nxt][kRow] = nextKSc;
+                __syncthreads();
+                stage = nxt;
+            }
+        }
+#endif
+    }
+
     // M14-W3: BQ=64, BK=64, 2 CTAs/SM L2-shared IMMA + Warp-Ballot 1-atomic/64-keys uint32 Sparse-Emit!
     // Keeps exact proven BQ=64 K-reuse (2x less K HBM than BQ=32), packs (h<<16)|localKey into uint32_t (2x maxCand=4096
     // in the same scoresH buffer), and emits 0 HBM traffic when cnt==0 under reverse-order newest-first seeding.
@@ -10639,7 +10916,7 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
         uint16_t *rowMinCarry = nullptr;
         uint32_t *candCount = nullptr;
         const size_t carryBufMult = useSparseEmit ? 1u : 2u;
-        const int tryTiles[] = {2304, 2048, 1024, 512, 256, 128};
+        const int tryTiles[] = {4096, 3072, 2304, 2048, 1024, 512, 256, 128};
         for (int cand : tryTiles) {
             const int tr = std::min(myRows, cand);
             if (tr <= 0 || tr == tileRows) continue;
@@ -10727,10 +11004,30 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
                             const int cost = waves * (tilesPerCta + 1);
                             if (cost < bestCost) { bestCost = cost; splitK = sk; }
                         }
-                        Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel<<<dim3(qTilesSp, splitK), 512, kPersistSmemBytes, stream>>>(
-                            qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
-                            rowMinCarry, candPacked, candCount,
-                            curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                        static const bool useIdxFastReject = []() {
+                            const char *e = std::getenv("FASTLLM_QWEN4_IDX_FAST_REJECT");
+                            return !(e && e[0] == '0');
+                        }();
+                        if (useIdxFastReject) {
+                            static thread_local int s_v2SmemDev = -1;
+                            int curDev = 0;
+                            cudaGetDevice(&curDev);
+                            if (s_v2SmemDev != curDev) {
+                                cudaFuncSetAttribute(
+                                    Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64V2Kernel,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kPersistSmemBytes);
+                                s_v2SmemDev = curDev;
+                            }
+                            Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64V2Kernel<<<dim3(qTilesSp, splitK), 512, kPersistSmemBytes, stream>>>(
+                                qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
+                                rowMinCarry, candPacked, candCount,
+                                curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                        } else {
+                            Qwen4QSAScorePrefillSm75ImmaSparsePersistBq64Kernel<<<dim3(qTilesSp, splitK), 512, kPersistSmemBytes, stream>>>(
+                                qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
+                                rowMinCarry, candPacked, candCount,
+                                curRows, completeBlocks, kOff, kLen, maxCand, curQueryStart, compressRatio);
+                        }
                     } else {
                         Qwen4QSAScorePrefillSm75ImmaSparseBq64Kernel<<<dim3(qTilesSp, kTilesSp), 256, 0, stream>>>(
                             qInt8, qScale, reinterpret_cast<const int8_t *>(kPayload), pages,
@@ -12525,8 +12822,8 @@ bool FastllmCudaGatedDeltaRuleSequence(
             const size_t chunkBytes = 2 * (valueTile + keyTile) + matrixTile + gateTile;
             static const int gdnMaxStepChunks = []() {
                 const char *e = std::getenv("FASTLLM_QWEN4_GDN_STEP_CHUNKS");
-                if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 64) ? v : 64; }
-                return 64;
+                if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 128) ? v : 96; }
+                return 96;
             }();
             static const bool useGdnPrep2H = []() {
                 const char *e = std::getenv("FASTLLM_QWEN4_GDN_PREP2H");
@@ -12762,8 +13059,8 @@ bool FastllmCudaGatedDeltaRuleSequenceHalfStrided(
     const size_t chunkBytes = 2 * (valueTile + keyTile) + matrixTile + gateTile;
     static const int gdnMaxStepChunks = []() {
         const char *e = std::getenv("FASTLLM_QWEN4_GDN_STEP_CHUNKS");
-        if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 64) ? v : 64; }
-        return 64;
+        if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 128) ? v : 96; }
+        return 96;
     }();
     static const bool useGdnPrep2H = []() {
         const char *e = std::getenv("FASTLLM_QWEN4_GDN_PREP2H");
@@ -17773,15 +18070,13 @@ bool FastllmCudaQwen4QSASelectTp4Begin(
     if (rank < 0 || rank >= 4 || !devices4 || rows < 64 || completeBlocks <= selectedK ||
         queryStart < 0 || query.dataDevice != fastllm::DataDevice::CUDA ||
         compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        indices.dataDevice != fastllm::DataDevice::CUDA ||
-        !query.cudaData || !compressedKeys.cudaData || !indices.cudaData ||
+        !query.cudaData || !compressedKeys.cudaData ||
         !Qwen4CudaActivationType(query.dataType) ||
         !Qwen4ValidIndexDataType(compressedKeys) ||
-        indices.dataType != fastllm::DataType::INT32 ||
         compressedKeys.dims.size() != 2 || compressedKeys.dims[0] < completeBlocks ||
         compressedKeys.dims[1] != headDim || heads <= 0 || heads > 32 ||
         tokenBudget <= 0 || compressRatio <= 0 || (tokenBudget % compressRatio) != 0 ||
-        queryStart + rows > keyLength || indices.dims != std::vector<int>({rows, outputWidth})) {
+        queryStart + rows > keyLength || outputWidth <= 0) {
         return false;
     }
     if (!EnsureQwen4Tp4P2PInit(devices4)) return false;

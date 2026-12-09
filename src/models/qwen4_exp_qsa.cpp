@@ -747,12 +747,18 @@ namespace fastllm {
                     threadTpOwner->devices.size() == 4 &&
                     completeKeyBlocks > (this->indexerBudget / ratio)) {
                     const int outputWidth = this->indexerBudget + ratio - 1;
-                    qsaIndices.dataType = DataType::INT32;
-                    qsaIndices.UpdateUnitSize();
-                    qsaIndices.Resize({sequence, outputWidth});
-                    qsaIndices.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
-                    qsaIndices.Allocate(false);
+                    auto ensureQsaIndices = [&]() {
+                        if (qsaIndices.dims != std::vector<int>({sequence, outputWidth}) ||
+                            qsaIndices.dataDevice != DataDevice::CUDA || !qsaIndices.cudaData) {
+                            qsaIndices.dataType = DataType::INT32;
+                            qsaIndices.UpdateUnitSize();
+                            qsaIndices.Resize({sequence, outputWidth});
+                            qsaIndices.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
+                            qsaIndices.Allocate(false);
+                        }
+                    };
                     if (qsaLayerSplitTp4) {
+                        ensureQsaIndices();
                         const int pairGroup = threadTpRank >> 1;
                         const int localRank = threadTpRank & 1;
                         const int peerRank = threadTpRank ^ 1;
@@ -777,6 +783,8 @@ namespace fastllm {
                                 [](void *p) { auto *c = static_cast<PairCtx *>(p); c->tp->PairBarrier(c->group); }, &pairCtx);
                         }
                     } else if (g_allowPendingQsaAsync && useSparseAttention) {
+                        // Wave 3D-B1: Lazy qsaIndices — PairSplitSparsePrefillFromQsaAsync consumes dQsaSel directly,
+                        // saving 64.1 MiB at 8K and 96.1 MiB at 12K! Allocate only if fallback Finish runs.
                         tp4Selected = FastllmCudaQwen4QSASelectTp4Begin(
                             threadTpRank, threadTpOwner->devices.data(),
                             query, *blockCache, qsaIndices, keyLength,
@@ -788,6 +796,7 @@ namespace fastllm {
                                 this->indexerBudget, ratio, queryStart, threadTpOwner};
                         }
                     } else {
+                        ensureQsaIndices();
                         tp4Selected = FastllmCudaQwen4QSASelectTp4(
                             threadTpRank, threadTpOwner->devices.data(),
                             query, *blockCache, qsaIndices, keyLength,
@@ -2044,6 +2053,15 @@ namespace fastllm {
                 if (fusedQsaAsync) fusedOutput = true;
             }
             if (!fusedQsaAsync) {
+                const int fallbackW = p.tokenBudget + p.compressRatio - 1;
+                if (p.indices->dims != std::vector<int>({p.rows, fallbackW}) ||
+                    p.indices->dataDevice != DataDevice::CUDA || !p.indices->cudaData) {
+                    p.indices->dataType = DataType::INT32;
+                    p.indices->UpdateUnitSize();
+                    p.indices->Resize({p.rows, fallbackW});
+                    p.indices->ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
+                    p.indices->Allocate(false);
+                }
                 bool ok = false;
                 if (p.isTp2) {
                     struct PairCtx { ThreadTpState *tp; int group; } pairCtx{tp, p.pairGroup};

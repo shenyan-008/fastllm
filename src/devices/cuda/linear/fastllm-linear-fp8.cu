@@ -3971,6 +3971,76 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
     return true;
 }
 
+// Shared 4-slot per-device FP16 dequant ring cache reused across FP8 dense matmuls
+// and packed GDN projections (0 extra persistent VRAM vs separate packed cache!).
+namespace {
+struct Fp8HalfRingSlot {
+    const void *src = nullptr;
+    const void *src2 = nullptr;
+    const void *src3 = nullptr;
+    const void *src4 = nullptr;
+    int k = 0, m = 0;
+    half *buf = nullptr;
+    size_t bytes = 0;
+};
+struct Fp8HalfRing {
+    Fp8HalfRingSlot slots[4];
+    int nextEvictLarge = 0; // slots 0..1 (> 8 MiB: max 32 MiB)
+    int nextEvictSmall = 2; // slots 2..3 (<= 8 MiB: max 10 MiB; total <= 42 MiB!)
+};
+inline Fp8HalfRing &GetFp8HalfRing(int dev) {
+    static thread_local std::map<int, Fp8HalfRing> s_ringMap;
+    return s_ringMap[dev];
+}
+inline half *AcquireFp8HalfRingSlot(int dev, const void *src, const void *src2,
+                                   const void *src3, const void *src4,
+                                   int k, int m, size_t fullNeedBytes, bool &cacheHit) {
+    cacheHit = false;
+    Fp8HalfRing &ring = GetFp8HalfRing(dev);
+    const bool isLarge = fullNeedBytes > (8ULL << 20);
+    const int lo = isLarge ? 0 : 2;
+    const int hi = isLarge ? 2 : 4;
+    for (int si = lo; si < hi; ++si) {
+        auto &s = ring.slots[si];
+        if (s.buf != nullptr && s.bytes >= fullNeedBytes &&
+            s.src == src && s.src2 == src2 && s.src3 == src3 && s.src4 == src4 &&
+            s.k == k && s.m == m) {
+            cacheHit = true;
+            return s.buf;
+        }
+    }
+    int ev;
+    if (isLarge) {
+        ev = ring.nextEvictLarge;
+        ring.nextEvictLarge = (ring.nextEvictLarge == 0) ? 1 : 0;
+    } else {
+        ev = ring.nextEvictSmall;
+        ring.nextEvictSmall = (ring.nextEvictSmall == 2) ? 3 : 2;
+    }
+    Fp8HalfRingSlot &s = ring.slots[ev];
+    if (s.bytes < fullNeedBytes || s.buf == nullptr) {
+        if (s.buf) cudaFree(s.buf);
+        s.buf = nullptr;
+        s.bytes = 0;
+        s.src = s.src2 = s.src3 = s.src4 = nullptr;
+        if (cudaMalloc(&s.buf, fullNeedBytes) == cudaSuccess) {
+            s.bytes = fullNeedBytes;
+        } else {
+            cudaGetLastError();
+            s.buf = nullptr;
+            return nullptr;
+        }
+    }
+    s.src = src;
+    s.src2 = src2;
+    s.src3 = src3;
+    s.src4 = src4;
+    s.k = k;
+    s.m = m;
+    return s.buf;
+}
+} // namespace
+
 bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
@@ -3992,54 +4062,10 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
         const size_t fullNeedBytes = (size_t)k * (size_t)m * sizeof(half);
         bool ranCachedFull = false;
         if (n >= 256 && (m % 128) == 0 && weight.cudaData != nullptr && fullNeedBytes <= (16ULL << 20)) {
-            struct Fp8HalfRingSlot {
-                const void *src = nullptr;
-                int k = 0, m = 0;
-                half *buf = nullptr;
-                size_t bytes = 0;
-            };
-            struct Fp8HalfRing {
-                Fp8HalfRingSlot slots[4];
-                int nextEvict = 0;
-            };
-            thread_local std::map<int, Fp8HalfRing> s_fp8HalfRingMap;
             const int dev = FastllmCudaGetDevice();
-            half *cachedPtr = nullptr;
             bool cacheHit = false;
-            {
-                Fp8HalfRing &ring = s_fp8HalfRingMap[dev];
-                for (int si = 0; si < 4; ++si) {
-                    if (ring.slots[si].buf != nullptr && ring.slots[si].bytes >= fullNeedBytes &&
-                        ring.slots[si].src == weight.cudaData && ring.slots[si].k == k && ring.slots[si].m == m) {
-                        cachedPtr = ring.slots[si].buf;
-                        cacheHit = true;
-                        break;
-                    }
-                }
-                if (!cacheHit) {
-                    int ev = ring.nextEvict;
-                    ring.nextEvict = (ring.nextEvict + 1) & 3;
-                    Fp8HalfRingSlot &s = ring.slots[ev];
-                    if (s.bytes < fullNeedBytes || s.buf == nullptr) {
-                        if (s.buf) cudaFree(s.buf);
-                        s.buf = nullptr;
-                        s.bytes = 0;
-                        s.src = nullptr;
-                        if (cudaMalloc(&s.buf, fullNeedBytes) == cudaSuccess) {
-                            s.bytes = fullNeedBytes;
-                        } else {
-                            cudaGetLastError();
-                            s.buf = nullptr;
-                        }
-                    }
-                    if (s.buf != nullptr) {
-                        s.src = weight.cudaData;
-                        s.k = k;
-                        s.m = m;
-                        cachedPtr = s.buf;
-                    }
-                }
-            }
+            half *cachedPtr = AcquireFp8HalfRingSlot(
+                dev, weight.cudaData, nullptr, nullptr, nullptr, k, m, fullNeedBytes, cacheHit);
             if (cachedPtr != nullptr) {
                 if (!cacheHit) {
                     FastllmCudaFP8E4M3Block128ToHalfScaled(
@@ -4142,45 +4168,21 @@ bool FastllmCudaQwen4GdnPackedProj(
     const size_t fullNeedBytes = size_t(totalK) * size_t(width) * sizeof(half);
     if (fullNeedBytes > (16ULL << 20)) return false;
 
-    struct PackedGdnSlot {
-        const void *pQkv = nullptr, *pZ = nullptr, *pB = nullptr, *pA = nullptr;
-        int totalK = 0, width = 0;
-        half *buf = nullptr;
-        size_t bytes = 0;
-    };
-    thread_local std::map<int, PackedGdnSlot> s_packedGdnMap;
     const int dev = FastllmCudaGetDevice();
-    PackedGdnSlot &slot = s_packedGdnMap[dev];
-    const bool hit = (slot.buf != nullptr && slot.bytes >= fullNeedBytes &&
-                      slot.pQkv == qkvWeight.cudaData && slot.pZ == zWeight.cudaData &&
-                      slot.pB == betaWeight.cudaData && slot.pA == alphaWeight.cudaData &&
-                      slot.totalK == totalK && slot.width == width);
+    bool hit = false;
+    half *packedWBuf = AcquireFp8HalfRingSlot(
+        dev, qkvWeight.cudaData, zWeight.cudaData, betaWeight.cudaData, alphaWeight.cudaData,
+        totalK, width, fullNeedBytes, hit);
+    if (!packedWBuf) return false;
     if (!hit) {
-        if (slot.bytes < fullNeedBytes || slot.buf == nullptr) {
-            if (slot.buf) cudaFree(slot.buf);
-            slot.buf = nullptr;
-            slot.bytes = 0;
-            slot.pQkv = slot.pZ = slot.pB = slot.pA = nullptr;
-            if (cudaMalloc(&slot.buf, fullNeedBytes) != cudaSuccess) {
-                cudaGetLastError();
-                return false;
-            }
-            slot.bytes = fullNeedBytes;
-        }
         FastllmCudaFP8E4M3Block128ToHalfScaled(
-            static_cast<const uint8_t *>(qkvWeight.cudaData), slot.buf, kQkv, width);
+            static_cast<const uint8_t *>(qkvWeight.cudaData), packedWBuf, kQkv, width);
         FastllmCudaFP8E4M3Block128ToHalfScaled(
-            static_cast<const uint8_t *>(zWeight.cudaData), slot.buf + size_t(kQkv) * width, kZ, width);
-        cudaMemcpyAsync(slot.buf + size_t(kQkv + kZ) * width, betaWeight.cudaData,
+            static_cast<const uint8_t *>(zWeight.cudaData), packedWBuf + size_t(kQkv) * width, kZ, width);
+        cudaMemcpyAsync(packedWBuf + size_t(kQkv + kZ) * width, betaWeight.cudaData,
                         size_t(kB) * width * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
-        cudaMemcpyAsync(slot.buf + size_t(kQkv + kZ + kB) * width, alphaWeight.cudaData,
+        cudaMemcpyAsync(packedWBuf + size_t(kQkv + kZ + kB) * width, alphaWeight.cudaData,
                         size_t(kA) * width * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
-        slot.pQkv = qkvWeight.cudaData;
-        slot.pZ = zWeight.cudaData;
-        slot.pB = betaWeight.cudaData;
-        slot.pA = alphaWeight.cudaData;
-        slot.totalK = totalK;
-        slot.width = width;
     }
     auto handle = getFastllmCublasHandle();
     const __half h_alpha = __float2half_rn(1.0f);
@@ -4188,7 +4190,7 @@ bool FastllmCudaQwen4GdnPackedProj(
     cublasStatus_t status = cublasGemmEx(
         handle, CUBLAS_OP_T, CUBLAS_OP_N,
         totalK, rows, width,
-        &h_alpha, slot.buf, CUDA_R_16F, width,
+        &h_alpha, packedWBuf, CUDA_R_16F, width,
         inputHalf, CUDA_R_16F, width,
         &h_beta, packedOutHalf, CUDA_R_16F, totalK,
         CUDA_R_16F, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT_TENSOR_OP));
