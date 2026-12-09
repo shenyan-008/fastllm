@@ -2459,8 +2459,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G4Bq4Bn32(
 #endif
 }
 
-// M13-B: Hash dedup planner for Bq=2 (2 warps = 64 threads, 10.2 KiB SMEM -> 6 CTAs/SM).
-// Halves 4-query union bloat at 64K..1M context while packing 4x 8-bit masks per uint32_t.
+// M14-W1: Parallel 64-thread Merge-Path 2-Way Sorted-Merge Planner for Bq=2 (ZERO atomics, strictly ascending planPages
+// for KV L2/DRAM/TLB locality at 64K..1M!) with automatic fail-safe fallback to the exact 2048-slot hash table on unsorted inputs.
 __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
         const int32_t * __restrict__ indices,
         int32_t * __restrict__ planPages,
@@ -2470,8 +2470,17 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
         int kvShardHalf = -1, int kvPageLen = 0) {
     constexpr int HT_SIZE = 2048;
     constexpr uint32_t HT_MASK = HT_SIZE - 1;
-    __shared__ int32_t shKeys[HT_SIZE];        // 8,192 B
-    __shared__ uint32_t shMasks[HT_SIZE >> 2]; // 2,048 B (4x 8-bit masks per uint32_t)
+    constexpr int MAX_ROW_PAGES = 520;
+    __shared__ union {
+        struct {
+            int32_t rowPages[2][MAX_ROW_PAGES];   // 4,160 B
+            uint8_t rowMasks[2][MAX_ROW_PAGES];   // 1,040 B
+        } sm;
+        struct {
+            int32_t keys[HT_SIZE];                // 8,192 B
+            uint32_t masks[HT_SIZE >> 2];         // 2,048 B
+        } ht;
+    } sh;
     __shared__ int shWarpCount[2];
     __shared__ int shWarpOff[2];
     __shared__ int shTotal;
@@ -2480,39 +2489,214 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;   // 0..1
     const int lane = tid & 31;
+    const unsigned lanePrefixMask = (1u << lane) - 1u;
 
+    const int row = g * 2 + warp;
+    const bool pow2Page = (kvPageLen > 0) && ((kvPageLen & (kvPageLen - 1)) == 0);
+    const int pageShiftMask = (kvPageLen >> 2) - 1;
+    const int halfBlocks4 = kvPageLen >> 3;
+    auto ownsPage = [&](int page) -> bool {
+        if (kvShardHalf < 0 || kvPageLen <= 0) return true;
+        const int inPageBlk = pow2Page ? (page & pageShiftMask) : (((page << 2) % kvPageLen) >> 2);
+        return (inPageBlk >= halfBlocks4) == (kvShardHalf != 0);
+    };
+
+    int32_t *outPages = planPages + size_t(g) * maxPlanPages;
+    uint32_t *outMasks = planMasks + size_t(g) * maxPlanPages;
+
+    // Fast path: extract strictly ascending aligned 4-token pages per row, then 64-thread parallel Merge-Path union.
+    bool fastOk = true;
+    int myRowCount = 0;
+    if (row < rows && width > 0) {
+        const int32_t *rowIdx = indices + uint64_t(row) * width;
+        const int numQuads = (width + 3) >> 2;
+        const uint8_t fullMask8 = uint8_t(0x55u << warp);
+        for (int base = 0; base < numQuads; base += 32) {
+            const int j = base + lane;
+            bool valid = false;
+            int page = -1;
+            uint8_t m8 = 0u;
+            if (j < numQuads) {
+                const int b = j << 2;
+                const int t0 = rowIdx[b];
+                const int t1 = (b + 1 < width) ? rowIdx[b + 1] : -1;
+                const int t2 = (b + 2 < width) ? rowIdx[b + 2] : -1;
+                const int t3 = (b + 3 < width) ? rowIdx[b + 3] : -1;
+                if (t0 >= 0 && (t0 & 3) == 0 && t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 && t3 < length) {
+                    page = t0 >> 2;
+                    m8 = fullMask8;
+                    valid = ownsPage(page);
+                } else {
+                    const int ts[4] = {t0, t1, t2, t3};
+                    int p = -1;
+                    uint8_t accMask = 0u;
+                    bool quadOk = true;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int tk = ts[k];
+                        if (tk >= 0 && tk < length) {
+                            const int pk = tk >> 2;
+                            if (p < 0) p = pk;
+                            else if (pk != p) { quadOk = false; break; }
+                            const uint8_t bit = uint8_t(1u << (((tk & 3) << 1) + warp));
+                            if (accMask & bit) { quadOk = false; break; }
+                            accMask |= bit;
+                        } else if (tk >= length) {
+                            // Out-of-range positive token: match legacy hash ignore semantics
+                        }
+                    }
+                    if (!quadOk) {
+                        fastOk = false;
+                    } else if (p >= 0) {
+                        page = p;
+                        m8 = accMask;
+                        valid = ownsPage(page);
+                    }
+                }
+            }
+            const unsigned ballot = __ballot_sync(0xffffffffu, valid);
+            if (ballot) {
+                const int dst = myRowCount + __popc(ballot & lanePrefixMask);
+                const int added = __popc(ballot);
+                if (myRowCount + added > MAX_ROW_PAGES) {
+                    fastOk = false;
+                } else if (valid) {
+                    sh.sm.rowPages[warp][dst] = page;
+                    sh.sm.rowMasks[warp][dst] = m8;
+                }
+                myRowCount += added;
+            }
+        }
+        for (int i = lane; i < myRowCount - 1; i += 32) {
+            if (sh.sm.rowPages[warp][i] >= sh.sm.rowPages[warp][i + 1]) {
+                fastOk = false;
+            }
+        }
+    }
+    if (lane == 0) shWarpCount[warp] = myRowCount;
+    if (!__syncthreads_or(!fastOk)) {
+        const int n0 = shWarpCount[0];
+        const int n1 = shWarpCount[1];
+        const int M = n0 + n1;
+        if (M == 0) {
+            if (tid == 0) planCounts[g] = 0;
+            return;
+        }
+        const int32_t *A = sh.sm.rowPages[0];
+        const int32_t *B = sh.sm.rowPages[1];
+        const uint8_t *mA = sh.sm.rowMasks[0];
+        const uint8_t *mB = sh.sm.rowMasks[1];
+        auto coRank = [&](int d, int &iOut, int &jOut) {
+            int lo = max(0, d - n1);
+            int hi = min(d, n0);
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                const int j = d - mid;
+                if (A[mid] <= B[j - 1]) lo = mid + 1;
+                else hi = mid;
+            }
+            iOut = lo;
+            jOut = d - lo;
+        };
+        const int chunk = (M + 63) >> 6;
+        const int d0 = min(M, tid * chunk);
+        const int d1 = min(M, d0 + chunk);
+        int i0 = 0, j0 = 0, i1 = 0, j1 = 0;
+        coRank(d0, i0, j0);
+        coRank(d1, i1, j1);
+
+        // Pass 1: count unique merged elements in this thread's [d0, d1) slice (0 extra registers).
+        int locCnt = 0;
+        {
+            int i = i0, j = j0;
+            while (i < i1 || j < j1) {
+                const bool takeA = (i < i1) && (j == j1 || A[i] <= B[j]);
+                if (takeA) {
+                    ++locCnt;
+                    ++i;
+                } else {
+                    if (!(i > 0 && A[i - 1] == B[j])) ++locCnt;
+                    ++j;
+                }
+            }
+        }
+        // 64-thread inclusive->exclusive prefix sum of locCnt across 2 warps.
+        int scan = locCnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, scan, off);
+            if (lane >= off) scan += v;
+        }
+        if (lane == 31) shWarpOff[warp] = scan;
+        __syncthreads();
+        const int total = shWarpOff[0] + shWarpOff[1];
+        if (total > maxPlanPages) {
+            if (tid == 0) planCounts[g] = -1;
+            return;
+        }
+        int outPos = (warp ? shWarpOff[0] : 0) + (scan - locCnt);
+
+        // Pass 2: emit strictly ascending (page, m32) directly to global planPages/planMasks.
+        {
+            int i = i0, j = j0;
+            while (i < i1 || j < j1) {
+                const bool takeA = (i < i1) && (j == j1 || A[i] <= B[j]);
+                if (takeA) {
+                    const int32_t p = A[i];
+                    uint32_t m8 = mA[i];
+                    if (j < n1 && B[j] == p) m8 |= mB[j];
+                    const uint32_t m32 = (m8 & 0x03u) | ((m8 & 0x0cu) << 6) |
+                                         ((m8 & 0x30u) << 12) | ((m8 & 0xc0u) << 18);
+                    outPages[outPos] = p;
+                    outMasks[outPos] = m32;
+                    ++outPos;
+                    ++i;
+                } else {
+                    const int32_t p = B[j];
+                    if (!(i > 0 && A[i - 1] == p)) {
+                        const uint32_t m8 = mB[j];
+                        const uint32_t m32 = (m8 & 0x03u) | ((m8 & 0x0cu) << 6) |
+                                             ((m8 & 0x30u) << 12) | ((m8 & 0xc0u) << 18);
+                        outPages[outPos] = p;
+                        outMasks[outPos] = m32;
+                        ++outPos;
+                    }
+                    ++j;
+                }
+            }
+        }
+        if (tid == 0) planCounts[g] = total;
+        return;
+    }
+
+    // Fallback path: exact 2048-slot hash table for arbitrary unsorted/unaligned indices.
     #pragma unroll 4
     for (int i = tid; i < HT_SIZE; i += 64) {
-        shKeys[i] = -1;
+        sh.ht.keys[i] = -1;
     }
     #pragma unroll 4
     for (int i = tid; i < (HT_SIZE >> 2); i += 64) {
-        shMasks[i] = 0u;
+        sh.ht.masks[i] = 0u;
     }
     __syncthreads();
 
-    const int row = g * 2 + warp;
     bool failed = false;
-    const int halfPage = kvPageLen >> 1;
     auto addMask = [&](int page, uint32_t mask8) {
-        if (kvShardHalf >= 0 && kvPageLen > 0) {
-            const int inPage = (page << 2) % kvPageLen;
-            if ((inPage >= halfPage) != (kvShardHalf != 0)) return;
-        }
+        if (!ownsPage(page)) return;
         uint32_t slot = (uint32_t(page) * 2654435761u) & HT_MASK;
         for (int probe = 0; probe < HT_SIZE; ++probe) {
-            int32_t cur = shKeys[slot];
+            int32_t cur = sh.ht.keys[slot];
             if (cur == page) {
                 const uint32_t shifted = mask8 << ((slot & 3u) << 3);
-                const uint32_t prev = atomicOr(&shMasks[slot >> 2], shifted);
+                const uint32_t prev = atomicOr(&sh.ht.masks[slot >> 2], shifted);
                 if (prev & shifted) failed = true;
                 return;
             }
             if (cur == -1) {
-                const int32_t old = atomicCAS(&shKeys[slot], -1, page);
+                const int32_t old = atomicCAS(&sh.ht.keys[slot], -1, page);
                 if (old == -1 || old == page) {
                     const uint32_t shifted = mask8 << ((slot & 3u) << 3);
-                    const uint32_t prev = atomicOr(&shMasks[slot >> 2], shifted);
+                    const uint32_t prev = atomicOr(&sh.ht.masks[slot >> 2], shifted);
                     if (prev & shifted) failed = true;
                     return;
                 }
@@ -2553,12 +2737,9 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
         return;
     }
 
-    int32_t *outPages = planPages + size_t(g) * maxPlanPages;
-    uint32_t *outMasks = planMasks + size_t(g) * maxPlanPages;
-    const unsigned lanePrefixMask = (1u << lane) - 1u;
     for (int base = 0; base < HT_SIZE; base += 64) {
         const int idx = base + tid;
-        const int32_t p = shKeys[idx];
+        const int32_t p = sh.ht.keys[idx];
         const bool valid = (p >= 0);
         if (!__syncthreads_or(valid)) continue;
         const unsigned ballot = __ballot_sync(0xffffffffu, valid);
@@ -2573,7 +2754,7 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
         if (valid) {
             const int dst = shWarpOff[warp] + __popc(ballot & lanePrefixMask);
             if (dst < maxPlanPages) {
-                const uint32_t m8 = (shMasks[idx >> 2] >> ((idx & 3) << 3)) & 0xffu;
+                const uint32_t m8 = (sh.ht.masks[idx >> 2] >> ((idx & 3) << 3)) & 0xffu;
                 const uint32_t m32 = (m8 & 0x03u) | ((m8 & 0x0cu) << 6) |
                                      ((m8 & 0x30u) << 12) | ((m8 & 0xc0u) << 18);
                 outPages[dst] = p;

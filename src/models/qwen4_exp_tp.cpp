@@ -1360,11 +1360,12 @@ namespace fastllm {
         int batch, const Data &inputIds, const Data &attentionMask, const Data &positionIds,
         std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &generationConfig,
         const LastTokensManager &lastTokens, std::vector<std::vector<float> *> *logits,
-        const Data *precomputedEmbedding) {
+        const Data *precomputedEmbedding, const Qwen4VisualPatch *visualPatch) {
 #ifdef USE_CUDA
         ThreadTpState &tp = *threadTpState;
         const Data *key = &pastKeyValues[0].first;
-        bool hasMultimodalInput = precomputedEmbedding != nullptr;
+        const bool hasVisualPatch = (visualPatch != nullptr && !visualPatch->tokenOffsets.empty());
+        bool hasMultimodalInput = (precomputedEmbedding != nullptr || hasVisualPatch);
         bool mmDecodeScalarReady = false;
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
@@ -1450,10 +1451,29 @@ namespace fastllm {
                     if (headConfig.input_token_length <= pastLen + headLen) {
                         headConfig.input_token_length = pastLen + seqLen;
                     }
+                    Qwen4VisualPatch headPatch, tailPatch;
+                    if (hasVisualPatch) {
+                        const int hdim = visualPatch->hiddenSize;
+                        headPatch.hiddenSize = hdim;
+                        tailPatch.hiddenSize = hdim;
+                        for (size_t vi = 0; vi < visualPatch->tokenOffsets.size(); ++vi) {
+                            const int off = visualPatch->tokenOffsets[vi];
+                            const float *srcRow = visualPatch->visualFp32.data() + vi * size_t(hdim);
+                            if (off < headLen) {
+                                headPatch.tokenOffsets.push_back(off);
+                                headPatch.visualFp32.insert(headPatch.visualFp32.end(), srcRow, srcRow + hdim);
+                            } else {
+                                tailPatch.tokenOffsets.push_back(off - headLen);
+                                tailPatch.visualFp32.insert(tailPatch.visualFp32.end(), srcRow, srcRow + hdim);
+                            }
+                        }
+                    }
                     ForwardThreadTp(1, headIds, attentionMask, headPos, pastKeyValues,
-                                    headConfig, lastTokens, nullptr, nullptr);
+                                    headConfig, lastTokens, nullptr, nullptr,
+                                    headPatch.tokenOffsets.empty() ? nullptr : &headPatch);
                     return ForwardThreadTp(1, tailIds, attentionMask, tailPos, pastKeyValues,
-                                           generationConfig, lastTokens, logits, nullptr);
+                                           generationConfig, lastTokens, logits, nullptr,
+                                           tailPatch.tokenOffsets.empty() ? nullptr : &tailPatch);
                 }
             }
         }
@@ -1513,7 +1533,7 @@ namespace fastllm {
         }
         const bool allowMmMtp = Qwen4MmMtpEnabled() && !tp.hasDFlash &&
             Qwen4MtpDraftsPerStep() > 0 && !kvMemConfig.enabled && !GetKVCacheInCPU();
-        if (precomputedEmbedding && !allowMmMtp)
+        if ((precomputedEmbedding || hasVisualPatch) && !allowMmMtp)
             entry->mtpDisabled = true;
         auto &caches = entry->ranks;
         std::vector<int> hostInputTokens;
@@ -1622,11 +1642,11 @@ namespace fastllm {
                         state.mtpDisabled = true;
                         state.mtpState.reset();
                         state.mmDecodeScalarReady = false;
-                    } else if (precomputedEmbedding) {
+                    } else if (precomputedEmbedding || hasVisualPatch) {
                         state.mtpDisabled = false;
                         state.mmDecodeScalarReady = false;
                     }
-                    if (precomputedEmbedding || mediaEnd > 0 || mropePositionDelta != 0.0f) {
+                    if (precomputedEmbedding || hasVisualPatch || mediaEnd > 0 || mropePositionDelta != 0.0f) {
                         if (!prefixImages.empty()) state.prefixImages = prefixImages;
                         if (mediaEnd > 0) state.mediaEnd = mediaEnd;
                         if (mropePositionDelta != 0.0f) state.mropePositionDelta = mropePositionDelta;
@@ -1635,19 +1655,27 @@ namespace fastllm {
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
                 const bool useMtpPath = (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !entry->mtpDisabled;
+                struct MmTlsGuard {
+                    ~MmTlsGuard() {
+                        g_qwen4MmPrecomputedEmbed = nullptr;
+                        g_qwen4MmVisualPatch = nullptr;
+                    }
+                } mmTlsGuard;
                 if (useMtpPath) {
                     g_qwen4MmPrecomputedEmbed = precomputedEmbedding ? &embedding : nullptr;
                 }
+                g_qwen4MmVisualPatch = hasVisualPatch ? visualPatch : nullptr;
                 auto tokens =
                     useMtpPath
                         ? model.ForwardBatch(batch, ids, mask, positions, cache, generationConfig,
                                              lastTokens, r == 0 ? logits : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
                                               lastTokens, r == 0 ? logits : nullptr, nullptr,
-                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding,
+                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding || hasVisualPatch,
                                               !hasMultimodalInput, false, hostInputTokens.empty() ? nullptr : &hostInputTokens,
                                               false, precomputedEmbedding ? &embedding : nullptr);
                 g_qwen4MmPrecomputedEmbed = nullptr;
+                g_qwen4MmVisualPatch = nullptr;
                 if (hasMultimodalInput && allowMmMtp && useMtpPath) {
                     auto &state = model.requestStates[&cache.front().first];
                     if (!state.mmDecodeScalarReady && state.mtpState && !state.mtpState->proposals.empty()) {

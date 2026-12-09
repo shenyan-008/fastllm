@@ -32,6 +32,11 @@ namespace fastllm {
     class CudaChunkedPrefillPipeline;
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
+    struct Qwen4VisualPatch {
+        std::vector<int32_t> tokenOffsets;
+        std::vector<float> visualFp32;
+        int hiddenSize = 0;
+    };
     struct HybridMoeRemoteWorkspace;
     struct Qwen4RuntimeTensorCopies;
     struct Qwen4RuntimeTensorTransfer;
@@ -214,7 +219,8 @@ namespace fastllm {
                 const GenerationConfig &generationConfig,
                 const LastTokensManager &lastTokens,
                 std::vector<std::vector<float> *> *logits,
-                const Data *precomputedEmbedding = nullptr);
+                const Data *precomputedEmbedding = nullptr,
+                const Qwen4VisualPatch *visualPatch = nullptr);
 
         struct ForwardState;
         struct ForwardWorkspace;
@@ -565,6 +571,8 @@ namespace fastllm {
         std::vector<int> mropeSections = {11, 11, 10};
 
         bool visionPrepared = false;
+        bool visionWeightsPinned = false;
+        std::set<const void *> pinnedVisionHostPtrs;
         std::shared_ptr<CudaWorkspace> visionWorkspace;
         int visionWorkspaceMaxPatches = 0;
         bool visionCudaWarmed = false;

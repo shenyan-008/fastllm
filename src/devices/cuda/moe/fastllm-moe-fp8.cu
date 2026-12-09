@@ -7823,24 +7823,22 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
         }
         __syncthreads();
 
+        const size_t bUpStride = size_t(128) * K;
         const uint8_t *bGate = bPtrs[expert];
-        const uint8_t *bUp = bGate + size_t(128) * K;
         const float *sGate = bScalePtrs[expert];
-        const float *sUp = sGate + scaleCols;
 
         const int aRow0 = sARow[ldRowA0];
         const int aRow1 = sARow[ldRowA1];
         const half *aPtr0 = (aRow0 >= 0) ? (A + size_t(aRow0) * K) : nullptr;
         const half *aPtr1 = (aRow1 >= 0) ? (A + size_t(aRow1) * K) : nullptr;
         const uint8_t *bGateRow = bGate + size_t(bRow) * K + bC16 * 16;
-        const uint8_t *bUpRow = bUp + size_t(bRow) * K + bC16 * 16;
 
         *reinterpret_cast<uint4 *>(&sA[0][ldRowA0][ldSwizA * 8]) =
             aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&sA[0][ldRowA1][ldSwizA * 8]) =
             aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + ldColC * 8)) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow));
-        *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bUpRow));
+        *reinterpret_cast<uint4 *>(&sB[0][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow + bUpStride));
         __syncthreads();
 
         uint32_t totG[2][8][2] = {};
@@ -7849,21 +7847,17 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
 
         for (int kg = 0; kg < numK128; ++kg) {
             const half2 hScG = __float2half2_rn(__ldg(&sGate[kg]) * 512.0f);
-            const half2 hScU = __float2half2_rn(__ldg(&sUp[kg]) * 512.0f);
+            const half2 hScU = __float2half2_rn(__ldg(&sGate[scaleCols + kg]) * 512.0f);
             const uint32_t scGBits = *reinterpret_cast<const uint32_t *>(&hScG);
             const uint32_t scUBits = *reinterpret_cast<const uint32_t *>(&hScU);
-#pragma unroll
+#pragma unroll 1
             for (int ks = 0; ks < 4; ++ks) {
                 const int kNext = kg * 128 + ks * 32 + 32;
                 const bool hasNext = (kNext < K);
                 const int nxt = stage ^ 1;
+                uint4 pB;
                 if (hasNext) {
-                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) =
-                        aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
-                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) =
-                        aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
-                    *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bGateRow + kNext));
-                    *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bUpRow + kNext));
+                    pB = Sm75LdCsU4(bGateRow + kNext);
                 }
 
 #pragma unroll
@@ -7945,9 +7939,18 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
                             }
                         }
                     }
+                    if (kh == 0 && hasNext) {
+                        *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
+                        pB = Sm75LdCsU4(bGateRow + bUpStride + kNext);
+                    }
                 }
 
                 if (hasNext) {
+                    *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
+                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) =
+                        aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) =
+                        aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
                     __syncthreads();
                     stage = nxt;
                 }

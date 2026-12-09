@@ -59,6 +59,10 @@ bool FastllmCudaMtpSampleDraftShard(const float *logits, const void *ctrlDevice,
                                     int shardVocab, int vocabOffset);
 bool FastllmCudaQwen4GatherBf16Embed(const fastllm::Data &inputIds, const fastllm::Data &weight,
                                      fastllm::Data &outBf16);
+bool FastllmCudaQwen4ScatterVisualFp32ToBf16(
+        fastllm::Data &embBf16, const int32_t *tokenOffsetsHost,
+        const float *visualFp32Host, int numRows, int hiddenSize);
+void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
 bool FastllmCudaQwen4Bf16ToFp32Repeat4(const fastllm::Data &srcBf16, fastllm::Data &dstFp32);
 bool FastllmCudaQwen4FactoredNormNoBlock(const fastllm::Data &input, const fastllm::Data &weight,
                                          int groups, float eps, fastllm::Data &scales, fastllm::Data &projection);
@@ -1377,6 +1381,7 @@ namespace fastllm {
     }
 
     thread_local const Data *g_qwen4MmPrecomputedEmbed = nullptr;
+    thread_local const Qwen4VisualPatch *g_qwen4MmVisualPatch = nullptr;
     bool Qwen4MmMtpEnabled() {
         static const bool enabled = []() {
             const char *e = std::getenv("FASTLLM_QWEN4_MM_MTP");
@@ -4345,20 +4350,42 @@ namespace fastllm {
             if (valW->dataType == DataType::FP8_E4M3_BLOCK_128) {
                 if (Data *d = qwen4::HyperPrefillWeight(*valW, valWScratch, dev)) valW = d;
             }
-            for (int first = 0; first < rows; first += tile) {
-                const int count = std::min(tile, rows - first);
+            static const bool enablePleFp16Tc = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_PLE_FP16_TC");
+                return !(e && e[0] == '0');
+            }();
+            const bool usePleFp16Tc = enablePleFp16Tc && this->dataType == DataType::FLOAT16 &&
+                keyW->dataType == DataType::FLOAT16 && valW->dataType == DataType::FLOAT16;
+            const int effTile = usePleFp16Tc ? std::min(qwen4::HyperPrefillTileRows, 1024) : tile;
+            for (int first = 0; first < rows; first += effTile) {
+                const int count = std::min(effTile, rows - first);
                 Data embedding, hidden, result, key, value, keyNormed, queryNormed;
-                Qwen4PrefillTemporaries({&key, &value, &keyNormed, &queryNormed});
+                Data embHalf, keyHalf, valHalf, hidHalf;
+                Qwen4PrefillTemporaries({&key, &value, &keyNormed, &queryNormed, &embHalf, &keyHalf, &valHalf, &hidHalf});
                 Qwen4BatchView(embedding, embeddingData, first, count);
                 Qwen4BatchView(hidden, hyperInput, first, count);
                 Qwen4BatchView(result, output, first, count);
-                Linear(embedding, *keyW, Data(), key);
-                GroupedRMSNorm(key, this->weight[ple + "norm_key.weight"], keyNormed);
-                key.FreeSpace();
-                Linear(embedding, *valW, Data(), value);
-                GroupedRMSNorm(hidden, this->weight[ple + "norm_query.weight"], queryNormed);
-                RunPLEFromProjected(keyNormed, queryNormed, value, hidden, state, result,
-                                    normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
+                if (usePleFp16Tc) {
+                    ToDataType(embedding, embHalf, DataType::FLOAT16);
+                    Linear(embHalf, *keyW, Data(), keyHalf);
+                    GroupedRMSNorm(keyHalf, this->weight[ple + "norm_key.weight"], keyNormed);
+                    keyHalf.FreeSpace();
+                    Linear(embHalf, *valW, Data(), valHalf);
+                    embHalf.FreeSpace();
+                    ToDataType(hidden, hidHalf, DataType::FLOAT16);
+                    GroupedRMSNorm(hidHalf, this->weight[ple + "norm_query.weight"], queryNormed);
+                    hidHalf.FreeSpace();
+                    RunPLEFromProjected(keyNormed, queryNormed, valHalf, hidden, state, result,
+                                        normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
+                } else {
+                    Linear(embedding, *keyW, Data(), key);
+                    GroupedRMSNorm(key, this->weight[ple + "norm_key.weight"], keyNormed);
+                    key.FreeSpace();
+                    Linear(embedding, *valW, Data(), value);
+                    GroupedRMSNorm(hidden, this->weight[ple + "norm_query.weight"], queryNormed);
+                    RunPLEFromProjected(keyNormed, queryNormed, value, hidden, state, result,
+                                        normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
+                }
             }
             return;
         }
@@ -4668,6 +4695,32 @@ namespace fastllm {
         const char *ephemeralEnv = std::getenv("FASTLLM_QWEN4_VISION_EPHEMERAL");
         const bool ephemeralVision = ephemeralEnv && ephemeralEnv[0] == '1';
         if (patches <= 0) {
+            if (explicitCudaVision && ephemeralVision) {
+                PrepareVision();
+                if (!visionWeightsPinned) {
+                    const std::string device = overrideDevice;
+                    Qwen4CudaDeviceGuard guard;
+                    const int gpu = device == "cuda" ? FastllmCudaGetDevice() : std::stoi(device.substr(5));
+                    FastllmCudaSetDevice(gpu);
+                    size_t pinnedBytes = 0;
+                    for (auto &entry : this->weight.weight) {
+                        if (!Qwen4StartsWith(entry.first, visualPrefix)) continue;
+                        Data &w = entry.second;
+                        if (w.dataDevice != DataDevice::CPU || !w.cpuData) continue;
+                        const size_t bytes = w.GetBytes();
+                        if (bytes < 4096) continue;
+                        if (FastllmCudaQwen4PinSharedHostBuffer(w.cpuData, bytes) != nullptr) {
+                            pinnedVisionHostPtrs.insert(w.cpuData);
+                            pinnedBytes += bytes;
+                        }
+                    }
+                    visionWeightsPinned = !pinnedVisionHostPtrs.empty();
+                    printf("[Vision] Preloaded & pinned %.1f MiB (%zu tensors) ephemeral vision weights in host RAM (0 MiB VRAM).\n",
+                           pinnedBytes / 1048576.0, pinnedVisionHostPtrs.size());
+                    fflush(stdout);
+                }
+                return;
+            }
             if (explicitCudaVision && !visionCudaWarmed && !ephemeralVision) {
                 const std::string device = overrideDevice;
                 Qwen4CudaDeviceGuard guard;
@@ -4941,7 +4994,13 @@ namespace fastllm {
                 tmp.Resize(src.dims);
                 tmp.ToDevice(DataDevice::CUDA, std::vector<int>{gpu}, false);
                 tmp.Allocate(false);
-                FastllmCudaCopyFromHostToDevice(tmp.cudaData, src.cpuData, tmp.GetBytes());
+                if (visionWeightsPinned && pinnedVisionHostPtrs.count(src.cpuData) != 0) {
+                    if (!FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(tmp.cudaData, src.cpuData, tmp.GetBytes())) {
+                        FastllmCudaCopyFromHostToDevice(tmp.cudaData, src.cpuData, tmp.GetBytes());
+                    }
+                } else {
+                    FastllmCudaCopyFromHostToDevice(tmp.cudaData, src.cpuData, tmp.GetBytes());
+                }
                 return tmp;
             }
             tmp.CopyFrom(src);
@@ -9155,11 +9214,30 @@ namespace fastllm {
             cachedLen = key.dims[1];
         }
         const int interval = RecurrentPrefixInterval(GetPageLen());
-        return cachedLen > 0 && cachedLen >= state.mediaEnd &&
-            cachedLen == (int)state.processedTokens.size() &&
-            (cachedLen - state.lastPrefixSnapshotLen >= interval ||
-             (cachedLen == promptLength && cachedLen > state.lastPrefixSnapshotLen) ||
-             (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
+        if (cachedLen <= 0 || cachedLen < state.mediaEnd ||
+            cachedLen != (int)state.processedTokens.size()) {
+            return false;
+        }
+        if (cachedLen == promptLength && cachedLen > state.lastPrefixSnapshotLen) {
+            return true;
+        }
+        if (state.hasMultimodalInput && !state.lastPrefixSnapshotLen) {
+            return true;
+        }
+        if (promptLength > 0 && cachedLen < promptLength) {
+            // M14-W2: Avoid synchronous 95 MiB D2H GDN copies on intermediate chunks that
+            // will be immediately evicted by FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST
+            // before prefill even finishes. Keep the final page boundary + prompt end.
+            const int maxPerReq = RecurrentPrefixMaxPerRequest();
+            const int chunkSpan = std::max(interval, 8192);
+            if (maxPerReq <= 2) {
+                return (promptLength - cachedLen) <= chunkSpan &&
+                       (cachedLen - state.lastPrefixSnapshotLen >= interval);
+            }
+            const int longInterval = std::max(interval, 65536);
+            return cachedLen - state.lastPrefixSnapshotLen >= longInterval;
+        }
+        return cachedLen - state.lastPrefixSnapshotLen >= interval;
     }
 
     // Called with prefixCacheMutex held. Only an actual prompt end supersedes
@@ -10038,12 +10116,20 @@ namespace fastllm {
             cpuAttentionMask.CopyFrom(attentionMask);
             cpuAttentionMask.ToDevice(CPU);
         }
+        const bool useTp4VisualPatch =
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            threadTpState != nullptr && threadTpState->devices.size() == 4 &&
+            weight.isFake && !weight.lockInCPU && weight.dataDevice == DataDevice::CUDA &&
+            weight.dataType == DataType::BFLOAT16 && this->hcCount == 4 && (this->embed_dim & 7) == 0;
+#else
+            false;
+#endif
         for (int start = 0; start < length;) {
             int end = std::min(start + chunk, length);
-            // Cap chunks containing media tokens at 2048 so unsharded precomputed-embedding
-            // hidden states stay <= 64 MiB (matching SP4-sharded 8192-token text chunks),
-            // without chopping long pure-text prefixes preceding a media span into 2048-token fragments.
-            if (threadTpState && end - start > 2048) {
+            // Cap chunks containing media tokens at 2048 only on the legacy unsharded precomputed-embedding path.
+            // On TP4 BF16 embed, VisualPatch scatters media rows directly into GPU0 BF16 embed so media chunks
+            // run at full 8192-token SP4-TwoHalf + SP4-TwoHalf MTP with zero extra VRAM!
+            if (threadTpState && !useTp4VisualPatch && end - start > 2048) {
                 int firstMedia = -1;
                 for (int ti = start; ti < end; ++ti) {
                     if (tags[ti] == 1.0f || tags[ti] == 2.0f) { firstMedia = ti; break; }
@@ -10080,7 +10166,53 @@ namespace fastllm {
             const Data *chunkImages = take(imageEmbeds, 1, imageRow, images);
             const Data *chunkVideos = take(videoEmbeds, 2, videoRow, videos);
             const bool hasChunkMedia = (chunkImages != nullptr || chunkVideos != nullptr);
-            if (hasChunkMedia || !threadTpState) {
+            Qwen4VisualPatch chunkPatch;
+            if (hasChunkMedia && useTp4VisualPatch) {
+                auto prepCpuFp32 = [&](const Data *src, Data &dst, int &rowsOut) -> const float * {
+                    rowsOut = 0;
+                    if (!src || src->dims.empty()) return nullptr;
+                    dst.CopyFrom(*src);
+                    dst.ToDevice(DataDevice::CPU);
+                    if (dst.dataType != DataType::FLOAT32) {
+                        ToDataTypeForceCPU(dst, DataType::FLOAT32);
+                    }
+                    if (dst.dims.size() == 3 && dst.dims[0] == 1) {
+                        dst.Reshape({dst.dims[1], dst.dims[2]});
+                    }
+                    AssertInFastLLM(dst.dims.size() == 2 && dst.dims[1] == this->embed_dim,
+                                    "Qwen4-Exp visual feature shape does not match text hidden size.");
+                    rowsOut = dst.dims[0];
+                    return reinterpret_cast<const float *>(dst.cpuData);
+                };
+                Data imgCpu, vidCpu;
+                int imgRows = 0, vidRows = 0;
+                const float *imgPtr = prepCpuFp32(chunkImages, imgCpu, imgRows);
+                const float *vidPtr = prepCpuFp32(chunkVideos, vidCpu, vidRows);
+                const int totalVis = imgRows + vidRows;
+                chunkPatch.hiddenSize = this->embed_dim;
+                chunkPatch.tokenOffsets.reserve(totalVis);
+                chunkPatch.visualFp32.resize(size_t(totalVis) * size_t(this->embed_dim));
+                int imgCur = 0, vidCur = 0, outCur = 0;
+                const int chunkLen = end - start;
+                for (int ti = 0; ti < chunkLen; ++ti) {
+                    const float tag = tags[start + ti];
+                    if (tag == 1.0f) {
+                        AssertInFastLLM(imgCur < imgRows && imgPtr != nullptr, "Qwen4 image feature count mismatch.");
+                        chunkPatch.tokenOffsets.push_back(ti);
+                        std::memcpy(chunkPatch.visualFp32.data() + size_t(outCur++) * this->embed_dim,
+                                    imgPtr + size_t(imgCur++) * this->embed_dim,
+                                    size_t(this->embed_dim) * sizeof(float));
+                    } else if (tag == 2.0f) {
+                        AssertInFastLLM(vidCur < vidRows && vidPtr != nullptr, "Qwen4 video feature count mismatch.");
+                        chunkPatch.tokenOffsets.push_back(ti);
+                        std::memcpy(chunkPatch.visualFp32.data() + size_t(outCur++) * this->embed_dim,
+                                    vidPtr + size_t(vidCur++) * this->embed_dim,
+                                    size_t(this->embed_dim) * sizeof(float));
+                    }
+                }
+                AssertInFastLLM(imgCur == imgRows && vidCur == vidRows && outCur == totalVis,
+                                "Qwen4 visual patch assembly mismatch.");
+            } else if (hasChunkMedia || !threadTpState) {
                 Embedding(ids, weight, embedding);
                 if (hasChunkMedia) {
                     MergeMultimodalFeaturesIntoText(tokenTypes, chunkImages, chunkVideos, embedding);
@@ -10095,7 +10227,8 @@ namespace fastllm {
             const GenerationConfig &stepConfig = end == length ? finalConfig : prefillConfig;
             result = threadTpState ? ForwardThreadTp(1, ids, mask, pos, pastKeyValues,
                 stepConfig, lastTokens, end == length ? retLogits : nullptr,
-                hasChunkMedia ? &embedding : nullptr) :
+                (hasChunkMedia && !useTp4VisualPatch) ? &embedding : nullptr,
+                (hasChunkMedia && useTp4VisualPatch) ? &chunkPatch : nullptr) :
                 ForwardTarget(1, ids, mask, pos, pastKeyValues, stepConfig, lastTokens,
                     end == length ? retLogits : nullptr, nullptr, nullptr, nullptr, nullptr,
                     true, false, false, nullptr, false, &embedding);
@@ -10785,7 +10918,9 @@ namespace fastllm {
             }
             Data targetHidden;
             const Data *mmEmbed = g_qwen4MmPrecomputedEmbed;
+            const Qwen4VisualPatch *mmPatch = g_qwen4MmVisualPatch;
             g_qwen4MmPrecomputedEmbed = nullptr;
+            g_qwen4MmVisualPatch = nullptr;
             const bool is3dPos = (positionIds.dims.size() == 2 && positionIds.dims[0] == 3);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             g_qwen4AllowSp4TargetHidden = (prefill == nullptr && mmEmbed == nullptr &&
@@ -10793,11 +10928,18 @@ namespace fastllm {
                                            threadTpOwner->devices.size() == 4 && this->dataType == DataType::FLOAT16);
             g_qwen4LastTargetHiddenSp4TwoHalf = false;
 #endif
-            std::vector<int> result = ForwardTarget(
-                batch, inputIds, attentionMask, positionIds,
-                pastKeyValues, generationConfig, lastTokens, retLogits,
-                &targetHidden, nullptr, nullptr, nullptr,
-                false, prefill == nullptr, false, nullptr, false, mmEmbed, prefill);
+            std::vector<int> result;
+            {
+                struct VisualPatchScope {
+                    explicit VisualPatchScope(const Qwen4VisualPatch *p) { g_qwen4MmVisualPatch = p; }
+                    ~VisualPatchScope() { g_qwen4MmVisualPatch = nullptr; }
+                } patchScope(mmPatch);
+                result = ForwardTarget(
+                    batch, inputIds, attentionMask, positionIds,
+                    pastKeyValues, generationConfig, lastTokens, retLogits,
+                    &targetHidden, nullptr, nullptr, nullptr,
+                    false, prefill == nullptr, false, nullptr, false, mmEmbed, prefill);
+            }
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             g_qwen4AllowSp4TargetHidden = false;
             const bool targetIsSp4TwoHalf = g_qwen4LastTargetHiddenSp4TwoHalf;
@@ -10930,7 +11072,7 @@ namespace fastllm {
                 targetHidden.FreeSpace();
                 if (doProf) ForceDeviceSync();
                 auto p2 = Clock::now();
-                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
+                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 if (doProf) ForceDeviceSync();
                 auto p3 = Clock::now();
                 if (doProf) {
@@ -11010,7 +11152,7 @@ namespace fastllm {
                 // rematerialize target recurrent state.  Keep it after the
                 // independent draft state has consumed this prompt chunk so
                 // snapshot bookkeeping cannot perturb prompt alignment.
-                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
+                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 if (doProf) ForceDeviceSync();
                 auto p3 = Clock::now();
                 if (doProf) {
@@ -12317,6 +12459,9 @@ namespace fastllm {
                 repeatedEmbedding = true;
             }
 #endif
+            const Qwen4VisualPatch *visualPatch = g_qwen4MmVisualPatch;
+            g_qwen4MmVisualPatch = nullptr;
+            bool appliedVisualPatch = (visualPatch == nullptr || visualPatch->tokenOffsets.empty());
             if (precomputedEmbedding != nullptr) {
                 AssertInFastLLM(
                     precomputedEmbedding->dims ==
@@ -12327,7 +12472,7 @@ namespace fastllm {
             } else if (!repeatedEmbedding) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
                 auto &embW = this->weight[languagePrefix + "embed_tokens.weight"];
-                if (threadTpRank >= 0 && threadTpOwner && inputIds.Count(0) >= 256 &&
+                if (threadTpRank >= 0 && threadTpOwner && (inputIds.Count(0) >= 256 || !appliedVisualPatch) &&
                     embW.isFake && !embW.lockInCPU && embW.dataDevice == CUDA &&
                     embW.dataType == BFLOAT16 && !FastllmCudaGraphIsCapturingFast() &&
                     uint64_t(batch) * uint64_t(inputIds.dims[1]) * uint64_t(this->embed_dim) <=
@@ -12337,6 +12482,12 @@ namespace fastllm {
                         if (threadTpRank == 0) {
                             AssertInFastLLM(FastllmCudaQwen4GatherBf16Embed(inputIds, embW, embBf16),
                                             "Qwen4 BF16 embedding gather failed.");
+                            if (!appliedVisualPatch) {
+                                AssertInFastLLM(FastllmCudaQwen4ScatterVisualFp32ToBf16(
+                                    embBf16, visualPatch->tokenOffsets.data(), visualPatch->visualFp32.data(),
+                                    int(visualPatch->tokenOffsets.size()), visualPatch->hiddenSize),
+                                    "Qwen4 BF16 visual feature scatter failed.");
+                            }
                         } else {
                             embBf16.dataType = BFLOAT16;
                             embBf16.UpdateUnitSize();
@@ -12350,6 +12501,7 @@ namespace fastllm {
                         AssertInFastLLM(FastllmCudaQwen4Bf16ToFp32Repeat4(embBf16, *hiddenStates),
                                         "Qwen4 BF16->FP32 repeat4 embedding failed.");
                         repeatedEmbedding = true;
+                        appliedVisualPatch = true;
                     } else {
                         if (threadTpRank == 0) {
                             Embedding(inputIds, embW, embedding);
@@ -12376,6 +12528,7 @@ namespace fastllm {
                         embedding);
                 }
             }
+            AssertInFastLLM(appliedVisualPatch, "Qwen4-Exp visual patch could not be applied on this embedding path.");
             if (!repeatedEmbedding) {
                 embedding.Reshape({batch, inputIds.dims[1], 1, this->embed_dim});
                 Repeat(embedding, 2, this->hcCount, *hiddenStates);
