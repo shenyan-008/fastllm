@@ -6826,10 +6826,11 @@ bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+template <typename OutT = float>
 __global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
-    float * __restrict__ C, int batch, int topk, int k) {
+    OutT * __restrict__ C, int batch, int topk, int k) {
     const int task = blockIdx.y;
     const int tok = task / topk;
     if (tok >= batch) return;
@@ -6840,7 +6841,10 @@ __global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWar
     const int p = pBase + hw;
     const int expert = indices[task];
     if (expert < 0) {
-        if (p < k && hl == 0) C[static_cast<size_t>(task) * k + p] = 0.0f;
+        if (p < k && hl == 0) {
+            if constexpr (std::is_same<OutT, half>::value) C[static_cast<size_t>(task) * k + p] = __float2half_rn(0.0f);
+            else C[static_cast<size_t>(task) * k + p] = 0.0f;
+        }
         return;
     }
 
@@ -6907,7 +6911,9 @@ __global__ __launch_bounds__(64, 16) void FastllmSm75SmallBatchTopKSwigluHalfWar
     if (hl == 0) {
         const float gate = gAcc * 256.0f;
         const float up   = uAcc * 256.0f;
-        C[static_cast<size_t>(task) * k + p] = (gate / (1.0f + __expf(-gate))) * up;
+        const float val = (gate / (1.0f + __expf(-gate))) * up;
+        if constexpr (std::is_same<OutT, half>::value) C[static_cast<size_t>(task) * k + p] = __float2half_rn(val);
+        else C[static_cast<size_t>(task) * k + p] = val;
     }
 }
 
@@ -7283,8 +7289,9 @@ __global__ __launch_bounds__(128, 8) void FastllmSm75SmallBatchTop8DownUniqueAdd
 }
 
 // Half-warp (16 lanes x uint2 = 8 bytes/lane) + SMEM expert metadata + 8-way ILP for any small batch, topk=8, m=128.
+template <typename InT = float>
 __global__ __launch_bounds__(128, 8) void FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel(
-    const float * __restrict__ A, const int32_t * __restrict__ indices,
+    const InT * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
     const float * __restrict__ sharedFp32, half * __restrict__ C,
     const float * __restrict__ scores, int hidden) {
@@ -7322,16 +7329,29 @@ __global__ __launch_bounds__(128, 8) void FastllmSm75SmallBatchTop8DownReduceAdd
         const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
         return *reinterpret_cast<const half2 *>(&h);
     };
-    const float *aBase = A + static_cast<size_t>(taskBase) * 128 + off;
+    const InT *aBase = A + static_cast<size_t>(taskBase) * 128 + off;
     auto dot8 = [&](uint2 wb, int s) -> float {
         if (!sW[s]) return 0.0f;
-        const float *ap = aBase + s * 128;
-        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
-        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
-        half2 acc2 = __hmul2(fp8H2(wb.x, 0), __floats2half2_rn(a0.x, a0.y));
-        acc2 = __hfma2(fp8H2(wb.x, 1), __floats2half2_rn(a0.z, a0.w), acc2);
-        acc2 = __hfma2(fp8H2(wb.y, 0), __floats2half2_rn(a1.x, a1.y), acc2);
-        acc2 = __hfma2(fp8H2(wb.y, 1), __floats2half2_rn(a1.z, a1.w), acc2);
+        half2 acc2;
+        if constexpr (std::is_same<InT, half>::value) {
+            const uint4 aPacked = __ldg(reinterpret_cast<const uint4 *>(aBase + s * 128));
+            const half2 ah0 = *reinterpret_cast<const half2 *>(&aPacked.x);
+            const half2 ah1 = *reinterpret_cast<const half2 *>(&aPacked.y);
+            const half2 ah2 = *reinterpret_cast<const half2 *>(&aPacked.z);
+            const half2 ah3 = *reinterpret_cast<const half2 *>(&aPacked.w);
+            acc2 = __hmul2(fp8H2(wb.x, 0), ah0);
+            acc2 = __hfma2(fp8H2(wb.x, 1), ah1, acc2);
+            acc2 = __hfma2(fp8H2(wb.y, 0), ah2, acc2);
+            acc2 = __hfma2(fp8H2(wb.y, 1), ah3, acc2);
+        } else {
+            const float *ap = aBase + s * 128;
+            const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
+            const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
+            acc2 = __hmul2(fp8H2(wb.x, 0), __floats2half2_rn(a0.x, a0.y));
+            acc2 = __hfma2(fp8H2(wb.x, 1), __floats2half2_rn(a0.z, a0.w), acc2);
+            acc2 = __hfma2(fp8H2(wb.y, 0), __floats2half2_rn(a1.x, a1.y), acc2);
+            acc2 = __hfma2(fp8H2(wb.y, 1), __floats2half2_rn(a1.z, a1.w), acc2);
+        }
         const float2 sf = __half22float2(acc2);
         return (sf.x + sf.y) * sSc[s];
     };
@@ -7430,12 +7450,19 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
         const char *e = std::getenv("FASTLLM_SM75_UNIQUE_DOWN_DECODE");
         return !(e && e[0] == '0');
     }();
+    static const bool useDecFp16Mid = []() {
+        const char *e = std::getenv("FASTLLM_SM75_MOE_DEC_FP16_MID");
+        return !(e && e[0] == '0');
+    }();
     const bool useFp16Middle = useUnique && useUniqueDown &&
         hidden == 2048 && top == 8 && inter == 128 && (hidden % 8) == 0 &&
         rows >= 2 && rows <= 8 && (uintptr_t(input.cudaData) & 15) == 0;
+    const bool useRow1Fp16Middle = useDecFp16Mid && !useFp16Middle &&
+        rows == 1 && hidden == 2048 && top == 8 && inter == 128 &&
+        (hidden % 8) == 0 && (uintptr_t(input.cudaData) & 15) == 0;
     middle.dataDevice = output.dataDevice = input.dataDevice;
     middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
-    middle.dataType = useFp16Middle ? FLOAT16 : FLOAT32;
+    middle.dataType = (useFp16Middle || useRow1Fp16Middle) ? FLOAT16 : FLOAT32;
     middle.UpdateUnitSize();
     output.dataType = FLOAT16;
     output.UpdateUnitSize();
@@ -7491,8 +7518,15 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
                     slots.gate, slots.gateScales,
                     static_cast<float *>(middle.cudaData), rows, top, inter);
         }
+    } else if (useRow1Fp16Middle) {
+        FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel<half>
+            <<<dim3(inter / 4, rows * top), 64, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(input.cudaData),
+                static_cast<const int32_t *>(indices.cudaData),
+                slots.gate, slots.gateScales,
+                static_cast<half *>(middle.cudaData), rows, top, inter);
     } else if (hidden == 2048 && (uintptr_t(input.cudaData) & 15) == 0) {
-        FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel
+        FastllmSm75SmallBatchTopKSwigluHalfWarp2048Fp32Kernel<float>
             <<<dim3(inter / 4, rows * top), 64, 0, cudaStreamPerThread>>>(
                 static_cast<const float *>(input.cudaData),
                 static_cast<const int32_t *>(indices.cudaData),
@@ -7540,8 +7574,17 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
                 LAUNCH_SM75_DOWN_UNIQ(8);
             }
 #undef LAUNCH_SM75_DOWN_UNIQ
+        } else if (useRow1Fp16Middle) {
+            FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel<half>
+                <<<dim3(hidden / 8, rows), 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(middle.cudaData),
+                    static_cast<const int32_t *>(indices.cudaData),
+                    slots.down, slots.downScales,
+                    static_cast<const float *>(sharedFp32.cudaData),
+                    static_cast<half *>(output.cudaData),
+                    static_cast<const float *>(scores.cudaData), hidden);
         } else {
-            FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel
+            FastllmSm75SmallBatchTop8DownReduceAddSharedFp16HalfWarpKernel<float>
                 <<<dim3(hidden / 8, rows), 128, 0, cudaStreamPerThread>>>(
                     static_cast<const float *>(middle.cudaData),
                     static_cast<const int32_t *>(indices.cudaData),

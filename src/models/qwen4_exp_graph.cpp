@@ -160,16 +160,55 @@ namespace fastllm {
         const std::string indexer = attention + "indexer.";
         Data typed, projected;
         Qwen4AttentionInput(input, typed, dataType);
-        // The two projections read the same packed input and have disjoint outputs.
-        // Their scratch lifetimes are recorded by the common graph scheduler.
-        const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
-        Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
-        if (projectionRegion) {
-            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
-            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+        bool fusedQsa4 = false;
+#if !defined(USE_ROCM)
+        static const bool enableQsaFuse4 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_QSA_FUSE4_PREP");
+            return !(e && e[0] == '0');
+        }();
+        if (enableQsaFuse4 && !projectionsReady && FastllmCudaRuntimeArch() == 75 &&
+            typed.dataDevice == DataDevice::CUDA && typed.dataType == DataType::FLOAT16 &&
+            typed.cudaData != nullptr && !typed.multiDeviceData &&
+            typed.dims.size() >= 2) {
+            const int qsaRows = int(typed.Count(0) / typed.dims.back());
+            if (qsaRows >= 1 && qsaRows <= 8) {
+                Data &qW = weight[attention + "q_proj.weight"];
+                Data &kW = weight[attention + "k_proj.weight"];
+                Data &vW = weight[attention + "v_proj.weight"];
+                Data &iW = weight[indexer + "index_qk_proj.weight"];
+                const int dev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds[0];
+                const Data *ws[4] = {&qW, &kW, &vW, &iW};
+                Data *os[4] = {projections.queryGate, projections.key, projections.value, &projected};
+                bool okPrep = true;
+                for (int wi = 0; wi < 4; ++wi) {
+                    if (ws[wi]->dataDevice != DataDevice::CUDA || ws[wi]->cudaData == nullptr ||
+                        ws[wi]->dims.size() != 2 || ws[wi]->dims[1] != typed.dims.back() ||
+                        (ws[wi]->dataType != DataType::FLOAT16 && ws[wi]->dataType != DataType::FP8_E4M3_BLOCK_128)) {
+                        okPrep = false; break;
+                    }
+                    auto od = typed.dims; od.back() = ws[wi]->dims[0];
+                    if (!qwen4::PrepareOutput(*os[wi], DataType::FLOAT16, od, dev)) {
+                        okPrep = false; break;
+                    }
+                }
+                if (okPrep) {
+                    fusedQsa4 = FastllmCudaHalfMultiLinear(typed, ws, os, 4);
+                }
+            }
         }
-        if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
-        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
+#endif
+        if (!fusedQsa4) {
+            // The two projections read the same packed input and have disjoint outputs.
+            // Their scratch lifetimes are recorded by the common graph scheduler.
+            const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
+            Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
+            if (projectionRegion) {
+                FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
+                FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+            }
+            if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
+            if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
+        }
         auto &qn = weight[attention + "q_norm.weight"];
         auto &kn = weight[attention + "k_norm.weight"];
         auto &iqn = weight[indexer + "q_layernorm.weight"];

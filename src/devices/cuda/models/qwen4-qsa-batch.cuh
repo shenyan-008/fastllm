@@ -1801,7 +1801,15 @@ bool FastllmCudaQwen4QSABatchGraph(
         gFull.heads = 8;
         AttentionCase opPair{&packs, gFull, (const half*)fullQuery.cudaData, (const half*)queryGate.cudaData,
             (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData, rows, true, nullptr, fp8KV};
-        LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        static const bool useQsaDecC32 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_QSA_DEC_C32");
+            return !(e && e[0] == '0');
+        }();
+        if (useQsaDecC32 && rows <= 2 && FastllmCudaRuntimeArch() == 75) {
+            LaunchAttentionTCPairSplit<256, 8, 32>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        } else {
+            LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        }
         AssertInFastLLM(cudaGetLastError() == cudaSuccess &&
             FastllmCudaCustomPairMergeOLseGate4(localO.cudaData, localML.cudaData,
                 queryGate.cudaData, output.cudaData, rows, device),
@@ -2004,7 +2012,15 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         AttentionCase opPair{nullptr, gFull, (const half*)fullQuery.cudaData, (const half*)queryGate.cudaData,
             (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,
             rows, true, &indirectPacks, fp8KV};
-        LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        static const bool useQsaDecC32 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_QSA_DEC_C32");
+            return !(e && e[0] == '0');
+        }();
+        if (useQsaDecC32 && rows <= 2 && FastllmCudaRuntimeArch() == 75) {
+            LaunchAttentionTCPairSplit<256, 8, 32>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        } else {
+            LaunchAttentionTCPairSplit<256, 8, 64>(opPair, (half*)localO.cudaData, (float2*)localML.cudaData);
+        }
         AssertInFastLLM(cudaGetLastError() == cudaSuccess &&
             FastllmCudaCustomPairMergeOLseGate4(localO.cudaData, localML.cudaData,
                 queryGate.cudaData, output.cudaData, rows, device),

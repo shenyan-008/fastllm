@@ -11,6 +11,15 @@
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
+bool FastllmCudaQwen4FusedRouterSharedFp8(
+        const fastllm::Data &input,
+        fastllm::Data &routerWeight,
+        fastllm::Data &gateUpWeight,
+        fastllm::Data &downWeight,
+        fastllm::Data &gateWeight,
+        int topk, bool normTopk, float routeScale,
+        fastllm::Data &outIndex, fastllm::Data &outScore,
+        fastllm::Data &sharedOut);
 namespace fastllm {
 bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
         const Data &input, const Data &indices, const Data &scores,
@@ -209,6 +218,20 @@ namespace fastllm {
 #endif
         Data sharedGateUp, sharedHidden, sharedGate;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        bool usedFusedRouterShared = false;
+        if (!prepared && !projectedShared && flattened.dims.size() == 2 &&
+            flattened.dims[0] >= 1 && flattened.dims[0] <= 8 &&
+            FastllmCudaQwen4FusedRouterSharedFp8(
+                flattened, weight[mlp + "gate.weight"],
+                weight[mlp + "shared_expert.gateup_proj.weight"],
+                weight[mlp + "shared_expert.down_proj.weight"],
+                weight[mlp + "shared_expert_gate.weight"],
+                num_experts_per_tok, norm_topk_prob, routed_scaling_factor,
+                index, score, sharedOutput)) {
+            projectedShared = true;
+            fusedRoutedMain = true;
+            usedFusedRouterShared = true;
+        }
         const bool earlySharedFork = !prepared && !projectedShared &&
             FastllmCudaGraphIsCapturingFast() && flattened.dims[0] <= 8;
         if (earlySharedFork) {
@@ -218,6 +241,7 @@ namespace fastllm {
             FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
         }
 #else
+        constexpr bool usedFusedRouterShared = false;
         constexpr bool earlySharedFork = false;
 #endif
         if (prepared) {
@@ -254,7 +278,7 @@ namespace fastllm {
 #endif
         }
 #ifdef USE_CUDA
-        if (!earlySharedFork) {
+        if (!earlySharedFork && !usedFusedRouterShared) {
             FastllmCudaGraphMarkParallelFork(deviceLayer);
             if (prepared) sharedGraph();
             else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput);
@@ -264,7 +288,7 @@ namespace fastllm {
         if (threadTpRank >= 0 && moeWeights.size() >= 4 && moeWeights[2] && moeWeights[3] &&
             moeWeights[2]->dims == std::vector<int>({0, input.dims.back()}) &&
             moeWeights[3]->dims == std::vector<int>({input.dims.back(), 0})) {
-            FastllmCudaGraphMarkParallelJoin(deviceLayer);
+            if (!usedFusedRouterShared) FastllmCudaGraphMarkParallelJoin(deviceLayer);
             if (bf16Reduction) ToDataType(sharedOutput, output, BFLOAT16);
             else if (fp16Reduction) ToDataType(sharedOutput, output, FLOAT16);
             else output.CopyFrom(sharedOutput);
@@ -337,7 +361,8 @@ namespace fastllm {
             sharedOutput.dataType == FLOAT32 &&
             FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(expertInput, index, score, sharedOutput,
                                                              w1, output, moeWeights.data(),
-                                                             (int)moeWeights.size(), deviceLayer)) {
+                                                             (int)moeWeights.size(),
+                                                             usedFusedRouterShared ? -1 : deviceLayer)) {
             const auto mT3 = subNow();
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
@@ -374,7 +399,7 @@ namespace fastllm {
                                                       output, moeWeights.data(),
                                                       (int)moeWeights.size())) {
                 const auto mT3 = subNow();
-                FastllmCudaGraphMarkParallelJoin(deviceLayer);
+                if (!usedFusedRouterShared) FastllmCudaGraphMarkParallelJoin(deviceLayer);
                 output.Reshape(input.dims);
                 ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
                 if (reduceOutput) ThreadTpAllReduce(output);
@@ -402,7 +427,8 @@ namespace fastllm {
             sharedOutput.dataType == FLOAT32 &&
             FastllmCudaTryNvfp4MarlinAddShared(expertInput, index, score, sharedOutput,
                                                output, w1, w2, moeWeights.data(),
-                                               (int)moeWeights.size(), deviceLayer, true)) {
+                                               (int)moeWeights.size(),
+                                               usedFusedRouterShared ? -1 : deviceLayer, true)) {
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
             if (reduceOutput) ThreadTpAllReduce(output);
@@ -413,7 +439,8 @@ namespace fastllm {
             Data &moeTarget = tpReduceBf16 ? localAccum : routedOutput;
             if (FastllmCudaTryBlock16MoeAddShared(expertInput, index, score, sharedOutput,
                                                   moeTarget, w1, w2,
-                                                  moeWeights.data(), (int)moeWeights.size(), deviceLayer)) {
+                                                  moeWeights.data(), (int)moeWeights.size(),
+                                                  usedFusedRouterShared ? -1 : deviceLayer)) {
                 moeTarget.Reshape(input.dims);
                 ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
                 if (reduceOutput) {
@@ -431,7 +458,7 @@ namespace fastllm {
                      ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
         const auto mT3d = subNow();
 #ifdef USE_CUDA
-        FastllmCudaGraphMarkParallelJoin(deviceLayer);
+        if (!usedFusedRouterShared) FastllmCudaGraphMarkParallelJoin(deviceLayer);
 #endif
         routedOutput.Reshape(input.dims);
         sharedOutput.Reshape(input.dims);
