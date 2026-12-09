@@ -1044,6 +1044,169 @@ void FastllmCustomPushTop1MergeKernel4(
     }
 }
 
+// Stage 3 W2-4: 56-CTA Vectorized float4 Top-1 Partial + 0-Stack 4-GPU Multi-Row P2P Argmax Merge.
+// Replaces 4-CTA FastllmLayerNormKernelTop1 (~180us) + 4 CPU barriers + 2KB D2H with ~9us total GPU time!
+__global__ __launch_bounds__(256, 4)
+void FastllmSm75LogitsTop1PartialKernel(
+        const float * __restrict__ logits, int width, int numChunks,
+        uint2 * __restrict__ partials) {
+    const int row = blockIdx.y;
+    const int chunk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int vecWidth = width >> 2;
+    const int chunkVecs = (vecWidth + numChunks - 1) / numChunks;
+    const int vStart = chunk * chunkVecs;
+    const int vEnd = (vStart + chunkVecs < vecWidth) ? (vStart + chunkVecs) : vecWidth;
+    const float *rowPtr = logits + size_t(row) * width;
+
+    float bestVal = -3.402823466e+38f;
+    int bestIdx = 0;
+    bool hasVal = false;
+    auto upd = [&](float v, int idx) {
+        if (!hasVal || v > bestVal || (v == bestVal && idx < bestIdx)) {
+            bestVal = v;
+            bestIdx = idx;
+            hasVal = true;
+        }
+    };
+    if (((uintptr_t)rowPtr & 15u) == 0u) {
+        const float4 *rowVec = reinterpret_cast<const float4 *>(rowPtr);
+        for (int v = vStart + tid; v < vEnd; v += 256) {
+            const float4 f = __ldg(rowVec + v);
+            const int base = v << 2;
+            upd(f.x, base + 0);
+            upd(f.y, base + 1);
+            upd(f.z, base + 2);
+            upd(f.w, base + 3);
+        }
+    } else {
+        for (int v = vStart + tid; v < vEnd; v += 256) {
+            const int base = v << 2;
+            upd(__ldg(rowPtr + base + 0), base + 0);
+            upd(__ldg(rowPtr + base + 1), base + 1);
+            upd(__ldg(rowPtr + base + 2), base + 2);
+            upd(__ldg(rowPtr + base + 3), base + 3);
+        }
+    }
+    if (chunk == numChunks - 1) {
+        const int idx = (vecWidth << 2) + tid;
+        if (idx < width) upd(__ldg(rowPtr + idx), idx);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bestVal, d);
+        const int oi = __shfl_xor_sync(0xffffffffu, bestIdx, d);
+        const int oh = __shfl_xor_sync(0xffffffffu, hasVal ? 1 : 0, d);
+        if (oh && (!hasVal || ov > bestVal || (ov == bestVal && oi < bestIdx))) {
+            bestVal = ov;
+            bestIdx = oi;
+            hasVal = true;
+        }
+    }
+    __shared__ float sVal[8];
+    __shared__ int sIdx[8];
+    __shared__ int sHas[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        sVal[warp] = bestVal;
+        sIdx[warp] = bestIdx;
+        sHas[warp] = hasVal ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = sVal[0];
+        int bi = sIdx[0];
+        int bh = sHas[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sHas[w] && (!bh || sVal[w] > bv || (sVal[w] == bv && sIdx[w] < bi))) {
+                bv = sVal[w];
+                bi = sIdx[w];
+                bh = 1;
+            }
+        }
+        partials[row * numChunks + chunk] = make_uint2(static_cast<uint32_t>(bi), __float_as_uint(bv));
+    }
+}
+
+__global__ __launch_bounds__(32, 4)
+void FastllmCustomPushFastTop1MergeMultiRowKernel4(
+        const uint2 * __restrict__ partials, int numChunks, int vocabOffset, int rows,
+        int32_t * __restrict__ outTokenIds,
+        char * __restrict__ localBuf,
+        char * __restrict__ peerBufA, char * __restrict__ peerBufB, char * __restrict__ peerBufC,
+        CustomArPush16BFlag4 * __restrict__ flagA,
+        CustomArPush16BFlag4 * __restrict__ flagB,
+        CustomArPush16BFlag4 * __restrict__ flagC,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rank) {
+    const int lane = threadIdx.x;
+    uint32_t tag = 0;
+    if (lane == 0) {
+        tag = selfFlag->step[0] + 1;
+        selfFlag->step[0] = tag;
+    }
+    tag = __shfl_sync(0xffffffffu, tag, 0);
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
+
+    uint2 myPair = make_uint2(0u, 0u);
+    if (lane < rows) {
+        const uint2 *rp = partials + lane * numChunks;
+        uint2 best = __ldg(rp);
+        int bestIdx = static_cast<int>(best.x);
+        float bestVal = __uint_as_float(best.y);
+        for (int c = 1; c < numChunks; ++c) {
+            const uint2 cand = __ldg(rp + c);
+            const int ci = static_cast<int>(cand.x);
+            const float cv = __uint_as_float(cand.y);
+            if (cv > bestVal || (cv == bestVal && ci < bestIdx)) {
+                bestVal = cv;
+                bestIdx = ci;
+            }
+        }
+        myPair = make_uint2(static_cast<uint32_t>(bestIdx + vocabOffset), __float_as_uint(bestVal));
+        const size_t off = base + size_t(rank) * kCustomArPush16BSlotBytes + size_t(lane) * sizeof(uint2);
+        *reinterpret_cast<uint2 *>(peerBufA + off) = myPair;
+        *reinterpret_cast<uint2 *>(peerBufB + off) = myPair;
+        *reinterpret_cast<uint2 *>(peerBufC + off) = myPair;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        CustomArStoreRelease(&flagA->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][(rank + 1) & 3]) != tag) {}
+    } else if (lane == 1) {
+        CustomArStoreRelease(&flagB->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][(rank + 2) & 3]) != tag) {}
+    } else if (lane == 2) {
+        CustomArStoreRelease(&flagC->arrive[frame][0][rank], tag);
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][(rank + 3) & 3]) != tag) {}
+    }
+    __syncthreads();
+    if (lane < rows) {
+        auto mergeOne = [](uint2 cand, int &bestId, float &bestVal) {
+            const int cid = static_cast<int>(cand.x);
+            const float cval = __uint_as_float(cand.y);
+            if (cval > bestVal || (cval == bestVal && cid < bestId)) {
+                bestId = cid;
+                bestVal = cval;
+            }
+        };
+        const size_t rOff = size_t(lane) * sizeof(uint2);
+        const uint2 p0 = (rank == 0) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 0 * kCustomArPush16BSlotBytes + rOff));
+        const uint2 p1 = (rank == 1) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 1 * kCustomArPush16BSlotBytes + rOff));
+        const uint2 p2 = (rank == 2) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 2 * kCustomArPush16BSlotBytes + rOff));
+        const uint2 p3 = (rank == 3) ? myPair : __ldcg(reinterpret_cast<const uint2 *>(localBuf + base + 3 * kCustomArPush16BSlotBytes + rOff));
+        int bestId = static_cast<int>(p0.x);
+        float bestVal = __uint_as_float(p0.y);
+        mergeOne(p1, bestId, bestVal);
+        mergeOne(p2, bestId, bestVal);
+        mergeOne(p3, bestId, bestVal);
+        outTokenIds[lane] = bestId;
+    }
+}
+
 struct CustomArSampleCtrl {
     float *rank0SavedRow;
     float *rank0LseOut;
@@ -5525,6 +5688,38 @@ bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
         state.hcPushFlags,
         state.hcPushFlags.flag[rank],
         rank, state.hcPushPtrs);
+    if (cudaGetLastError() != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaCustomPushFastTop1Verify4(const float *logits, int width, int vocabOffset, int rows,
+                                          void *partialsBuf, void *outTokenIds, int deviceId) {
+    if (!logits || !partialsBuf || !outTokenIds || width <= 0 || rows <= 0 || rows > 32) return false;
+    CustomArState &state = GetCustomArState();
+    if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
+        return false;
+    }
+    int rank = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (state.devices[i] == deviceId) { rank = i; break; }
+    }
+    if (rank < 0) return false;
+    const int numChunks = std::max(1, std::min(32, 56 / rows));
+    const int rA = (rank + 1) & 3;
+    const int rB = (rank + 2) & 3;
+    const int rC = (rank + 3) & 3;
+    FastllmSm75LogitsTop1PartialKernel<<<dim3(numChunks, rows), 256, 0, cudaStreamPerThread>>>(
+        logits, width, numChunks, reinterpret_cast<uint2 *>(partialsBuf));
+    FastllmCustomPushFastTop1MergeMultiRowKernel4<<<1, 32, 0, cudaStreamPerThread>>>(
+        reinterpret_cast<const uint2 *>(partialsBuf), numChunks, vocabOffset, rows,
+        reinterpret_cast<int32_t *>(outTokenIds),
+        state.hcPushPtrs.buf[rank],
+        state.hcPushPtrs.buf[rA], state.hcPushPtrs.buf[rB], state.hcPushPtrs.buf[rC],
+        state.hcPushFlags.flag[rA], state.hcPushFlags.flag[rB], state.hcPushFlags.flag[rC],
+        state.hcPushFlags.flag[rank], rank);
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

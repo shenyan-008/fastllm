@@ -225,10 +225,15 @@ namespace fastllm {
                 (downWeight.dataType == DataType::FLOAT16 ||
                  (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 && normRows >= 1 && normRows <= 8)) &&
                 injectionWeight.dataType == DataType::FLOAT16;
+            static const bool allowFp8HalfStorage = []() {
+                const char *e = std::getenv("FASTLLM_SM75_HYPER_PROJ_FP16_IN");
+                return !(e && e[0] == '0');
+            }();
             const bool useProjectionStorage =
                 projectionStorage != nullptr &&
                 projectionStorage->dataType == DataType::FLOAT16 &&
-                downWeight.dataType == DataType::FLOAT16 &&
+                (downWeight.dataType == DataType::FLOAT16 ||
+                 (allowFp8HalfStorage && downWeight.dataType == DataType::FP8_E4M3_BLOCK_128)) &&
                 injectionWeight.dataType == DataType::FLOAT16;
             if (halfProjectionWeights &&
                 (normalized.dataType == DataType::FLOAT32 ||

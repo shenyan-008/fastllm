@@ -5609,10 +5609,11 @@ namespace fastllm {
             ? input.dataType : (DataType)outputTypeIt->second;
         const int rows = input.dims.empty() || input.dims.back() <= 0
             ? 0 : (int)(input.Count(0) / input.dims.back());
-        const bool okDownType = downWeight.dataType == DataType::FLOAT16 ||
-            (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+        const bool fp8DownOk = (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
              rows >= 1 && rows <= 8 && (downWeight.dims.size() == 2) &&
-             (downWeight.dims[1] % 128) == 0 && input.dataType == DataType::FLOAT32);
+             (downWeight.dims[1] % 128) == 0 &&
+             (input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16));
+        const bool okDownType = downWeight.dataType == DataType::FLOAT16 || fp8DownOk;
         if (outputType != DataType::FLOAT32 ||
             !okDownType ||
             injectionWeight.dataType != DataType::FLOAT16 ||
@@ -5624,7 +5625,7 @@ namespace fastllm {
             return false;
         }
         return input.dataType == DataType::FLOAT32 ||
-               (input.dataType == DataType::FLOAT16 && rows >= 8);
+               (input.dataType == DataType::FLOAT16 && (rows >= 8 || fp8DownOk));
     }
 
     void CudaQwen4HyperProjectOp::Run(

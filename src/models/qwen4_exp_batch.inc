@@ -1672,7 +1672,73 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const int width = range.second - range.first;
         const int capacity = FastllmCudaLogitsTopKCapacity;
         const int device = tp.devices[threadTpRank];
-        bool allNativeSparse = nativeSampled;
+        bool fastVerifyTop1Done = false;
+#if !defined(USE_ROCM)
+        static const bool useFastVerifyTop1 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_VERIFY_GRAPH_TOP1");
+            return !(e && e[0] == '0');
+        }();
+        bool canFastVerifyTop1 = useFastVerifyTop1 && allVerifying && worldSize == 4 &&
+            rows > 0 && rows <= 32 && logits.dims.back() == width &&
+            logits.Count(0) == uint64_t(rows) * width &&
+            FastllmCudaCustomPushTop1Merge4Ready(device);
+        for (size_t i = 0; i < frames.size() && canFastVerifyTop1; ++i) {
+            const auto &f = *frames[i]->work;
+            const auto &cfg = f.generationConfig;
+            if (!cfg.IsSimpleGreedy() || cfg.output_logits || cfg.output_token_least > 0 ||
+                std::fabs(cfg.repeat_penalty - 1.0f) > 1e-6f ||
+                cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty()) {
+                canFastVerifyTop1 = false;
+                break;
+            }
+        }
+        if (canFastVerifyTop1) {
+            Qwen4CudaDeviceGuard vguard({device});
+            AssertInFastLLM(
+                Qwen4PrepareDecodeGraphWorkspace(graph->samplingTopK, INT32, {rows, 64}, device) &&
+                Qwen4PrepareDecodeGraphWorkspace(graph->samplingScratch, INT32, {rows}, device),
+                "Qwen4 TP4 fast verify Top-1 workspace alloc failed");
+            for (size_t i = 0; i < frames.size(); ++i) {
+                auto &f = *frames[i]->work;
+                if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
+            }
+            AssertInFastLLM(
+                FastllmCudaCustomPushFastTop1Verify4(
+                    static_cast<const float *>(logits.cudaData), width, range.first, rows,
+                    graph->samplingTopK.cudaData, graph->samplingScratch.cudaData, device),
+                "Qwen4 TP4 fast vectorized verify Top-1 merge failed");
+            struct PinnedVerifyTop1Host {
+                int32_t *ptr = nullptr;
+                ~PinnedVerifyTop1Host() { if (ptr) FastllmCudaHostFree(ptr); }
+                int32_t *Get() {
+                    if (!ptr) ptr = static_cast<int32_t *>(FastllmCudaTryHostMalloc(32 * sizeof(int32_t)));
+                    return ptr;
+                }
+            };
+            static thread_local PinnedVerifyTop1Host pinnedTop1;
+            int32_t stackIds[32];
+            int32_t *hostIds = pinnedTop1.Get();
+            const size_t copyBytes = size_t(rows) * sizeof(int32_t);
+            if (hostIds && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                    hostIds, graph->samplingScratch.cudaData, copyBytes)) {
+                FastllmCudaSyncCurrentThreadStream();
+            } else {
+                FastllmCudaCopyFromDeviceToHost(stackIds, graph->samplingScratch.cudaData, copyBytes);
+                hostIds = stackIds;
+            }
+            for (size_t b = 0; b < frames.size(); ++b) {
+                auto &f = *frames[b]->work;
+                f.allVerificationTokens->resize(commonSeq);
+                for (int step = 0; step < commonSeq; ++step) {
+                    (*f.allVerificationTokens)[step] = hostIds[starts[b] + step];
+                }
+                f.verificationPrecomputed = true;
+            }
+            fastVerifyTop1Done = true;
+        }
+#endif
+        bool allNativeSparse = !fastVerifyTop1Done && nativeSampled;
         for (size_t i = 0; i < frames.size() && allNativeSparse; ++i) {
             const auto &f = *frames[i]->work;
             const auto *mtp = f.requestState ? f.requestState->mtpState.get() : nullptr;
@@ -1680,7 +1746,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 allNativeSparse = false;
             }
         }
-        bool canSparse = allVerifying && (!nativeSampled || allNativeSparse) && width >= capacity &&
+        bool canSparse = !fastVerifyTop1Done && allVerifying && (!nativeSampled || allNativeSparse) && width >= capacity &&
             logits.dims.back() == width && logits.Count(0) == uint64_t(rows) * width;
         std::vector<FastllmCudaTopKRow> topkInputs;
         if (canSparse) topkInputs.reserve(rows);
@@ -1707,8 +1773,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             Qwen4PrepareDecodeGraphWorkspace(graph->samplingTopK, INT32, {int(candCount * 2)}, device);
 
         bool sparseDone = false;
-        const bool doSparse = ThreadTpAllTrue(canSparse);
-        if (doSparse || ThreadTpAllTrue(allVerifying)) {
+        const bool doSparse = !fastVerifyTop1Done && ThreadTpAllTrue(canSparse);
+        if (!fastVerifyTop1Done && (doSparse || ThreadTpAllTrue(allVerifying))) {
             if (doSparse) {
                 Qwen4CudaDeviceGuard vguard({device});
                 for (size_t i = 0; i < frames.size(); ++i) {
@@ -2662,18 +2728,24 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     if (doBatchMtpProf && !drafts.empty()) {
         const auto bmT3 = bmNow();
         auto bmMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-        static int bmSteps = 0, bmToks = 0;
+        static int bmSteps = 0, bmToks = 0, bmProp = 0, bmAcc = 0;
         static double bmVer = 0, bmFin = 0, bmDrf = 0;
         bmSteps++;
-        bmToks += int(drafts[0]->output.size());
+        const int curToks = int(drafts[0]->output.size());
+        const int curProp = int(drafts[0]->state->mtpState->proposals.size());
+        bmToks += curToks;
+        bmAcc += std::max(0, curToks - 1);
+        bmProp += curProp;
         bmVer += bmMs(bmT0, bmT1);
         bmFin += bmMs(bmT1, bmT2);
         bmDrf += bmMs(bmT2, bmT3);
         if (bmSteps % 20 == 0) {
             const double avgStep = (bmVer + bmFin + bmDrf) / bmSteps;
             const double avgTok = double(bmToks) / bmSteps;
-            printf("[Qwen4BatchMtpProf] steps=%d avgAccept=%.2f | verify=%.2fms finish=%.2fms draft=%.2fms total=%.2fms => %.1f tok/s\n",
-                   bmSteps, avgTok, bmVer / bmSteps, bmFin / bmSteps, bmDrf / bmSteps, avgStep,
+            const double avgK = double(bmProp) / bmSteps;
+            const double hitPct = bmProp > 0 ? (100.0 * double(bmAcc) / double(bmProp)) : 0.0;
+            printf("[Qwen4BatchMtpProf] steps=%d avgAccept=%.2f avgK=%.2f hit=%.1f%% | verify=%.2fms finish=%.2fms draft=%.2fms total=%.2fms => %.1f tok/s\n",
+                   bmSteps, avgTok, avgK, hitPct, bmVer / bmSteps, bmFin / bmSteps, bmDrf / bmSteps, avgStep,
                    avgStep > 0 ? (avgTok * 1000.0 / avgStep) : 0.0);
             fflush(stdout);
         }
@@ -2754,7 +2826,11 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         const auto prevOwned = ownedDraftGraph;
         if (PrepareBatchGraph(ownedDraftGraph, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = ownedDraftGraph.get();
         if (ownedDraftGraph != prevOwned) pool.Store(phaseId, indKey, ownedDraftGraph);
-        if (threadTpRank >= 0 && !ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
+        static const bool useFastDraftChain = []() {
+            const char *e = std::getenv("FASTLLM_SM75_DRAFT_FAST_CHAIN");
+            return !(e && e[0] == '0');
+        }();
+        if ((dc == nullptr || !useFastDraftChain) && threadTpRank >= 0 && !ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
     }
     if (!graph && dc == nullptr) {
         RequestBatchState::Key key;
@@ -3376,18 +3452,71 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         if (chainOk) {
             mtp.proposals.resize(count);
             if (mtp.sampleProposal) mtp.proposalCount = count;
-            FastllmCudaCopyFromDeviceToHost(
-                mtp.proposals.data(), mtp.sampledTokenIds.cudaData, size_t(count) * sizeof(int32_t));
-            if (useSparseSampled) {
-                mtp.sparseProposal = true;
-                if (threadTpRank == 0) {
-                    const size_t totalSparse = size_t(count) * FastllmCudaLogitsTopKCapacity;
-                    mtp.sparseProposalIds.resize(totalSparse);
-                    mtp.sparseProposalProbs.resize(totalSparse);
+            static const bool useFastDraftChain = []() {
+                const char *e = std::getenv("FASTLLM_SM75_DRAFT_FAST_CHAIN");
+                return !(e && e[0] == '0');
+            }();
+            if (useFastDraftChain && count <= 32) {
+                struct PinnedDraftTokHost {
+                    int32_t *ptr = nullptr;
+                    ~PinnedDraftTokHost() { if (ptr) FastllmCudaHostFree(ptr); }
+                    int32_t *Get() {
+                        if (!ptr) ptr = static_cast<int32_t *>(FastllmCudaTryHostMalloc(32 * sizeof(int32_t)));
+                        return ptr;
+                    }
+                };
+                static thread_local PinnedDraftTokHost pinnedDraftToks;
+                int32_t *hostPtr = pinnedDraftToks.Get();
+                const size_t copyBytes = size_t(count) * sizeof(int32_t);
+                if (hostPtr && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                        hostPtr, mtp.sampledTokenIds.cudaData, copyBytes)) {
+                    if (useSparseSampled) {
+                        mtp.sparseProposal = true;
+                        if (threadTpRank == 0) {
+                            const size_t totalSparse = size_t(count) * FastllmCudaLogitsTopKCapacity;
+                            mtp.sparseProposalIds.resize(totalSparse);
+                            mtp.sparseProposalProbs.resize(totalSparse);
+                            FastllmCudaCopyFromDeviceToHost(
+                                mtp.sparseProposalIds.data(), mtp.proposalSparseIds.cudaData, totalSparse * sizeof(int32_t));
+                            FastllmCudaCopyFromDeviceToHost(
+                                mtp.sparseProposalProbs.data(), mtp.proposalSparseProbs.cudaData, totalSparse * sizeof(float));
+                        } else {
+                            FastllmCudaSyncCurrentThreadStream();
+                        }
+                    } else {
+                        FastllmCudaSyncCurrentThreadStream();
+                    }
+                    std::memcpy(mtp.proposals.data(), hostPtr, copyBytes);
+                } else {
                     FastllmCudaCopyFromDeviceToHost(
-                        mtp.sparseProposalIds.data(), mtp.proposalSparseIds.cudaData, totalSparse * sizeof(int32_t));
-                    FastllmCudaCopyFromDeviceToHost(
-                        mtp.sparseProposalProbs.data(), mtp.proposalSparseProbs.cudaData, totalSparse * sizeof(float));
+                        mtp.proposals.data(), mtp.sampledTokenIds.cudaData, copyBytes);
+                    if (useSparseSampled) {
+                        mtp.sparseProposal = true;
+                        if (threadTpRank == 0) {
+                            const size_t totalSparse = size_t(count) * FastllmCudaLogitsTopKCapacity;
+                            mtp.sparseProposalIds.resize(totalSparse);
+                            mtp.sparseProposalProbs.resize(totalSparse);
+                            FastllmCudaCopyFromDeviceToHost(
+                                mtp.sparseProposalIds.data(), mtp.proposalSparseIds.cudaData, totalSparse * sizeof(int32_t));
+                            FastllmCudaCopyFromDeviceToHost(
+                                mtp.sparseProposalProbs.data(), mtp.proposalSparseProbs.cudaData, totalSparse * sizeof(float));
+                        }
+                    }
+                }
+            } else {
+                FastllmCudaCopyFromDeviceToHost(
+                    mtp.proposals.data(), mtp.sampledTokenIds.cudaData, size_t(count) * sizeof(int32_t));
+                if (useSparseSampled) {
+                    mtp.sparseProposal = true;
+                    if (threadTpRank == 0) {
+                        const size_t totalSparse = size_t(count) * FastllmCudaLogitsTopKCapacity;
+                        mtp.sparseProposalIds.resize(totalSparse);
+                        mtp.sparseProposalProbs.resize(totalSparse);
+                        FastllmCudaCopyFromDeviceToHost(
+                            mtp.sparseProposalIds.data(), mtp.proposalSparseIds.cudaData, totalSparse * sizeof(int32_t));
+                        FastllmCudaCopyFromDeviceToHost(
+                            mtp.sparseProposalProbs.data(), mtp.proposalSparseProbs.cudaData, totalSparse * sizeof(float));
+                    }
                 }
             }
         }

@@ -87,6 +87,8 @@ void FastllmCudaQwen4Tp4ReleaseHcWeightsAsync(int rank, const int *devices4, int
 bool FastllmCudaCustomPushTop1Merge4Ready(int deviceId);
 bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
                                      void *outTokenId, void *outTokenFloat, int deviceId);
+bool FastllmCudaCustomPushFastTop1Verify4(const float *logits, int width, int vocabOffset, int rows,
+                                          void *partialsBuf, void *outTokenIds, int deviceId);
 bool FastllmCudaCustomPushSampleMerge4(const void *localPartial16B, const void *ctrlDevice,
                                        void *outTokenId, void *outTokenFloat, int deviceId);
 bool FastllmCudaCustomPushTop64SampleMerge4(const void *localTop64, int vocabOffset,
