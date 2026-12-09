@@ -1653,13 +1653,21 @@ namespace fastllm {
                                         std::vector<float> tmp1(static_cast<size_t>(tailRows), 0.0f);
                                         FastllmCudaCopyFromDeviceToHost(tmp3.data(), tpTensor.cudaData, tmp3.size() * sizeof(float));
                                         for (int tr = 0; tr < tailRows; ++tr) tmp1[tr] = tmp3[size_t(tr) * 3];
-                                        FastllmCudaCopyFromHostToDevice(tpTensor.cudaData, tmp1.data(), tmp1.size() * sizeof(float));
+                                        if (tpTensor.cudaDataBorrowed) {
+                                            auto owned = std::make_shared<Data>(DataType::FLOAT32, std::vector<int>{tailRows}, tmp1);
+                                            owned->ToDevice(DataDevice::CUDA, std::vector<int>{tp.devices[r]});
+                                            owned->Expansion({ratio});
+                                            itTp->second = std::move(owned);
+                                        } else {
+                                            FastllmCudaCopyFromHostToDevice(tpTensor.cudaData, tmp1.data(), tmp1.size() * sizeof(float));
+                                        }
                                     }
-                                    tpTensor.dims = {tailRows};
-                                    tpTensor.strides = {1};
-                                    tpTensor.expansionDims = {ratio};
-                                    tpTensor.expansionSize = ratio;
-                                    tpTensor.expansionBytes = size_t(ratio) * sizeof(float);
+                                    Data &dstTensor = *itTp->second;
+                                    dstTensor.dims = {tailRows};
+                                    dstTensor.strides = {1};
+                                    dstTensor.expansionDims = {ratio};
+                                    dstTensor.expansionSize = ratio;
+                                    dstTensor.expansionBytes = size_t(ratio) * sizeof(float);
                                 }
                             }
                             state.mmDecodeScalarReady = true;
