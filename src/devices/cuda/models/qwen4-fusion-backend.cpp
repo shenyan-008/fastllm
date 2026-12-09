@@ -37,12 +37,15 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
 
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
-        Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
+        Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
+        Data *fusedIndex, Data *fusedScore, bool normTopkProb, float routeScale, bool *fusedRoutedOut) {
+    if (fusedRoutedOut) *fusedRoutedOut = false;
     const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(
         experts.data(), experts.size(), uint64_t(input.dims.front()) * topK);
     const bool deferGate = reuse && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0;
     return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
-                                  reuse ? &halfInput : nullptr, deferGate ? &terms : nullptr);
+                                  reuse ? &halfInput : nullptr, deferGate ? &terms : nullptr,
+                                  fusedIndex, fusedScore, topK, normTopkProb, routeScale, fusedRoutedOut);
 }
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,

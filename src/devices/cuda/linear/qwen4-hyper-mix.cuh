@@ -4,7 +4,7 @@ namespace fastllm::qwen4 {
 namespace {
 static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection,
-                 const Data *scales, const Data *affine) {
+                 const Data *scales, const Data *affine, bool precomputedInjection = false) {
     const int arch = FastllmCudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
     const bool factoredBf16 = (scales != nullptr && halfNormalized != nullptr && normalized.dataType == BFLOAT16);
@@ -52,7 +52,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
         Data *dPtr = HyperPrefillWeight(down, fp8DownScratch, dev);
         Data *uPtr = HyperPrefillWeight(up, fp8UpScratch, dev);
         if (!dPtr || !uPtr) return false;
-        return RunHyperMix(normalized, halfNormalized, *dPtr, inject, *uPtr, groups, mixedType, mixed, injection, scales, affine);
+        return RunHyperMix(normalized, halfNormalized, *dPtr, inject, *uPtr, groups, mixedType, mixed, injection, scales, affine, precomputedInjection);
     }
     if (scales &&
         (groups != 4 || width % 16 || count < 32 ||
@@ -102,12 +102,12 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     };
     auto dims = normalized.dims;
     dims.back() = groups;
-    allocate(injection, FLOAT32, dims);
+    if (!precomputedInjection) allocate(injection, FLOAT32, dims);
     dims.back() = width/groups;
     allocate(mixed, mixedType, dims);
     Data lowRank;
     allocate(lowRank, FLOAT16, {rows, rank});
-    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, false};
+    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, false, precomputedInjection};
     AssertInFastLLM(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
     AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups, halfNormalized),
                     "Qwen HC up projection or grouped residual mix failed.");
@@ -132,8 +132,9 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 }
 
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
-                         Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType) {
-    return RunHyperMix(residual, &projection, down, inject, up, groups, mixedType, mixed, injection, &scales, &affine);
+                         Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection,
+                         DataType mixedType, bool precomputedInjection) {
+    return RunHyperMix(residual, &projection, down, inject, up, groups, mixedType, mixed, injection, &scales, &affine, precomputedInjection);
 }
 }
 #endif

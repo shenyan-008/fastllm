@@ -7826,8 +7826,9 @@ __global__ void Sm75MoeBuildTilesTripleKernel(
     if (tid < numWorkCounters) workCounters[tid] = 0;
 }
 
-// M12C-1 / Wave 10D: Double-buffered Persistent SM75 W8A16 GateUp+SwiGLU with BM=128 (4x2 warps, 32.5 KiB SMEM -> 2 CTAs/SM).
-// Cuts __syncthreads() in half (128 -> 64), halves FP16 scale muls (scales aF instead of b), streams B with ld.global.cs.
+// M12C-1 / Wave 2a-clean: Exact 32,768 B SMEM GateUp+SwiGLU (unlocks 64 KiB L1 carveout=0 at 1 CTA/SM, or 2 CTAs/SM at carveout=100).
+// Template PrefetchA optionally overlaps both random-row A global loads behind MMA.
+template <bool PrefetchA = true>
 __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128Kernel(
         const half * __restrict__ A,
         uint8_t *const * __restrict__ bPtrs,
@@ -7849,10 +7850,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
     const int warpM = warp >> 1; // 0..3 (32 rows each -> 128 rows total!)
     const int warpN = warp & 1;  // 0..1 (64 gate + 64 up cols each -> 128G + 128U!)
 
-    __shared__ __align__(16) half sA[2][128][32];     // 16 KiB double-buffered
-    __shared__ __align__(16) uint8_t sB[2][256][32];  // 16 KiB double-buffered raw FP8 ([0..127]=Gate, [128..255]=Up)
-    __shared__ int32_t sARow[128];                    // 512 B
-    __shared__ int32_t sTileIdx;
+    __shared__ __align__(16) half sA[2][128][32];     // 16,384 B double-buffered
+    __shared__ __align__(16) uint8_t sB[2][256][32];  // 16,384 B double-buffered raw FP8 -> EXACT 32,768 B = 2 CTAs/SM!
 
     const int ldRowA0 = tid >> 2;        // 0..63
     const int ldRowA1 = ldRowA0 + 64;    // 64..127
@@ -7868,27 +7867,25 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
     const int gRow = lane >> 2;
     const int gPair = 2 * (lane & 3);
     const int numK128 = K >> 7;
+    int32_t *sTileIdxPtr = reinterpret_cast<int32_t *>(&sA[0][0][0]);
 
     while (true) {
-        if (tid == 0) sTileIdx = atomicAdd(workCounter, 1);
+        if (tid == 0) *sTileIdxPtr = atomicAdd(workCounter, 1);
         __syncthreads();
-        const int tileIdx = sTileIdx;
+        const int tileIdx = *sTileIdxPtr;
+        __syncthreads();
         if (tileIdx >= totalTiles) break;
 
         const int expert = tileExperts[tileIdx];
         const int mBase = tileStarts[tileIdx];
         const int mLen = tileLens[tileIdx];
-        if (tid < 128) {
-            sARow[tid] = (tid < mLen) ? (sortedTaskIds[mBase + tid] / topk) : -1;
-        }
-        __syncthreads();
 
         const size_t bUpStride = size_t(128) * K;
         const uint8_t *bGate = bPtrs[expert];
         const float *sGate = bScalePtrs[expert];
 
-        const int aRow0 = sARow[ldRowA0];
-        const int aRow1 = sARow[ldRowA1];
+        const int aRow0 = (ldRowA0 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA0]) / topk) : -1;
+        const int aRow1 = (ldRowA1 < mLen) ? (__ldg(&sortedTaskIds[mBase + ldRowA1]) / topk) : -1;
         const half *aPtr0 = (aRow0 >= 0) ? (A + size_t(aRow0) * K) : nullptr;
         const half *aPtr1 = (aRow1 >= 0) ? (A + size_t(aRow1) * K) : nullptr;
         const uint8_t *bGateRow = bGate + size_t(bRow) * K + bC16 * 16;
@@ -7915,9 +7912,12 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
                 const int kNext = kg * 128 + ks * 32 + 32;
                 const bool hasNext = (kNext < K);
                 const int nxt = stage ^ 1;
-                uint4 pB;
+                uint4 pB, pA;
                 if (hasNext) {
                     pB = Sm75LdCsU4(bGateRow + kNext);
+                    if constexpr (PrefetchA) {
+                        pA = aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                    }
                 }
 
 #pragma unroll
@@ -8001,16 +8001,24 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
                     }
                     if (kh == 0 && hasNext) {
                         *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
+                        if constexpr (PrefetchA) {
+                            *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) = pA;
+                            pA = aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                        }
                         pB = Sm75LdCsU4(bGateRow + bUpStride + kNext);
                     }
                 }
 
                 if (hasNext) {
                     *reinterpret_cast<uint4 *>(&sB[nxt][128 + bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(pB);
-                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) =
-                        aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
-                    *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) =
-                        aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                    if constexpr (PrefetchA) {
+                        *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) = pA;
+                    } else {
+                        *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA0][ldSwizA * 8]) =
+                            aPtr0 ? __ldg(reinterpret_cast<const uint4 *>(aPtr0 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                        *reinterpret_cast<uint4 *>(&sA[nxt][ldRowA1][ldSwizA * 8]) =
+                            aPtr1 ? __ldg(reinterpret_cast<const uint4 *>(aPtr1 + kNext + ldColC * 8)) : make_uint4(0, 0, 0, 0);
+                    }
                     __syncthreads();
                     stage = nxt;
                 }
@@ -8048,9 +8056,8 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16GateUpSwigluPersistent128x128
 #endif
 }
 
-// M12C-1: Single-Pass Persistent SM75 W8A16 Down with pinned sA[64][128] across ALL numNTiles
-// + fire-and-forget hardware red.global.add.noftz.f16x2 directly into outHalf (pre-populated with sharedOutput).
-// Eliminates 10.24 GB sortedOut HBM traffic, 8x actSorted reloads, and 600 kernel launches/chunk!
+// M12C-1 / Wave 2a-clean: Single-Pass Persistent SM75 W8A16 Down (BM=64, 2 CTAs/SM = 16 warps/SM)
+// with pinned sA[64][128], fire-and-forget red.global.add.noftz.f16x2, AND inter-nTile sB prefetch!
 __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
         const half * __restrict__ actSorted,
         uint8_t *const * __restrict__ bPtrs,
@@ -8073,17 +8080,17 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
     const int n32 = numBlocksQuad[2];
     const int nBigSub = 2 * n128 + n64;
     const int totalTiles = nBigSub + n32;
-    if (totalTiles <= 0) return;
     const int numNTiles = hidden >> 7;
     const int nBegin = max(0, nTileStart);
     const int nStop = min(numNTiles, nTileEnd);
+    if (totalTiles <= 0 || nBegin >= nStop) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int warpM = warp >> 2;
     const int warpN = warp & 3;
 
-    __shared__ __align__(16) half sA[64][128];     // 16 KiB (pinned for ALL 16 nTiles!)
+    __shared__ __align__(16) half sA[64][128];     // 16 KiB (pinned for ALL nTiles in band!)
     __shared__ __align__(16) uint8_t sB[2][128][32]; // 8 KiB
     __shared__ float sScore[64];                   // 256 B
     __shared__ int32_t sTokRow[64];                // 256 B
@@ -8148,21 +8155,26 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
                 uint4 v = (r < curM) ? Sm75LdCsU4(actSorted + size_t(curBase + r) * 128 + c8 * 8) : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&sA[r][cSwiz * 8]) = v;
             }
+            const uint8_t *bInitPtr = wExp + size_t(nBegin * 128 + bRow) * 128 + bC16 * 16;
+            *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bInitPtr));
+            __syncthreads();
+
+            int stage = 0;
             for (int nTile = nBegin; nTile < nStop; ++nTile) {
                 const int nBase = nTile * 128;
                 const float bScale = __ldg(&scExp[nTile]) * 256.0f;
                 const uint8_t *bRowPtr = wExp + size_t(nBase + bRow) * 128 + bC16 * 16;
-                *reinterpret_cast<uint4 *>(&sB[0][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(Sm75LdCsU4(bRowPtr));
-                __syncthreads();
+                const bool hasNextTile = (nTile + 1 < nStop);
+                const uint8_t *bNextTilePtr = hasNextTile ? (wExp + size_t((nTile + 1) * 128 + bRow) * 128 + bC16 * 16) : nullptr;
 
                 uint32_t total[2][4][2] = {};
-                int stage = 0;
                 if (curM <= 32) {
 #pragma unroll
                     for (int ks = 0; ks < 4; ++ks) {
-                        const bool hasNext = (ks < 3);
+                        const bool hasNextK = (ks < 3);
+                        const bool doPrefetch = hasNextK || hasNextTile;
                         uint4 rawBP;
-                        if (hasNext) rawBP = Sm75LdCsU4(bRowPtr + (ks + 1) * 32);
+                        if (doPrefetch) rawBP = Sm75LdCsU4(hasNextK ? (bRowPtr + (ks + 1) * 32) : bNextTilePtr);
 #pragma unroll
                         for (int kh = 0; kh < 2; ++kh) {
                             unsigned aF[2][4];
@@ -8195,11 +8207,13 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
                                 }
                             }
                         }
-                        if (hasNext) {
+                        if (doPrefetch) {
                             const int nxt = stage ^ 1;
                             *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBP);
-                            __syncthreads();
-                            stage = nxt;
+                            if (hasNextK) {
+                                __syncthreads();
+                                stage = nxt;
+                            }
                         }
                     }
 #pragma unroll
@@ -8228,9 +8242,10 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
                 } else {
 #pragma unroll
                     for (int ks = 0; ks < 4; ++ks) {
-                        const bool hasNext = (ks < 3);
+                        const bool hasNextK = (ks < 3);
+                        const bool doPrefetch = hasNextK || hasNextTile;
                         uint4 rawBP;
-                        if (hasNext) rawBP = Sm75LdCsU4(bRowPtr + (ks + 1) * 32);
+                        if (doPrefetch) rawBP = Sm75LdCsU4(hasNextK ? (bRowPtr + (ks + 1) * 32) : bNextTilePtr);
 #pragma unroll
                         for (int kh = 0; kh < 2; ++kh) {
                             unsigned aF[2][4];
@@ -8263,11 +8278,13 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
                                 }
                             }
                         }
-                        if (hasNext) {
+                        if (doPrefetch) {
                             const int nxt = stage ^ 1;
                             *reinterpret_cast<uint4 *>(&sB[nxt][bRow][bSwiz * 16]) = Sm75PackFp8ForLdmatrix(rawBP);
-                            __syncthreads();
-                            stage = nxt;
+                            if (hasNextK) {
+                                __syncthreads();
+                                stage = nxt;
+                            }
                         }
                     }
 #pragma unroll
@@ -8295,6 +8312,7 @@ __global__ __launch_bounds__(256, 2) void Sm75W8A16DownDirectHalf2AtomicKernel(
                     }
                 }
                 __syncthreads();
+                if (hasNextTile) stage ^= 1;
             }
         }
     }
@@ -10148,14 +10166,28 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                     cudaMemsetAsync(cudaOutput, 0, size_t(batch) * hidden * sizeof(half), stream);
                 }
             }
+            static const bool gateUp1Cta = []() {
+                const char *e = std::getenv("FASTLLM_SM75_GATEUP_1CTA");
+                return !(e && e[0] == '0');
+            }();
+            static const bool gateUpPrefetchA = []() {
+                const char *e = std::getenv("FASTLLM_SM75_GATEUP_PREFETCH_A");
+                return !(e && e[0] == '0');
+            }();
             static thread_local int sm75MoeInitDev = -1;
-            static thread_local int sm75PersistGrid = 80;
+            static thread_local int sm75SmCount = 56;
+            static thread_local int sm75PersistGrid = 112;
             if (sm75MoeInitDev != dev) {
-                int smCount = 40;
+                int smCount = 56;
                 cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, dev);
-                cudaFuncSetAttribute(Sm75W8A16GateUpSwigluPersistent128x128Kernel,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                // 32 KiB SMEM + 64 KiB L1 carveout (0%) when 1 CTA/SM -> 2x L1 for random-row A, 0 2-CTA L2 thrash!
+                const int guCarve = gateUp1Cta ? 0 : 100;
+                cudaFuncSetAttribute(Sm75W8A16GateUpSwigluPersistent128x128Kernel<true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, guCarve);
+                cudaFuncSetAttribute(Sm75W8A16GateUpSwigluPersistent128x128Kernel<false>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, guCarve);
                 cudaGetLastError();
+                sm75SmCount = std::max(16, smCount);
                 sm75PersistGrid = std::max(32, smCount * 2);
                 sm75MoeInitDev = dev;
             }
@@ -10165,7 +10197,8 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                 if (e && e[0]) { int v = atoi(e); return (v >= 1 && v <= 16) ? v : 4; }
                 return 4; // 512 cols -> 4.0 MiB for batch=4096 (100% L2-hot!)
             }();
-            const int effBand = (batch <= 1024) ? numDownNTiles : std::min(numDownNTiles, downBandNTiles);
+            const int l2CapBand = std::max(1, (4 << 20) / std::max(1, batch * 256));
+            const int effBand = (batch <= 1024) ? numDownNTiles : std::min(numDownNTiles, std::min(downBandNTiles, l2CapBand));
             const int numDownBands = (numDownNTiles + effBand - 1) / effBand;
             Sm75MoeCountKernel<<<(totalTasks + 255) / 256, 256, 0, stream>>>(
                 cudaIdx, scratch->expertCounts, totalTasks, experts);
@@ -10190,10 +10223,18 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
             if (doMoeProf) cudaEventRecord(ev1, stream);
 
             if (useBm128GateUp) {
-                Sm75W8A16GateUpSwigluPersistent128x128Kernel<<<sm75PersistGrid, 256, 0, stream>>>(
-                    cudaInput, table->gateWeights, table->gateScales, scratch->act,
-                    scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
-                    scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                const int guGrid = gateUp1Cta ? sm75SmCount : sm75PersistGrid;
+                if (gateUpPrefetchA) {
+                    Sm75W8A16GateUpSwigluPersistent128x128Kernel<true><<<guGrid, 256, 0, stream>>>(
+                        cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                        scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                        scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                } else {
+                    Sm75W8A16GateUpSwigluPersistent128x128Kernel<false><<<guGrid, 256, 0, stream>>>(
+                        cudaInput, table->gateWeights, table->gateScales, scratch->act,
+                        scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,
+                        scratch->numBlocksDual, scratch->workCounters, hidden, topk, hidden / 128);
+                }
                 Sm75W8A16GateUpSwigluPersistent128Kernel<true><<<sm75PersistGrid, 256, 0, stream>>>(
                     cudaInput, table->gateWeights, table->gateScales, scratch->act,
                     scratch->sortedTasks, scratch->blockExperts64, scratch->blockStarts64, scratch->tileLens,

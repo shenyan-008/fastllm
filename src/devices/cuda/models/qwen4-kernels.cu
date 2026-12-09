@@ -872,6 +872,315 @@ namespace {
     }
 
     // M10B-3 G3: 64-CTA (vTile=16 -> dim3(valueHeads=8, 8)) recurrent WY kernel for SM75 Turing.
+    // Wave 2a-clean: Bank-conflict-free SM75 PTX mma.m16n8k8 GDN RecurrentWY kernel (32,512 B SMEM -> 2 CTAs/SM).
+    // Eliminates GdnAccumulatorLayout scalar STS, 4/8-way SMEM bank conflicts on shS/shV/shM, double shTmp.tmpH roundtrip,
+    // scalar inU/output loads/stores, and 1 barrier per 64-tok chunk (100% precision-equivalent to wmma V16!).
+    template <typename OutT>
+    __global__ __launch_bounds__(128, 2)
+    void Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx(
+            const half * __restrict__ inW, const half * __restrict__ inU,
+            const half * __restrict__ inM,
+            const half * __restrict__ inQ, const half * __restrict__ inK,
+            const float * __restrict__ inG,
+            const float * __restrict__ stateIn, float * __restrict__ stateOut,
+            OutT * __restrict__ output,
+            int keyHeads, int valueHeads, int sequence, int numChunks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        const int head = blockIdx.y;
+        const int vTile = blockIdx.x;
+        const int vBase = vTile * 16;
+        const int keyHead = head / (valueHeads / keyHeads);
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int rBase = warp * 16;
+        const int mBase = warp * 32;
+        const int rA = lane & 15;
+        const int cABit = lane >> 4;
+        const int gRow = lane >> 2;
+        const int gPair = 2 * (lane & 3);
+        const int qTrans = lane >> 3;      // 0..3
+        const int r8Trans = lane & 7;      // 0..7
+        const int b8Row = lane & 7;        // 0..7
+        const int b8Half = (lane >> 3) & 1; // 0..1
+
+        const size_t stateBase = size_t(head) * 128 * 128 + vBase;
+        float sReg[2][2][4];
+#pragma unroll
+        for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+            for (int wn = 0; wn < 2; ++wn) {
+                const float2 v0 = *reinterpret_cast<const float2 *>(
+                    stateIn + stateBase + size_t(mBase + wm * 16 + gRow) * 128 + wn * 8 + gPair);
+                const float2 v1 = *reinterpret_cast<const float2 *>(
+                    stateIn + stateBase + size_t(mBase + wm * 16 + gRow + 8) * 128 + wn * 8 + gPair);
+                sReg[wm][wn][0] = v0.x;
+                sReg[wm][wn][1] = v0.y;
+                sReg[wm][wn][2] = v1.x;
+                sReg[wm][wn][3] = v1.y;
+            }
+        }
+
+        __shared__ __align__(32) half shX[64][128];   // 16,384 B (XOR-swizzled 8-half chunks, 0 bank conflicts)
+        __shared__ __align__(32) half shM[64][64];    //  8,192 B (XOR-swizzled 8-half chunks, 0 bank conflicts)
+        __shared__ __align__(32) half shST[16][136];  //  4,352 B (transposed S, stride 136 = 4 banks mod 32, 0 BC)
+        __shared__ __align__(32) half shV[64][24];    //  3,072 B (stride 24 = 12 banks mod 32, 0 BC)
+        __shared__ float shExpG[64], shExpDecay[64];  //    512 B (Total = 32,512 B <= 32 KiB -> 2 CTAs/SM!)
+
+        const size_t headChunkBase = size_t(head) * numChunks;
+        const size_t khChunkBase = size_t(keyHead) * numChunks;
+
+        for (int c = 0; c < numChunks; ++c) {
+            const size_t cid = headChunkBase + c;
+            const size_t khCid = khChunkBase + c;
+            const size_t rowBase = size_t(c) * 64;
+
+            if (tid < 64) {
+                const float g = __ldg(&inG[cid * 64 + tid]);
+                const float gLast = __ldg(&inG[cid * 64 + 63]);
+                shExpG[tid] = __expf(g);
+                shExpDecay[tid] = __expf(gLast - g);
+            }
+#pragma unroll
+            for (int wm = 0; wm < 2; ++wm) {
+                const int kr0 = mBase + wm * 16 + gRow;
+                const int kr1 = kr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 2; ++wn) {
+                    const int vc = wn * 8 + gPair;
+                    shST[vc + 0][kr0] = __float2half_rn(sReg[wm][wn][0]);
+                    shST[vc + 1][kr0] = __float2half_rn(sReg[wm][wn][1]);
+                    shST[vc + 0][kr1] = __float2half_rn(sReg[wm][wn][2]);
+                    shST[vc + 1][kr1] = __float2half_rn(sReg[wm][wn][3]);
+                }
+            }
+            const half *wPtr = inW + cid * (64 * 128);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const int i = tid + s * 128;
+                const int r = i >> 4, c8 = i & 15;
+                const int swiz = c8 ^ (r & 7);
+                *reinterpret_cast<uint4 *>(&shX[r][swiz << 3]) = __ldg(reinterpret_cast<const uint4 *>(wPtr + r * 128 + (c8 << 3)));
+            }
+            const half *mPtr = inM + cid * 4096;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = tid + s * 128;
+                const int r = i >> 3, c8 = i & 7;
+                const int swiz = c8 ^ (r & 7);
+                *reinterpret_cast<uint4 *>(&shM[r][swiz << 3]) = __ldg(reinterpret_cast<const uint4 *>(mPtr + r * 64 + (c8 << 3)));
+            }
+            __syncthreads();
+            const float decay = shExpG[63];
+
+            // Step 1: fc = W[64, 128] @ S[128, 16] -> direct register subtraction from inU -> shV[64][24] (0 shTmp roundtrip!)
+            {
+                uint32_t fc[2][2] = {};
+#pragma unroll
+                for (int d = 0; d < 128; d += 16) {
+                    const int rowW = rBase + rA;
+                    const int swizW = ((d >> 3) + cABit) ^ (rowW & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowW][swizW << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shST[wn * 8 + b8Row][d + b8Half * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fc[wn][0]), "+r"(fc[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const half *uPtr = inU + cid * (64 * 128) + vBase;
+                const int vr0 = rBase + gRow;
+                const int vr1 = vr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 2; ++wn) {
+                    const int vc = wn * 8 + gPair;
+                    const half2 u0 = __ldg(reinterpret_cast<const half2 *>(uPtr + vr0 * 128 + vc));
+                    const half2 u1 = __ldg(reinterpret_cast<const half2 *>(uPtr + vr1 * 128 + vc));
+                    const float2 uf0 = __half22float2(u0);
+                    const float2 uf1 = __half22float2(u1);
+                    const float2 ff0 = __half22float2(*reinterpret_cast<const half2 *>(&fc[wn][0]));
+                    const float2 ff1 = __half22float2(*reinterpret_cast<const half2 *>(&fc[wn][1]));
+                    *reinterpret_cast<half2 *>(&shV[vr0][vc]) = __floats2half2_rn(uf0.x - ff0.x, uf0.y - ff0.y);
+                    *reinterpret_cast<half2 *>(&shV[vr1][vc]) = __floats2half2_rn(uf1.x - ff1.x, uf1.y - ff1.y);
+                }
+            }
+            __syncthreads();
+
+            // Load Q * exp(g) into shX[64][128] (shM already loaded!)
+            const half *qPtr = inQ + khCid * (64 * 128);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const int i = tid + s * 128;
+                const int r = i >> 4, c8 = i & 15;
+                const int swiz = c8 ^ (r & 7);
+                const half2 sc2 = __float2half2_rn(shExpG[r]);
+                union { uint4 u4; half2 h2[4]; } v;
+                v.u4 = __ldg(reinterpret_cast<const uint4 *>(qPtr + r * 128 + (c8 << 3)));
+                v.h2[0] = __hmul2(v.h2[0], sc2); v.h2[1] = __hmul2(v.h2[1], sc2);
+                v.h2[2] = __hmul2(v.h2[2], sc2); v.h2[3] = __hmul2(v.h2[3], sc2);
+                *reinterpret_cast<uint4 *>(&shX[r][swiz << 3]) = v.u4;
+            }
+            __syncthreads();
+
+            // Step 2: fo = Q @ S + M @ V -> direct vectorized write to output (0 shTmp roundtrip!)
+            {
+                uint32_t fo[2][2] = {};
+#pragma unroll
+                for (int d = 0; d < 128; d += 16) {
+                    const int rowQ = rBase + rA;
+                    const int swizQ = ((d >> 3) + cABit) ^ (rowQ & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowQ][swizQ << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shST[wn * 8 + b8Row][d + b8Half * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fo[wn][0]), "+r"(fo[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const int dMax = rBase + 16;
+                for (int d = 0; d < dMax; d += 16) {
+                    const int rowM = rBase + rA;
+                    const int swizM = ((d >> 3) + cABit) ^ (rowM & 7);
+                    unsigned a0, a1, a2, a3;
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shM[rowM][swizM << 3]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        unsigned b0, b1;
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shV[d + b8Half * 8 + b8Row][wn * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                            : "+r"(fo[wn][0]), "+r"(fo[wn][1])
+                            : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
+                    }
+                }
+                const size_t gr0 = rowBase + rBase + gRow;
+                const size_t gr1 = gr0 + 8;
+#pragma unroll
+                for (int wn = 0; wn < 2; ++wn) {
+                    const int vc = vBase + wn * 8 + gPair;
+                    if (gr0 < (size_t)sequence) {
+                        if constexpr (std::is_same_v<OutT, half>) {
+                            *reinterpret_cast<half2 *>(output + (gr0 * valueHeads + head) * 128 + vc) =
+                                *reinterpret_cast<const half2 *>(&fo[wn][0]);
+                        } else {
+                            *reinterpret_cast<float2 *>(output + (gr0 * valueHeads + head) * 128 + vc) =
+                                __half22float2(*reinterpret_cast<const half2 *>(&fo[wn][0]));
+                        }
+                    }
+                    if (gr1 < (size_t)sequence) {
+                        if constexpr (std::is_same_v<OutT, half>) {
+                            *reinterpret_cast<half2 *>(output + (gr1 * valueHeads + head) * 128 + vc) =
+                                *reinterpret_cast<const half2 *>(&fo[wn][1]);
+                        } else {
+                            *reinterpret_cast<float2 *>(output + (gr1 * valueHeads + head) * 128 + vc) =
+                                __half22float2(*reinterpret_cast<const half2 *>(&fo[wn][1]));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Load K * exp(gLast - g) into shX[64][128]
+            const half *kPtr = inK + khCid * (64 * 128);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const int i = tid + s * 128;
+                const int r = i >> 4, c8 = i & 15;
+                const int swiz = c8 ^ (r & 7);
+                const half2 sc2 = __float2half2_rn(shExpDecay[r]);
+                union { uint4 u4; half2 h2[4]; } v;
+                v.u4 = __ldg(reinterpret_cast<const uint4 *>(kPtr + r * 128 + (c8 << 3)));
+                v.h2[0] = __hmul2(v.h2[0], sc2); v.h2[1] = __hmul2(v.h2[1], sc2);
+                v.h2[2] = __hmul2(v.h2[2], sc2); v.h2[3] = __hmul2(v.h2[3], sc2);
+                *reinterpret_cast<uint4 *>(&shX[r][swiz << 3]) = v.u4;
+            }
+            __syncthreads();
+
+            // Step 3: ds = K^T[128, 64] @ V[64, 16] -> FP32 state update in sReg
+            {
+                uint32_t ds[2][2][2] = {};
+#pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    unsigned b0[2], b1[2];
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shV[ks + b8Half * 8 + b8Row][wn * 8]));
+                        asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                     : "=r"(b0[wn]), "=r"(b1[wn]) : "r"(addrB));
+                    }
+#pragma unroll
+                    for (int wm = 0; wm < 2; ++wm) {
+                        const int rowK = ks + ((qTrans >> 1) * 8) + r8Trans;
+                        const int col8K = ((mBase + wm * 16) >> 3) + (qTrans & 1);
+                        const int swizK = col8K ^ (rowK & 7);
+                        unsigned a0, a1, a2, a3;
+                        const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shX[rowK][swizK << 3]));
+                        asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+                        for (int wn = 0; wn < 2; ++wn) {
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                                "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%5,%6}, {%7}, {%0,%1};\n"
+                                : "+r"(ds[wm][wn][0]), "+r"(ds[wm][wn][1])
+                                : "r"(a0), "r"(a1), "r"(b0[wn]), "r"(a2), "r"(a3), "r"(b1[wn]));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+                    for (int wn = 0; wn < 2; ++wn) {
+                        const float2 d0 = __half22float2(*reinterpret_cast<const half2 *>(&ds[wm][wn][0]));
+                        const float2 d1 = __half22float2(*reinterpret_cast<const half2 *>(&ds[wm][wn][1]));
+                        sReg[wm][wn][0] = fmaf(sReg[wm][wn][0], decay, d0.x);
+                        sReg[wm][wn][1] = fmaf(sReg[wm][wn][1], decay, d0.y);
+                        sReg[wm][wn][2] = fmaf(sReg[wm][wn][2], decay, d1.x);
+                        sReg[wm][wn][3] = fmaf(sReg[wm][wn][3], decay, d1.y);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+            for (int wn = 0; wn < 2; ++wn) {
+                *reinterpret_cast<float2 *>(
+                    stateOut + stateBase + size_t(mBase + wm * 16 + gRow) * 128 + wn * 8 + gPair) =
+                    make_float2(sReg[wm][wn][0], sReg[wm][wn][1]);
+                *reinterpret_cast<float2 *>(
+                    stateOut + stateBase + size_t(mBase + wm * 16 + gRow + 8) * 128 + wn * 8 + gPair) =
+                    make_float2(sReg[wm][wn][2], sReg[wm][wn][3]);
+            }
+        }
+#endif
+    }
+
     // Activates all 56/56 SMs in a single wave (SMEM = 32,256 B <= 32 KiB -> 2 CTAs/SM) and writes
     // direct FP16 (or FP32) output, halving core HBM traffic with 100% FP32 state accumulation.
     template <typename OutT>
@@ -2261,11 +2570,15 @@ namespace {
     }
     // 128-bit uint4 4-group-shared BF16 prefill norm for width==2048, block==FP16:
     // 1 CTA (256 threads) processes all 4 groups of 1 token, reading block ONCE instead of 4x!
+    // Wave 2a: optionally fuses 4-channel block_inject_weight ([4, 8192] = 64 KiB L2-hot) directly from register prjP,
+    // eliminating FastllmSm75HyperInject4Kernel and 2.99 GB/chunk of redundant tileProj HBM reads!
     __global__ __launch_bounds__(256, 4) void Qwen4FactoredPrefillNormBf16Vec8Fp16(
             const uint4 * __restrict__ input, const uint4 * __restrict__ block,
             const void * __restrict__ injection, int injectionType,
             const float4 * __restrict__ weight, uint4 * __restrict__ residual,
-            float * __restrict__ scales, uint4 * __restrict__ projection, float eps) {
+            float * __restrict__ scales, uint4 * __restrict__ projection, float eps,
+            const uint4 * __restrict__ nextInjectW = nullptr,
+            float * __restrict__ nextInjectionOut = nullptr) {
         const int row = blockIdx.x;
         const int tid = threadIdx.x;         // 0..255 (256 * 8 = 2048 elems!)
         const int warp = tid >> 5;
@@ -2280,6 +2593,8 @@ namespace {
 
         __shared__ float warps[8];
         __shared__ float shScale;
+        __shared__ float warpsInj[4][8];
+        float injAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -2329,7 +2644,49 @@ namespace {
             prjP.h2[2] = __halves2half2(__float2half_rz(y[4] * sc * w1.x), __float2half_rz(y[5] * sc * w1.y));
             prjP.h2[3] = __halves2half2(__float2half_rz(y[6] * sc * w1.z), __float2half_rz(y[7] * sc * w1.w));
             projection[idx] = prjP.u4;
+            if (nextInjectW != nullptr) {
+                const float2 p0 = __half22float2(prjP.h2[0]);
+                const float2 p1 = __half22float2(prjP.h2[1]);
+                const float2 p2 = __half22float2(prjP.h2[2]);
+                const float2 p3 = __half22float2(prjP.h2[3]);
+                const uint64_t colBase = uint64_t(g) * 256 + tid;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint4 iw = __ldg(&nextInjectW[uint64_t(k) * 1024 + colBase]);
+                    const half2 *ih2 = reinterpret_cast<const half2 *>(&iw);
+                    const float2 iw0 = __half22float2(ih2[0]);
+                    const float2 iw1 = __half22float2(ih2[1]);
+                    const float2 iw2 = __half22float2(ih2[2]);
+                    const float2 iw3 = __half22float2(ih2[3]);
+                    injAcc[k] = fmaf(p0.x, iw0.x, fmaf(p0.y, iw0.y,
+                                fmaf(p1.x, iw1.x, fmaf(p1.y, iw1.y,
+                                fmaf(p2.x, iw2.x, fmaf(p2.y, iw2.y,
+                                fmaf(p3.x, iw3.x, fmaf(p3.y, iw3.y, injAcc[k]))))))));
+                }
+            }
             if (g < 3) __syncthreads();
+        }
+        if (nextInjectW != nullptr) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = injAcc[k];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+                if (lane == 0) warpsInj[k][warp] = v;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                const int k = lane >> 3;
+                const int w = lane & 7;
+                float v = warpsInj[k][w];
+                v += __shfl_down_sync(0xffffffffu, v, 4);
+                v += __shfl_down_sync(0xffffffffu, v, 2);
+                v += __shfl_down_sync(0xffffffffu, v, 1);
+                if (w == 0) {
+                    const float scaled = __half2float(__float2half_rn(v)) * 0.25f;
+                    nextInjectionOut[uint64_t(row) * 4 + k] = (1.0f / (1.0f + expf(-scaled))) * 2.0f;
+                }
+            }
         }
     }
 
@@ -8973,7 +9330,9 @@ bool ConvertBf16ToFp32(const Data &src, Data &dst) {
 }
 
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
-                     int groups, float eps, Data &residual, Data &scales, Data &projection) {
+                     int groups, float eps, Data &residual, Data &scales, Data &projection,
+                     const Data *nextInjectWeight, Data *nextInjectionOut, bool *fusedInjectOut) {
+    if (fusedInjectOut) *fusedInjectOut = false;
     constexpr int threads = 512, tiles = 2;
     if (&input == &residual && (input.isFake || input.cudaDataBorrowed || !input.cudaData ||
         input.expansionBytes < input.GetBytes())) return false;
@@ -8996,11 +9355,34 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
         !PrepareOutput(projection, FLOAT16, input.dims, device)) return false;
     if (isBf16 && width == 2048 && block.dataType == FLOAT16 &&
         (uintptr_t(residual.cudaData) & 15) == 0 && (uintptr_t(projection.cudaData) & 15) == 0) {
+        const uint4 *injWPtr = nullptr;
+        float *injOutPtr = nullptr;
+        if (nextInjectWeight && nextInjectionOut &&
+            nextInjectWeight->dataType == FLOAT16 &&
+            nextInjectWeight->dims == std::vector<int>{4, 8192} &&
+            DenseOn(*nextInjectWeight, input.dataDeviceIds) &&
+            (uintptr_t(nextInjectWeight->cudaData) & 15) == 0) {
+            bool injOutOk = nextInjectionOut->cudaData != nullptr &&
+                nextInjectionOut->dataType == FLOAT32 &&
+                nextInjectionOut->Count(0) == size_t(rows) * 4 &&
+                DenseOn(*nextInjectionOut, input.dataDeviceIds);
+            if (!injOutOk && !nextInjectionOut->cudaDataBorrowed) {
+                auto injDims = input.dims;
+                injDims.back() = 4;
+                injOutOk = PrepareOutput(*nextInjectionOut, FLOAT32, injDims, device);
+            }
+            if (injOutOk) {
+                injWPtr = static_cast<const uint4 *>(nextInjectWeight->cudaData);
+                injOutPtr = static_cast<float *>(nextInjectionOut->cudaData);
+                if (fusedInjectOut) *fusedInjectOut = true;
+            }
+        }
         Qwen4FactoredPrefillNormBf16Vec8Fp16<<<rows, 256, 0, cudaStreamPerThread>>>(
             static_cast<const uint4 *>(input.cudaData), static_cast<const uint4 *>(block.cudaData),
             injection.cudaData, int(injection.dataType),
             static_cast<const float4 *>(weight.cudaData), static_cast<uint4 *>(residual.cudaData),
-            static_cast<float *>(scales.cudaData), static_cast<uint4 *>(projection.cudaData), eps);
+            static_cast<float *>(scales.cudaData), static_cast<uint4 *>(projection.cudaData), eps,
+            injWPtr, injOutPtr);
         AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC prefill vec8 normalization failed.");
         return true;
     }
@@ -11041,6 +11423,8 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaGetLastError();
                 gdnCarveoutDev = curDev;
             }
@@ -11091,20 +11475,42 @@ bool FastllmCudaGatedDeltaRuleSequence(
                             launchPrep((const half *)alpha.cudaData, (const half *)beta.cudaData);
                         else
                             launchPrep((const __nv_bfloat16 *)alpha.cudaData, (const __nv_bfloat16 *)beta.cudaData);
+                        static const bool useGdnSm75Ptx = []() {
+                            const char *e = std::getenv("FASTLLM_QWEN4_GDN_SM75_PTX");
+                            return !(e && e[0] == '0');
+                        }();
                         if (output.dataType == fastllm::DataType::FLOAT16) {
-                            Qwen4GdnChunkRecurrentWU_4W_V16<half><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
-                                bufW, bufU, bufM, bufQ, bufK, bufG,
-                                chunkStart == 0 ? (const float *)state.cudaData : stateDst,
-                                stateDst,
-                                (half *)output.cudaData + tokOff * valueHeads * 128,
-                                keyHeads, valueHeads, curSeq, curChunks);
+                            if (useGdnSm75Ptx && FastllmCudaRuntimeArch() >= 75) {
+                                Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<half><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (half *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            } else {
+                                Qwen4GdnChunkRecurrentWU_4W_V16<half><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (half *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            }
                         } else if (FastllmCudaRuntimeArch() == 75) {
-                            Qwen4GdnChunkRecurrentWU_4W_V16<float><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
-                                bufW, bufU, bufM, bufQ, bufK, bufG,
-                                chunkStart == 0 ? (const float *)state.cudaData : stateDst,
-                                stateDst,
-                                (float *)output.cudaData + tokOff * valueHeads * 128,
-                                keyHeads, valueHeads, curSeq, curChunks);
+                            if (useGdnSm75Ptx) {
+                                Qwen4GdnChunkRecurrentWU_4W_V16_Sm75Ptx<float><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (float *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            } else {
+                                Qwen4GdnChunkRecurrentWU_4W_V16<float><<<dim3(8, valueHeads), 128, 0, cudaStreamPerThread>>>(
+                                    bufW, bufU, bufM, bufQ, bufK, bufG,
+                                    chunkStart == 0 ? (const float *)state.cudaData : stateDst,
+                                    stateDst,
+                                    (float *)output.cudaData + tokOff * valueHeads * 128,
+                                    keyHeads, valueHeads, curSeq, curChunks);
+                            }
                         } else {
                             Qwen4GdnChunkRecurrentWU_4W<<<dim3(valueHeads, 4), 128, 0, cudaStreamPerThread>>>(
                                 bufW, bufU, bufM, bufQ, bufK, bufG,
@@ -15750,14 +16156,16 @@ bool FastllmCudaQwen4Tp4P2PSpAllGatherEnqueue(
         const int quantBlocks = (sliceGroups + 3) / 4;
         const int o0 = (rank + 1) & 3, o1 = (rank + 2) & 3, o2 = (rank + 3) & 3;
         half *dstBase = reinterpret_cast<half *>(mixedBase);
-        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o0][rank], 0);
-        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o1][rank], 0);
-        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][o2][rank], 0);
-        Qwen4Tp4LocalInt8Dequant3Kernel<<<quantBlocks, 128, 0, stream>>>(
-            g_qwen4Tp4P2P.dSend[sl][rank][o0], dstBase + (size_t(o0) * spRows + subRowOff) * width,
-            g_qwen4Tp4P2P.dSend[sl][rank][o1], dstBase + (size_t(o1) * spRows + subRowOff) * width,
-            g_qwen4Tp4P2P.dSend[sl][rank][o2], dstBase + (size_t(o2) * spRows + subRowOff) * width,
-            sliceQBytes, sliceGroups);
+        // Arrival order: o2=(rank+3)&3 pushes at step=1 (first!), o1=(rank+2)&3 at step=2, o0=(rank+1)&3 at step=3.
+        const int arr[3] = { o2, o1, o0 };
+        for (int k = 0; k < 3; ++k) {
+            const int src = arr[k];
+            cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evSpPush2Peer[sl][src][rank], 0);
+            Qwen4Tp4LocalInt8Dequant1Kernel<<<quantBlocks, 128, 0, stream>>>(
+                g_qwen4Tp4P2P.dSend[sl][rank][src],
+                dstBase + (size_t(src) * spRows + subRowOff) * width,
+                sliceQBytes, sliceGroups);
+        }
         cudaEventRecord(g_qwen4Tp4P2P.evDequantDone[sl][rank], stream);
         g_qwen4Tp4P2P.largeSlotUsed[sl][rank].store(true, std::memory_order_release);
     } else {

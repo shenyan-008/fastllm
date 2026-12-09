@@ -11861,9 +11861,21 @@ namespace fastllm {
                 up = &fullUpAg;
                 inject = &fullInjAg;
             } else {
-                down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
+                const bool deferSpTwoHalfDeq = spHcActive && spHcTwoHalf &&
+                    mixedType == DataType::FLOAT16 && block.dataType == DataType::FLOAT16 &&
+                    (spHcRows % 2) == 0 && ((size_t(spHcRows / 2) * width) & 127u) == 0u;
+                Data &rawDown = model.weight[prefix + "input_mix_weight_down.weight"];
+                Data &rawUp = model.weight[prefix + "input_mix_weight_up.weight"];
                 inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
-                up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
+                if (deferSpTwoHalfDeq &&
+                    rawDown.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                    rawUp.dataType == DataType::FP8_E4M3_BLOCK_128) {
+                    down = &rawDown;
+                    up = &rawUp;
+                } else {
+                    down = qwen4::HyperPrefillWeight(rawDown, downScratch, device);
+                    up = qwen4::HyperPrefillWeight(rawUp, upScratch, device);
+                }
             }
             if (!down || !inject || !up) return false;
             const bool consume = (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
@@ -11935,11 +11947,13 @@ namespace fastllm {
                         makeRowView(dstV, dest, localOff, halfSpRows, fullWidth);
                         makeRowView(mixV, mixedOut, globalOff, halfSpRows, width);
                         makeRowView(injV, injectionOut, localOff, halfSpRows, model.hcCount);
+                        bool fusedInj = false;
                         if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
-                                                    model.rms_norm_eps, dstV, tileScales, tileProj) ||
+                                                    model.rms_norm_eps, dstV, tileScales, tileProj,
+                                                    inject, &injV, &fusedInj) ||
                             !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
                                                         *down, *inject, *up, model.hcCount,
-                                                        mixV, injV, mixedType)) {
+                                                        mixV, injV, mixedType, fusedInj)) {
                             ErrorInFastLLM("Qwen4 SP-HC 2-half tile failed.");
                         }
                     };

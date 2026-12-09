@@ -186,6 +186,7 @@ namespace fastllm {
         const auto mT0 = subNow();
         qwen4::ResidentExpertPrefill expertPrefill;
         Data *sharedTarget = &sharedOutput;
+        bool fusedRoutedMain = false;
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
             if (fp16Reduction && gpuPrefill && flattened.dims[0] > 64 && FastllmCudaRuntimeArch() == 75) {
                 if (output.cudaDataBorrowed && output.cudaData && output.dataType == FLOAT16 &&
@@ -200,10 +201,12 @@ namespace fastllm {
             projectedShared = expertPrefill.ProjectRouterAndShared(flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"], weight[mlp + "shared_expert.down_proj.weight"],
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
-                routerLogits, *sharedTarget);
+                routerLogits, *sharedTarget,
+                &index, &score, norm_topk_prob, routed_scaling_factor, &fusedRoutedMain);
         }
-#endif
+#else
         bool fusedRoutedMain = false;
+#endif
         Data sharedGateUp, sharedHidden, sharedGate;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool earlySharedFork = !prepared && !projectedShared &&
