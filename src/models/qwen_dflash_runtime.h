@@ -9,12 +9,32 @@
 namespace fastllm {
     struct QwenDFlashSession;
 
+    // Preserve FASTLLM_CUDA_CUSTOM_ALLREDUCE across Qwen3_5Model() ctor so constructing
+    // the DFlash helper runtime never disables graph-safe custom all-reduce for Qwen4.
+    struct QwenDFlashEnvPreserve {
+        bool hadCustomAr = false;
+        std::string savedCustomAr;
+        QwenDFlashEnvPreserve() {
+            if (const char *v = std::getenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE")) {
+                hadCustomAr = true;
+                savedCustomAr = v;
+            }
+        }
+        void Restore() const {
+#if !defined(_WIN32)
+            if (hadCustomAr) ::setenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE", savedCustomAr.c_str(), 1);
+            else ::unsetenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE");
+#endif
+        }
+    };
+
     // The DFlash checkpoint owns its transformer and selector. The target supplies
     // feature rows, the embedding and the vocabulary projection at execution time.
-    class QwenDFlashRuntime : private Qwen3_5Model {
+    class QwenDFlashRuntime : private QwenDFlashEnvPreserve, private Qwen3_5Model {
     public:
         using Session = DFlashContext;
         explicit QwenDFlashRuntime(basellm &target) {
+            QwenDFlashEnvPreserve::Restore();
             embed_dim = target.embed_dim;
             block_cnt = target.block_cnt;
             max_positions = target.max_positions;
@@ -41,15 +61,19 @@ namespace fastllm {
         using Qwen3_5Model::ReserveDFlashProposalSlots;
 #endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
+        int SlidingWindow() const { return dflashSlidingWindow; }
         int BoundDevice() const { return bound ? boundDevice : -1; }
         int SelectorTopK() const { return dflashSelectorTopK; }
         size_t PrefillFeatureBytes(int rows, DataType activation) const {
-            return dflashTargetLayerIds.size() * GetDataBytes(activation, rows, embed_dim);
+            const int cappedRows = (dflashSlidingWindow > 1)
+                ? std::min(rows, dflashSlidingWindow - 1) : rows;
+            return dflashTargetLayerIds.size() * GetDataBytes(activation, cappedRows, embed_dim);
         }
         bool Captures(int layer) const {
             return std::binary_search(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end(), layer - 1);
         }
-        void Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow = false) const;
+        void Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow = false, int skipRows = 0) const;
+        void SkipTokens(QwenDFlashSession &session, int count) const;
         void EnsureBound(basellm &target, int device);
         void BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2 = false);
         void BindTp2DraftHeads(const std::vector<int> &devices, const std::vector<Data*> &lmHeadShards) {
@@ -79,7 +103,8 @@ namespace fastllm {
         void SetPrecomputedAllKv(QwenDFlashSession &session, const Data &allKv, int rows) const;
         void ClearPrecomputedAllKv(QwenDFlashSession &session) const;
         std::vector<int> Advance(basellm &target, QwenDFlashSession &session, int committed, int anchor,
-                                 const GenerationConfig &config, bool allowDeviceProposal = false);
+                                 const GenerationConfig &config, bool allowDeviceProposal = false,
+                                 int skipPrefix = 0);
         int AppendBatch(basellm &target, const std::vector<QwenDFlashSession*> &sessions,
                         const std::vector<int> &committed);
         using DraftBatchAsync = DFlashDraftBatchAsync;
@@ -117,6 +142,7 @@ namespace fastllm {
     struct QwenDFlashSession {
         QwenDFlashRuntime::Session proposal;
         std::vector<Data> features;
+        int prefillSkipPrefix = 0;
     };
 
     inline void QwenDFlashRuntime::SetBatchPendingProposals(DraftBatchAsync &state) const {
@@ -138,12 +164,48 @@ namespace fastllm {
         MaterializeDFlashDeviceProposal(session.proposal, outTokens);
     }
 
-    inline void QwenDFlashRuntime::Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow) const {
+    inline void QwenDFlashRuntime::SkipTokens(QwenDFlashSession &session, int count) const {
+        if (count > 0) {
+            if ((int)session.proposal.draftKeyValues.size() != dflashLayers) {
+                session.proposal.draftKeyValues.resize(dflashLayers);
+            }
+            session.proposal.committedTokens += count;
+        }
+        session.features.clear();
+    }
+
+    inline void QwenDFlashRuntime::Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow, int skipRows) const {
         // Qwen HC features are read by the following layer's attention input mixer.
         auto it = std::lower_bound(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end(), layer - 1);
         if (it == dflashTargetLayerIds.end() || *it != layer - 1) return;
+        const int totalRows = (input.dims.size() == 3) ? input.dims[1] : 0;
+        if (skipRows > 0 && totalRows > 0 && skipRows >= totalRows) return;
         session.features.resize(dflashTargetLayerIds.size());
         auto &dst = session.features[it - dflashTargetLayerIds.begin()];
+        if (skipRows > 0 && input.dims.size() == 3 && input.dims[0] == 1 &&
+            input.dataDevice == CUDA && input.cudaData && !input.multiDeviceData) {
+            const int tailRows = totalRows - skipRows;
+            const int cols = input.dims[2];
+            const size_t elemBytes = size_t(input.unitSize) / size_t(std::max(1, input.unitSizeDiv));
+            const size_t rowBytes = size_t(cols) * elemBytes;
+            const int dev = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds.front();
+            if (dst.cudaDataBorrowed) dst.FreeSpace();
+            dst.FreeSpace();
+            dst.isFake = false;
+            dst.cudaDataBorrowed = false;
+            dst.multiDeviceData = false;
+            dst.dataType = input.dataType;
+            dst.UpdateUnitSize();
+            dst.dataDevice = DataDevice::CUDA;
+            dst.dataDeviceIds = {dev};
+            dst.Resize({1, tailRows, cols});
+            dst.Allocate(false);
+            FastllmCudaCopyFromDeviceToDevice(
+                dst.cudaData,
+                static_cast<uint8_t *>(input.cudaData) + size_t(skipRows) * rowBytes,
+                size_t(tailRows) * rowBytes);
+            return;
+        }
         if (borrow && input.dataDevice == CUDA && input.cudaData && !input.multiDeviceData) {
             dst.FreeSpace();
             dst.isFake = false;
@@ -253,6 +315,8 @@ namespace fastllm {
             }
         }
         bound = true;
+        FastllmCudaClearBigBufferAll();
+        FastllmCudaReleaseIdleCachedBuffers(device);
         if (prevDevice >= 0 && prevDevice != device) {
             FastllmCudaSetDevice(prevDevice);
         }
@@ -324,21 +388,35 @@ namespace fastllm {
     }
 
     inline std::vector<int> QwenDFlashRuntime::Advance(basellm &target, QwenDFlashSession &session,
-            int committed, int anchor, const GenerationConfig &config, bool allowDeviceProposal) {
+            int committed, int anchor, const GenerationConfig &config, bool allowDeviceProposal,
+            int skipPrefix) {
 #ifdef USE_CUDA
+        const int clampedSkip = std::max(0, std::min(skipPrefix, committed));
+        const int activeCommitted = committed - clampedSkip;
+        if (clampedSkip > 0) {
+            if ((int)session.proposal.draftKeyValues.size() != dflashLayers) {
+                session.proposal.draftKeyValues.resize(dflashLayers);
+            }
+            session.proposal.committedTokens += clampedSkip;
+        }
+        if (activeCommitted <= 0) {
+            session.features.clear();
+            return {};
+        }
         AssertInFastLLM(!session.features.empty() && session.features.front().dataDevice == CUDA,
                         "DFlash requires captured CUDA attention inputs.");
         const int srcDevice = session.features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
             session.features.front().dataDeviceIds.front();
         const int device = (bound && boundDevice >= 0) ? boundDevice : srcDevice;
         EnsureBound(target, device);
-        AppendDFlashTargetHidden(device, committed, session.proposal, session.features);
+        AppendDFlashTargetHidden(device, activeCommitted, session.proposal, session.features);
         session.features.clear();
         std::vector<int> out;
         if (anchor >= 0) out = RunDFlashDraft(device, {device}, anchor, config, session.proposal, allowDeviceProposal);
         if (device != srcDevice) FastllmCudaSetDevice(srcDevice);
         return out;
 #else
+        (void)skipPrefix;
         ErrorInFastLLM("DFlash requires CUDA.");
 #endif
         return {};

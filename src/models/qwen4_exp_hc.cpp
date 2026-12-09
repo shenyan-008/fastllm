@@ -111,7 +111,8 @@ namespace fastllm {
             }
         };
 #ifdef USE_CUDA
-        if (qwen4::TryHyperRead(input, blockOutput, previousInjection, norm, down, up, inject,
+        if (!deferredPrefillAllReduceData &&
+            qwen4::TryHyperRead(input, blockOutput, previousInjection, norm, down, up, inject,
                 residual, mixedInput, injectionWeights, mixedType, hcCount, rms_norm_eps,
                 qwen4MtpDecodeEquivalentTarget, reference)) return;
 #endif
@@ -302,7 +303,7 @@ namespace fastllm {
                 blockOutput.dataType == DataType::FLOAT16 &&
                 injectionWeights.dataType == DataType::FLOAT32 &&
                 normWeight.dataType == DataType::FLOAT32 &&
-                this->hcCount == 4 && this->embed_dim == 2048 && rows >= 1 && rows <= 4;
+                this->hcCount == 4 && this->embed_dim == 2048 && rows >= 1 && rows <= 8;
             if (canFuse) {
                 const bool useShard = shardedHc && tpShardedHc;
                 auto normDims = hyperInput.dims;

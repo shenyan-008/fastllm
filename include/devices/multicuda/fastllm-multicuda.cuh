@@ -13,6 +13,11 @@ std::vector <long long> FastllmCudaGetFreeSizes();
 std::vector <long long> FastllmCudaGetTotalSizes();
 
 bool FastllmTryTP2HostAllReduce(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmInitTPDraftHead(const std::vector<int> &devices);
+bool FastllmTPDraftHeadSend(const void *hiddenFp16, size_t bytes);
+bool FastllmTPDraftHeadRecv(void *packedDstAllPeers, size_t bytesPerPeer);
+bool FastllmTPDraftHeadPeerWaitLoad(int peerIdx, void *hiddenDst, size_t bytes);
+bool FastllmTPDraftHeadPeerPublish(int peerIdx, const void *packedSrc, size_t bytes);
 bool FastllmInitTP2DraftHead(int dev0, int dev1);
 bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes);
 bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes);

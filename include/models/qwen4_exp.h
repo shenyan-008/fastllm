@@ -649,6 +649,7 @@ namespace fastllm {
         bool mtpDraftLmHeadReady = false;
         bool mtpDraftLmHeadAttempted = false;
         bool cachedAllDraftHeadReady = false;
+        bool cachedAllDraftHeadChecked = false;
 
         void PrepareWeights();
         void PrepareMtpDraftLmHeadWeight();

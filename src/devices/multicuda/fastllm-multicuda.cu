@@ -3569,28 +3569,30 @@ bool FastllmTryTP2HostBroadcast(void *send, void *recv, int count, int dataType,
 
 namespace {
 constexpr int FASTLLM_TP2_DRAFT_SLOTS = 8;
+constexpr int FASTLLM_TP_DRAFT_MAX_PEERS = 3;
 constexpr size_t FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES = 128 * 1024;
 constexpr size_t FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES = 8 * 1024;
 
 struct alignas(4096) FastllmTP2DraftHeadBuffer {
     FastllmTP2HostFlag readyToPeer[FASTLLM_TP2_DRAFT_SLOTS];
-    FastllmTP2HostFlag peerDone[FASTLLM_TP2_DRAFT_SLOTS];
+    FastllmTP2HostFlag peerDone[FASTLLM_TP_DRAFT_MAX_PEERS][FASTLLM_TP2_DRAFT_SLOTS];
     FastllmTP2HostFlag rootConsumed[FASTLLM_TP2_DRAFT_SLOTS];
     alignas(4096) uint8_t hidden[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES];
-    alignas(4096) uint8_t topk[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES];
+    alignas(4096) uint8_t topk[FASTLLM_TP_DRAFT_MAX_PEERS][FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES];
 };
 
 struct FastllmTP2DraftHeadState {
     std::mutex initMutex;
     bool initialized = false;
     bool available = false;
-    int devices[2] = {-1, -1};
+    int numRanks = 0;
+    int devices[FASTLLM_TP_DRAFT_MAX_PEERS + 1] = {-1, -1, -1, -1};
     FastllmTP2DraftHeadBuffer *hostBuf = nullptr;
-    FastllmTP2DraftHeadBuffer *devBuf[2] = {nullptr, nullptr};
+    FastllmTP2DraftHeadBuffer *devBuf[FASTLLM_TP_DRAFT_MAX_PEERS + 1] = {nullptr, nullptr, nullptr, nullptr};
     uint32_t *rootSendSeq = nullptr;
     uint32_t *rootRecvSeq = nullptr;
-    uint32_t *peerLoadSeq = nullptr;
-    uint32_t *peerPubSeq = nullptr;
+    uint32_t *peerLoadSeq[FASTLLM_TP_DRAFT_MAX_PEERS] = {nullptr, nullptr, nullptr};
+    uint32_t *peerPubSeq[FASTLLM_TP_DRAFT_MAX_PEERS] = {nullptr, nullptr, nullptr};
 };
 
 FastllmTP2DraftHeadState &FastllmGetTP2DraftHeadState() {
@@ -3599,7 +3601,7 @@ FastllmTP2DraftHeadState &FastllmGetTP2DraftHeadState() {
 }
 
 __global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
-        const uint4 * __restrict__ src, int packedCount,
+        const uint4 * __restrict__ src, int packedCount, int numPeers,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
         uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
@@ -3612,7 +3614,9 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
         if (seq > (uint32_t)SLOTS) {
             const uint32_t need = seq - (uint32_t)SLOTS;
             const int slot = (int)(seq & (SLOTS - 1));
-            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[slot].value) - need) < 0) {}
+            for (int p = 0; p < numPeers; ++p) {
+                while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[p][slot].value) - need) < 0) {}
+            }
         }
     }
     __syncthreads();
@@ -3652,7 +3656,7 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadPeerWaitLoadKernel(
 }
 
 __global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
-        const uint4 * __restrict__ src, int packedCount,
+        const uint4 * __restrict__ src, int packedCount, int peerIdx,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
         uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
@@ -3671,19 +3675,19 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
     __syncthreads();
     const uint32_t seq = sSeq;
     const int slot = (int)(seq & (SLOTS - 1));
-    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->topk[slot]);
+    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->topk[peerIdx][slot]);
     for (int idx = t; idx < packedCount; idx += 256) {
         FastllmTP2HostStoreWt(dst + idx, src[idx]);
     }
     __syncthreads();
     if (t == 0) {
         __threadfence_system();
-        FastllmTP2StoreReleaseSystem(&hostBuf->peerDone[slot].value, seq);
+        FastllmTP2StoreReleaseSystem(&hostBuf->peerDone[peerIdx][slot].value, seq);
     }
 }
 
 __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
-        uint4 * __restrict__ dst, int packedCount,
+        uint4 * __restrict__ dst, int packedCountPerPeer, int numPeers,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
         uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
@@ -3694,14 +3698,19 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
         *seqPtr = seq;
         sSeq = seq;
         const int slot = (int)(seq & (SLOTS - 1));
-        while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[slot].value) - seq) < 0) {}
+        for (int p = 0; p < numPeers; ++p) {
+            while ((int32_t)(FastllmTP2LoadAcquireSystem(&hostBuf->peerDone[p][slot].value) - seq) < 0) {}
+        }
     }
     __syncthreads();
     const uint32_t seq = sSeq;
     const int slot = (int)(seq & (SLOTS - 1));
-    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->topk[slot]);
-    for (int idx = t; idx < packedCount; idx += 256) {
-        dst[idx] = FastllmTP2HostLoadCv(src + idx);
+    for (int p = 0; p < numPeers; ++p) {
+        const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->topk[p][slot]);
+        uint4 * __restrict__ peerDst = dst + size_t(p) * packedCountPerPeer;
+        for (int idx = t; idx < packedCountPerPeer; idx += 256) {
+            peerDst[idx] = FastllmTP2HostLoadCv(src + idx);
+        }
     }
     __syncthreads();
     if (t == 0) {
@@ -3710,17 +3719,23 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
 }
 } // namespace
 
-bool FastllmInitTP2DraftHead(int dev0, int dev1) {
-    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) return false;
+bool FastllmInitTPDraftHead(const std::vector<int> &devices) {
+    const int n = int(devices.size());
+    if (n < 2 || n > FASTLLM_TP_DRAFT_MAX_PEERS + 1) return false;
+    for (int i = 0; i < n; ++i) {
+        if (devices[i] < 0) return false;
+        for (int j = i + 1; j < n; ++j) if (devices[i] == devices[j]) return false;
+    }
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     std::lock_guard<std::mutex> guard(state.initMutex);
     if (state.initialized) {
-        return state.available && state.devices[0] == dev0 && state.devices[1] == dev1;
+        if (!state.available || state.numRanks != n) return false;
+        for (int i = 0; i < n; ++i) if (state.devices[i] != devices[i]) return false;
+        return true;
     }
-    int devs[2] = {dev0, dev1};
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < n; ++r) {
         int canMap = 0;
-        if (cudaDeviceGetAttribute(&canMap, cudaDevAttrCanMapHostMemory, devs[r]) != cudaSuccess || !canMap) {
+        if (cudaDeviceGetAttribute(&canMap, cudaDevAttrCanMapHostMemory, devices[r]) != cudaSuccess || !canMap) {
             cudaGetLastError();
             state.initialized = true;
             return false;
@@ -3728,7 +3743,7 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
     }
     int oldDevice = 0;
     cudaGetDevice(&oldDevice);
-    cudaSetDevice(dev0);
+    cudaSetDevice(devices[0]);
     void *raw = nullptr;
     if (cudaHostAlloc(&raw, sizeof(FastllmTP2DraftHeadBuffer),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !raw) {
@@ -3740,8 +3755,8 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
     std::memset(raw, 0, sizeof(FastllmTP2DraftHeadBuffer));
     state.hostBuf = static_cast<FastllmTP2DraftHeadBuffer *>(raw);
     bool ok = true;
-    for (int r = 0; r < 2; ++r) {
-        cudaSetDevice(devs[r]);
+    for (int r = 0; r < n; ++r) {
+        cudaSetDevice(devices[r]);
         void *dptr = nullptr;
         if (cudaHostGetDevicePointer(&dptr, state.hostBuf, 0) != cudaSuccess || !dptr) {
             ok = false; break;
@@ -3749,92 +3764,106 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
         state.devBuf[r] = static_cast<FastllmTP2DraftHeadBuffer *>(dptr);
     }
     if (ok) {
-        cudaSetDevice(dev0);
+        cudaSetDevice(devices[0]);
         ok = (cudaMalloc(&state.rootSendSeq, sizeof(uint32_t)) == cudaSuccess &&
               cudaMalloc(&state.rootRecvSeq, sizeof(uint32_t)) == cudaSuccess &&
               cudaMemset(state.rootSendSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
               cudaMemset(state.rootRecvSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
               cudaDeviceSynchronize() == cudaSuccess);
     }
-    if (ok) {
-        cudaSetDevice(dev1);
-        ok = (cudaMalloc(&state.peerLoadSeq, sizeof(uint32_t)) == cudaSuccess &&
-              cudaMalloc(&state.peerPubSeq, sizeof(uint32_t)) == cudaSuccess &&
-              cudaMemset(state.peerLoadSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
-              cudaMemset(state.peerPubSeq, 0, sizeof(uint32_t)) == cudaSuccess &&
+    for (int p = 0; p < n - 1 && ok; ++p) {
+        cudaSetDevice(devices[p + 1]);
+        ok = (cudaMalloc(&state.peerLoadSeq[p], sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&state.peerPubSeq[p], sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.peerLoadSeq[p], 0, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMemset(state.peerPubSeq[p], 0, sizeof(uint32_t)) == cudaSuccess &&
               cudaDeviceSynchronize() == cudaSuccess);
     }
     if (!ok) {
         cudaGetLastError();
-        cudaSetDevice(dev0);
+        cudaSetDevice(devices[0]);
         if (state.rootSendSeq) cudaFree(state.rootSendSeq);
         if (state.rootRecvSeq) cudaFree(state.rootRecvSeq);
-        cudaSetDevice(dev1);
-        if (state.peerLoadSeq) cudaFree(state.peerLoadSeq);
-        if (state.peerPubSeq) cudaFree(state.peerPubSeq);
+        for (int p = 0; p < n - 1; ++p) {
+            cudaSetDevice(devices[p + 1]);
+            if (state.peerLoadSeq[p]) cudaFree(state.peerLoadSeq[p]);
+            if (state.peerPubSeq[p]) cudaFree(state.peerPubSeq[p]);
+            state.peerLoadSeq[p] = state.peerPubSeq[p] = nullptr;
+        }
         cudaFreeHost(state.hostBuf);
-        state.rootSendSeq = state.rootRecvSeq = state.peerLoadSeq = state.peerPubSeq = nullptr;
+        state.rootSendSeq = state.rootRecvSeq = nullptr;
         state.hostBuf = nullptr;
-        state.devBuf[0] = state.devBuf[1] = nullptr;
+        for (int r = 0; r < FASTLLM_TP_DRAFT_MAX_PEERS + 1; ++r) state.devBuf[r] = nullptr;
         cudaSetDevice(oldDevice);
         state.initialized = true;
         return false;
     }
     cudaSetDevice(oldDevice);
-    state.devices[0] = dev0;
-    state.devices[1] = dev1;
+    state.numRanks = n;
+    for (int r = 0; r < n; ++r) state.devices[r] = devices[r];
     state.available = true;
     state.initialized = true;
     return true;
 }
 
-bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes) {
+bool FastllmTPDraftHeadSend(const void *hiddenFp16, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
-    if (!state.available || !hiddenFp16 || bytes == 0 ||
+    if (!state.available || state.numRanks < 2 || !hiddenFp16 || bytes == 0 ||
         bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
         ((uintptr_t)hiddenFp16 & 15) != 0) return false;
     FastllmTP2DraftHeadSendKernel<<<1, 512, 0, cudaStreamPerThread>>>(
-        reinterpret_cast<const uint4 *>(hiddenFp16), (int)(bytes >> 4),
+        reinterpret_cast<const uint4 *>(hiddenFp16), (int)(bytes >> 4), state.numRanks - 1,
         state.devBuf[0], state.rootSendSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes) {
+bool FastllmTPDraftHeadRecv(void *packedDstAllPeers, size_t bytesPerPeer) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
-    if (!state.available || !packedDst || bytes == 0 ||
-        bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
-        ((uintptr_t)packedDst & 15) != 0) return false;
+    if (!state.available || state.numRanks < 2 || !packedDstAllPeers || bytesPerPeer == 0 ||
+        bytesPerPeer > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytesPerPeer & 15) != 0 ||
+        ((uintptr_t)packedDstAllPeers & 15) != 0) return false;
     FastllmTP2DraftHeadRecvKernel<<<1, 256, 0, cudaStreamPerThread>>>(
-        reinterpret_cast<uint4 *>(packedDst), (int)(bytes >> 4),
+        reinterpret_cast<uint4 *>(packedDstAllPeers), (int)(bytesPerPeer >> 4), state.numRanks - 1,
         state.devBuf[0], state.rootRecvSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes) {
+bool FastllmTPDraftHeadPeerWaitLoad(int peerIdx, void *hiddenDst, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
-    if (!state.available || !hiddenDst || bytes == 0 ||
+    if (!state.available || peerIdx < 0 || peerIdx >= state.numRanks - 1 || !hiddenDst || bytes == 0 ||
         bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
         ((uintptr_t)hiddenDst & 15) != 0) return false;
     FastllmTP2DraftHeadPeerWaitLoadKernel<<<1, 512, 0, cudaStreamPerThread>>>(
         reinterpret_cast<uint4 *>(hiddenDst), (int)(bytes >> 4),
-        state.devBuf[1], state.peerLoadSeq);
+        state.devBuf[peerIdx + 1], state.peerLoadSeq[peerIdx]);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes) {
+bool FastllmTPDraftHeadPeerPublish(int peerIdx, const void *packedSrc, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
-    if (!state.available || !packedSrc || bytes == 0 ||
+    if (!state.available || peerIdx < 0 || peerIdx >= state.numRanks - 1 || !packedSrc || bytes == 0 ||
         bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
         ((uintptr_t)packedSrc & 15) != 0) return false;
     FastllmTP2DraftHeadPeerPublishKernel<<<1, 256, 0, cudaStreamPerThread>>>(
-        reinterpret_cast<const uint4 *>(packedSrc), (int)(bytes >> 4),
-        state.devBuf[1], state.peerPubSeq);
+        reinterpret_cast<const uint4 *>(packedSrc), (int)(bytes >> 4), peerIdx,
+        state.devBuf[peerIdx + 1], state.peerPubSeq[peerIdx]);
     return cudaPeekAtLastError() == cudaSuccess;
 }
+
+bool FastllmInitTP2DraftHead(int dev0, int dev1) { return FastllmInitTPDraftHead({dev0, dev1}); }
+bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes) { return FastllmTPDraftHeadSend(hiddenFp16, bytes); }
+bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes) { return FastllmTPDraftHeadRecv(packedDst, bytes); }
+bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes) { return FastllmTPDraftHeadPeerWaitLoad(0, hiddenDst, bytes); }
+bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes) { return FastllmTPDraftHeadPeerPublish(0, packedSrc, bytes); }
 
 #else
 // Mapped-host signalling uses NVIDIA PTX. Other backends retain their normal collectives and draft head.
 bool FastllmTryTP2HostAllReduce(void *, void *, int, int, int) { return false; }
+bool FastllmInitTPDraftHead(const std::vector<int> &) { return false; }
+bool FastllmTPDraftHeadSend(const void *, size_t) { return false; }
+bool FastllmTPDraftHeadRecv(void *, size_t) { return false; }
+bool FastllmTPDraftHeadPeerWaitLoad(int, void *, size_t) { return false; }
+bool FastllmTPDraftHeadPeerPublish(int, const void *, size_t) { return false; }
 bool FastllmInitTP2DraftHead(int, int) { return false; }
 bool FastllmTP2DraftHeadSend(const void *, size_t) { return false; }
 bool FastllmTP2DraftHeadRecv(void *, size_t) { return false; }

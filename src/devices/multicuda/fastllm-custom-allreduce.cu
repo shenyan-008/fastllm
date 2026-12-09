@@ -477,9 +477,9 @@ struct CustomArPush16BFlag4 {
     alignas(128) uint32_t step[8];
 };
 struct CustomArCombineFlag4 {
-    alignas(128) uint32_t arrive[3][4][4];
-    alignas(128) uint32_t localReady[3][4];
-    alignas(128) uint32_t step[4][4];
+    alignas(128) uint32_t arrive[3][8][4];
+    alignas(128) uint32_t localReady[3][8];
+    alignas(128) uint32_t step[8][4];
 };
 struct CustomArPush16BPtrs4 { char *buf[4]; };
 struct CustomArPush16BFlagPtrs4 { CustomArPush16BFlag4 *flag[4]; };
@@ -5224,7 +5224,7 @@ bool FastllmCudaCustomPush16BReady4(int deviceId) {
     }();
     static const bool allowFuse = []() {
         const char *e = std::getenv("FASTLLM_ENABLE_FUSED_PUSH16B_NORM");
-        return (e && e[0] == '1');
+        return !(e && e[0] == '0');
     }();
     if (!allowPush16B || !allowFuse) return false;
     CustomArState &state = GetCustomArState();
@@ -5241,7 +5241,7 @@ bool FastllmCudaCustomPush16BCombineRmsNorm4(
         void *normalizedHalfOut, int rows, int groups, int groupChannels,
         float eps, int shardRank, int deviceId) {
     if (!blockIn || !hyperInput || !injection || !normWeight || !residualOut || !normalizedOut ||
-        rows <= 0 || rows > 4 || groups != 4 || groupChannels != 2048 ||
+        rows <= 0 || rows > 8 || groups != 4 || groupChannels != 2048 ||
         (shardRank >= 0 && shardRank >= 4)) {
         return false;
     }

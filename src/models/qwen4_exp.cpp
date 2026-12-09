@@ -3553,16 +3553,17 @@ namespace fastllm {
             this->mtpDraftLmHeadAttempted = true;
             return;
         }
+        const int dev = lmHead.dataDeviceIds[0];
         const int previousDevice = FastllmCudaGetDevice();
-        FastllmCudaSetDevice(lmHead.dataDeviceIds[0]);
-        const bool useNvfp4 = FastllmCudaMarlinNVFP4Supported(
+        FastllmCudaSetDevice(dev);
+        const bool allowNvfp4Draft = Qwen4EnvFlagEnabled("FASTLLM_QWEN4_MTP_NVFP4_DRAFT_HEAD", true);
+        const bool useNvfp4 = allowNvfp4Draft && FastllmCudaMarlinNVFP4Supported(
             lmHead.dims[0], lmHead.dims[1]);
-        if (previousDevice >= 0 &&
-            previousDevice != lmHead.dataDeviceIds[0]) {
-            FastllmCudaSetDevice(previousDevice);
-        }
         if ((!useNvfp4 && !Qwen4EnvFlagEnabled("FASTLLM_MTP_FP8_DRAFT_HEAD", true)) ||
             lmHead.dims[1] % (useNvfp4 ? 16 : 128) != 0) {
+            if (previousDevice >= 0 && previousDevice != dev) {
+                FastllmCudaSetDevice(previousDevice);
+            }
             this->mtpDraftLmHeadAttempted = true;
             return;
         }
@@ -3573,6 +3574,9 @@ namespace fastllm {
             : FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
                   lmHead, this->mtpDraftLmHeadWeight);
         if (!quantized) {
+            if (previousDevice >= 0 && previousDevice != dev) {
+                FastllmCudaSetDevice(previousDevice);
+            }
             return;
         }
         this->mtpDraftLmHeadWeight.name =
@@ -3580,7 +3584,21 @@ namespace fastllm {
                 ? ".mtp_draft_nvfp4" : ".mtp_draft_fp8");
         this->mtpDraftLmHeadWeight.weightType = WeightType::LINEAR;
         this->mtpDraftLmHeadWeight.isModelWeight = true;
+        if (useNvfp4) {
+            // Pre-pack Marlin NVFP4 fast layout before CUDA graph capture / KV reservation.
+            Data dummyX(DataType::FLOAT16, {1, lmHead.dims[1]});
+            dummyX.dataDevice = DataDevice::CUDA;
+            dummyX.dataDeviceIds = {dev};
+            dummyX.Allocate(false);
+            FastllmCudaMemset0(dummyX.cudaData, dummyX.GetBytes());
+            Data dummyY;
+            Linear(dummyX, this->mtpDraftLmHeadWeight, Data(), dummyY);
+            ForceDeviceSync();
+        }
         this->mtpDraftLmHeadReady = true;
+        if (previousDevice >= 0 && previousDevice != dev) {
+            FastllmCudaSetDevice(previousDevice);
+        }
         std::printf(
             "[Qwen4-Exp MTP] %s draft lm_head prepared "
             "(source retained: %.2f GB, extra quantized copy: %.2f GB).\n",
@@ -9926,7 +9944,7 @@ namespace fastllm {
             "Qwen4-Exp multimodal inference received too few cache slots.");
 
         const bool allowMmMtp = Qwen4MmMtpEnabled() && threadTpState != nullptr &&
-            !threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+            (Qwen4MtpDraftsPerStep() > 0 || threadTpState->hasDFlash) &&
             !kvMemConfig.enabled && !GetKVCacheInCPU() &&
             MtpSupportsGenerationConfig(generationConfig);
         RequestState *requestState;
@@ -10886,17 +10904,55 @@ namespace fastllm {
         }
         if (mtp.proposals.empty()) {
             if (dflash || (threadTpOwner && threadTpOwner->hasDFlash)) {
-                auto result = ForwardTarget(batch, inputIds, attentionMask, positionIds, pastKeyValues,
-                    generationConfig, lastTokens, retLogits, nullptr, nullptr, nullptr, nullptr,
-                    false, false, false, nullptr, false, nullptr, prefill);
+                const Data *mmEmbed = g_qwen4MmPrecomputedEmbed;
+                const Qwen4VisualPatch *mmPatch = g_qwen4MmVisualPatch;
+                g_qwen4MmPrecomputedEmbed = nullptr;
+                g_qwen4MmVisualPatch = nullptr;
+                int dflashSkipPrefix = 0;
+                if (dflash && mtp.dflashSession) {
+                    const int chunkLen = inputIds.dims[1];
+                    const int keepTail = std::max(1, dflash->SlidingWindow() - 1);
+                    const int chunkStart = pastKeyValues[this->kvCacheId].first.dims.size() >= 2
+                        ? pastKeyValues[this->kvCacheId].first.dims[1] : 0;
+                    const int promptLen = generationConfig.input_token_length;
+                    if (promptLen > 0 && chunkLen > 1) {
+                        const int keepFrom = std::max(0, promptLen - keepTail);
+                        dflashSkipPrefix = std::max(0, std::min(chunkLen, keepFrom - chunkStart));
+                    } else if (chunkLen > keepTail) {
+                        dflashSkipPrefix = chunkLen - keepTail;
+                    }
+                    // On the final chunk, always retain at least the tail within the sliding window.
+                    const bool isFinalNow = prefill ? prefill->sampleOutput
+                        : (promptLen <= 0 || chunkStart + chunkLen >= promptLen);
+                    if (isFinalNow && dflashSkipPrefix >= chunkLen) {
+                        dflashSkipPrefix = std::max(0, chunkLen - keepTail);
+                    }
+                    mtp.dflashSession->prefillSkipPrefix = dflashSkipPrefix;
+                }
+                std::vector<int> result;
+                {
+                    struct VisualPatchScope {
+                        explicit VisualPatchScope(const Qwen4VisualPatch *p) { g_qwen4MmVisualPatch = p; }
+                        ~VisualPatchScope() { g_qwen4MmVisualPatch = nullptr; }
+                    } patchScope(mmPatch);
+                    result = ForwardTarget(batch, inputIds, attentionMask, positionIds, pastKeyValues,
+                        generationConfig, lastTokens, retLogits, nullptr, nullptr, nullptr, nullptr,
+                        false, false, false, nullptr, false, mmEmbed, prefill);
+                }
+                if (dflash && mtp.dflashSession) mtp.dflashSession->prefillSkipPrefix = 0;
 #ifdef USE_CUDA
                 if (threadTpOwner && threadTpOwner->hasDFlash) {
                     if (threadTpRank == 0 && dflash) {
                         Qwen4DraftCaptureScope allowDraft;
                         const bool ready = prefill ? prefill->sampleOutput : generationConfig.input_token_length <= 0 ||
                             int(requestState->processedTokens.size()) >= generationConfig.input_token_length;
-                        mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
-                            ready ? result.back() : -1, generationConfig);
+                        if (dflashSkipPrefix >= inputIds.dims[1] && !ready) {
+                            dflash->SkipTokens(*mtp.dflashSession, inputIds.dims[1]);
+                            mtp.proposals.clear();
+                        } else {
+                            mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
+                                ready ? result.back() : -1, generationConfig, false, dflashSkipPrefix);
+                        }
                         threadTpOwner->sharedProposals = mtp.proposals;
                     }
                     threadTpOwner->Barrier();
@@ -10910,8 +10966,13 @@ namespace fastllm {
                     const bool ready = prefill ? prefill->sampleOutput : (!this->isIntermediateChunkedPrefill &&
                         (generationConfig.input_token_length <= 0 ||
                          int(requestState->processedTokens.size()) >= generationConfig.input_token_length));
-                    mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
-                        ready ? result.back() : -1, generationConfig);
+                    if (dflashSkipPrefix >= inputIds.dims[1] && !ready) {
+                        dflash->SkipTokens(*mtp.dflashSession, inputIds.dims[1]);
+                        mtp.proposals.clear();
+                    } else {
+                        mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
+                            ready ? result.back() : -1, generationConfig, false, dflashSkipPrefix);
+                    }
                 }
                 if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 return result;
@@ -12842,9 +12903,14 @@ namespace fastllm {
                 const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_ATTN_PIPE");
                 return !(e && e[0] == '0');
             }();
+            const int dflashSkip = (dflash && !requestState->mtpDisabled && requestState->mtpState &&
+                requestState->mtpState->dflashSession) ? requestState->mtpState->dflashSession->prefillSkipPrefix : 0;
+            const bool needDFlashCapture = dflash && !requestState->mtpDisabled && requestState->mtpState &&
+                requestState->mtpState->dflashSession && dflash->Captures(layer) &&
+                dflashSkip < inputIds.dims[1];
             const bool deferMlpAg = enableAttnPipe && f.spHcActive && f.spHcTwoHalf &&
                 !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr &&
-                !dflash;
+                !needDFlashCapture;
             if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
                     attentionHyperPrefix, attentionInput, attentionInjection, attnMixType,
                     deferMlpAg)) {
@@ -12947,7 +13013,10 @@ namespace fastllm {
         f.mlpBlock.emplace();
         Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
         if (dflash && !requestState->mtpDisabled && requestState->mtpState && requestState->mtpState->dflashSession) {
-            dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput);
+            const int dflashSkip = requestState->mtpState->dflashSession->prefillSkipPrefix;
+            if (dflashSkip < inputIds.dims[1]) {
+                dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput, false, dflashSkip);
+            }
         }
         const Data *layerPositionIds = &f.positionIds;
         const bool canDeferAttnAr = (verificationCapture == nullptr &&
@@ -14515,6 +14584,7 @@ namespace fastllm {
             const int wsMb = (wsEnv && wsEnv[0] != '\0') ? std::max(0, std::atoi(wsEnv)) : 304;
             if (wsMb > 0) {
                 prefillWsReserve = static_cast<long long>(wsMb) * 1024LL * 1024LL;
+                FastllmCudaClearBigBufferAll();
                 for (const auto &item : budgets) {
                     FastllmCudaReleaseIdleCachedBuffers(item.first);
                 }

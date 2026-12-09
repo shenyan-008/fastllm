@@ -337,7 +337,7 @@ int HyperProjectTcMaxN() {
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
     if (input.dataDevice != CUDA || input.dataType != FLOAT32 || inject.dataType != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
-    if (arch == 75 && down.dataType == FP8_E4M3_BLOCK_128 && rows >= 1 && rows <= 4) return true;
+    if (arch == 75 && down.dataType == FP8_E4M3_BLOCK_128 && rows >= 1 && rows <= 8) return true;
     if (down.dataType != FLOAT16) return false;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (arch >= 80 && rows >= 2 && rows <= uint64_t(HyperProjectTcMaxN())) return true;

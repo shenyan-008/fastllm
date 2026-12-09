@@ -1371,7 +1371,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool canDeferDecodeAr = graph && flatWholeGraph && threadTpRank >= 0 && threadTpOwner &&
             threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
-            rows >= 1 && rows <= 4 && !Qwen4TensorDumpDirectory();
+            rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory();
         allowDeferPrefillAllReduce = canDeferDecodeAr;
         deferredPrefillAllReduceData = nullptr;
 #endif
@@ -1426,7 +1426,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if !defined(USE_ROCM)
             const bool canDeferMoeAr = threadTpRank >= 0 && threadTpOwner &&
                 threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
-                rows >= 1 && rows <= 4 && !Qwen4TensorDumpDirectory() &&
+                rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory() &&
                 layer + 1 != pleLayer && !(layer + 1 == endLayer && endLayer < block_cnt);
             allowDeferPrefillAllReduce = canDeferMoeAr;
             deferredPrefillAllReduceData = nullptr;
@@ -2267,18 +2267,20 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
             QwenDFlashRuntime::DraftBatchAsync asyncDraft;
             std::vector<std::vector<int>> batchProposals;
-            const bool tp2DraftHead = tp.devices.size() == 2 && tp.ranks[0]->dflash &&
+            const bool tpDraftHead = (tp.devices.size() == 2 || tp.devices.size() == 4) && tp.ranks[0]->dflash &&
                                       tp.ranks[0]->dflash->HasTp2DraftHeads();
+            const auto dfT0 = bmNow();
             if (threadTpRank == 0 && dflash) {
                 Qwen4DraftCaptureScope allowDraft;
                 const int dflashDev = dflash->AppendBatch(*this, verifySessions, verifyCommitted);
-                dflash->SetTp2PeerHeadActive(tp2DraftHead);
+                dflash->SetTp2PeerHeadActive(tpDraftHead);
                 batchProposals = dflash->DraftBatch(*this, dflashDev, verifySessions, verifyAnchors, verifyConfigs, &asyncDraft);
                 dflash->SetTp2PeerHeadActive(false);
-            } else if (threadTpRank == 1 && tp2DraftHead) {
+            } else if (threadTpRank > 0 && tpDraftHead) {
                 const int totalRows = int(verifyReqs.size()) * tp.ranks[0]->dflash->Lookahead();
-                tp.ranks[0]->dflash->LaunchTp2PeerDraftHead(tp.devices[1], totalRows);
+                tp.ranks[0]->dflash->LaunchTp2PeerDraftHead(tp.devices[threadTpRank], totalRows);
             }
+            const auto dfT1 = bmNow();
             for (size_t k = 0; k < verifyReqs.size(); ++k) {
                 auto &r = *verifyReqs[k];
                 auto &mtp = *r.state->mtpState;
@@ -2301,6 +2303,56 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 mtp.proposals = tp.sharedBatchProposals[k];
                 if (r.state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer->WaitOnCurrentStream();
+                }
+            }
+#if !defined(USE_ROCM)
+            if (threadTpRank == 0 && pleDiskReader != nullptr && pleLayer >= 0 && !verifyReqs.empty() &&
+                pleNgramDiskWeight.isDiskWeight && pleNgramDiskWeight.dataType == DataType::FP8_E4M3) {
+                std::vector<int32_t> prefetchRows;
+                size_t totalToks = 0;
+                for (auto *rp : verifyReqs) totalToks += 1 + rp->state->mtpState->proposals.size();
+                prefetchRows.reserve(totalToks * ngramHeads);
+                auto batchPrefetch = std::make_shared<MtpRuntimeState::DiskPlePrefetchBatch>();
+                batchPrefetch->requests = verifyReqs.size();
+                for (size_t k = 0; k < verifyReqs.size(); ++k) {
+                    auto &r = *verifyReqs[k];
+                    auto &mtp = *r.state->mtpState;
+                    mtp.plePrefetchTokens.clear();
+                    mtp.plePrefetchTokens.reserve(1 + mtp.proposals.size());
+                    mtp.plePrefetchTokens.push_back(r.output.back());
+                    mtp.plePrefetchTokens.insert(mtp.plePrefetchTokens.end(),
+                        mtp.proposals.begin(), mtp.proposals.end());
+                    int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
+                    int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
+                    mtp.plePrefetchP1 = p1;
+                    mtp.plePrefetchP2 = p2;
+                    mtp.plePrefetchSlot = k;
+                    for (int tok : mtp.plePrefetchTokens) {
+                        AppendPLEDiskRows(tok, p1, p2, prefetchRows);
+                    }
+                    mtp.plePrefetchBatch = batchPrefetch;
+                }
+                batchPrefetch->ticket = pleDiskReader->ReadAsync(prefetchRows);
+            }
+#endif
+            if (doBatchMtpProf && !verifyReqs.empty()) {
+                const auto dfT2 = bmNow();
+                auto bmMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                static int dfSteps = 0, dfToks = 0;
+                static double dfVer = 0, dfDrf = 0, dfFin = 0;
+                dfSteps++;
+                dfToks += verifyCommitted[0];
+                dfVer += bmMs(bmT0, bmT1);
+                dfDrf += bmMs(dfT0, dfT1);
+                dfFin += bmMs(dfT1, dfT2);
+                if (dfSteps % 20 == 0) {
+                    const double avgStep = (dfVer + dfDrf + dfFin) / dfSteps;
+                    const double avgTok = double(dfToks) / dfSteps;
+                    printf("[Qwen4BatchDFlashProf] steps=%d avgAccept=%.2f/%d | verify=%.2fms draft=%.2fms finish=%.2fms total=%.2fms => %.1f tok/s\n",
+                           dfSteps, avgTok, int(verifyReqs[0]->state->mtpState->proposals.size()) + 1,
+                           dfVer / dfSteps, dfDrf / dfSteps, dfFin / dfSteps, avgStep,
+                           avgStep > 0 ? (avgTok * 1000.0 / avgStep) : 0.0);
+                    fflush(stdout);
                 }
             }
 
@@ -2840,11 +2892,12 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
     auto &multiHidden = localMultiHidden; auto &logits = localLogits;
 #endif
-    if (!mtpDraftLmHeadReady) PrepareMtpDraftLmHeadWeight();
-    if (!cachedAllDraftHeadReady && mtpDraftLmHeadReady) {
+    if (!mtpDraftLmHeadReady && !mtpDraftLmHeadAttempted) PrepareMtpDraftLmHeadWeight();
+    if (!cachedAllDraftHeadChecked) {
         cachedAllDraftHeadReady = ThreadTpAllTrue(mtpDraftLmHeadReady);
+        cachedAllDraftHeadChecked = true;
     }
-    const bool useDraftLmHead = cachedAllDraftHeadReady || ThreadTpAllTrue(mtpDraftLmHeadReady);
+    const bool useDraftLmHead = cachedAllDraftHeadReady;
     HybridMoeDecodeGroup expertStep;
 #ifdef USE_CUDA
     const bool flatDraft = graph && threadTpRank >= 0 && executionMode == ExecutionMode::Gpu;
@@ -2940,7 +2993,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         RunFullAttentionWithPrefix(block_cnt, prefix + "self_attn.", part, mask, position,
             true, mtp.key, mtp.value, mtp.attentionState, output, nullptr, 0, &prepared, &unprojected);
 #ifdef USE_CUDA
-        if (graph) {
+        if (graph && (sequence > 1 || !batchedQsa)) {
             const auto *validRows = (const int32_t*)graph->requests[i]->attention.decodeMeta.cudaData + 1;
             Data projectedView, injectionView;
             Qwen4BatchView(projectedView, projectedHidden, starts[i], sequence);
@@ -2949,6 +3002,10 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
                 FastllmCudaQwen4LastValidRow(injectionView, validRows, injectionParts[i]) &&
                 FastllmCudaQwen4LastValidRow(unprojected, validRows, attentionParts[i]),
                 "Qwen batch draft last-row gather failed");
+        } else if (graph) {
+            Qwen4BatchView(projectedParts[i], projectedHidden, starts[i], 1);
+            Qwen4BatchView(injectionParts[i], attentionInjection, starts[i], 1);
+            Qwen4BatchView(attentionParts[i], unprojected, 0, 1);
         } else
 #endif
         {
@@ -2961,14 +3018,37 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         injectionPointers.push_back(&injectionParts[i]);
     }
     Data projected, attention, injection;
-    Qwen4BatchPack(projectedPointers, projected);
     Data unprojected;
-    Qwen4BatchPack(attentionPointers, unprojected);
+    if (requests.size() == 1) {
+        projected.FakeFrom(projectedParts[0], 0); projected.Resize(projectedParts[0].dims);
+        unprojected.FakeFrom(attentionParts[0], 0); unprojected.Resize(attentionParts[0].dims);
+        injection.FakeFrom(injectionParts[0], 0); injection.Resize(injectionParts[0].dims);
+    } else {
+        Qwen4BatchPack(projectedPointers, projected);
+        Qwen4BatchPack(attentionPointers, unprojected);
+        Qwen4BatchPack(injectionPointers, injection);
+    }
     Linear(unprojected, weight[prefix + "self_attn.o_proj.weight"], Data(), attention);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    const bool canDeferDraftAr = flatDraft && graph && threadTpRank >= 0 && threadTpOwner &&
+        threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
+        requests.size() >= 1 && requests.size() <= 8 && !Qwen4TensorDumpDirectory();
+    allowDeferPrefillAllReduce = canDeferDraftAr;
+    deferredPrefillAllReduceData = nullptr;
+#endif
     ThreadTpAllReduce(attention);
-    Qwen4BatchPack(injectionPointers, injection);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    allowDeferPrefillAllReduce = false;
+#endif
     HyperRead(projected,prefix+"mlp_hyper_connection.",mlpInput,&mlpInjection,
         &attention,&injection,&afterAttention);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (deferredPrefillAllReduceData != nullptr) {
+        Data *pendingAr = deferredPrefillAllReduceData;
+        deferredPrefillAllReduceData = nullptr;
+        ThreadTpAllReduce(*pendingAr);
+    }
+#endif
 #ifdef USE_CUDA
     if (graph && !flatDraft) graph->Route(*this, draftMoePlan, graph->layers[block_cnt]);
 #endif
@@ -2980,6 +3060,13 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     Data sampleHidden, halfHeadInput, headLogits;
     HyperRead(afterAttention,"mtp.hyper_connection_mixer.",sampleHidden,nullptr,
         &mlpOutput,&mlpInjection,&multiHidden);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (deferredPrefillAllReduceData != nullptr) {
+        Data *pendingAr = deferredPrefillAllReduceData;
+        deferredPrefillAllReduceData = nullptr;
+        ThreadTpAllReduce(*pendingAr);
+    }
+#endif
     if (!useDraftLmHead && sampleHidden.dataType == FLOAT32 &&
         (weight["lm_head.weight"].dataType == FLOAT16 ||
          weight["lm_head.weight"].dataType == FP8_E4M3_BLOCK_128)) {
@@ -3044,8 +3131,18 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (flatDraft) {
         graph->Dense(0, [&] {
             prefixBody();
+#if !defined(USE_ROCM)
+            const bool canDeferDraftMoeAr = threadTpRank >= 0 && threadTpOwner &&
+                threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
+                requests.size() >= 1 && requests.size() <= 8 && !Qwen4TensorDumpDirectory();
+            allowDeferPrefillAllReduce = canDeferDraftMoeAr;
+            deferredPrefillAllReduceData = nullptr;
+#endif
             RunMoE(draftMoePlan, mlpInput, mlpOutput, true, nullptr, nullptr, {},
                 &requests.front()->state->batchState->experts[block_cnt]);
+#if !defined(USE_ROCM)
+            allowDeferPrefillAllReduce = false;
+#endif
             tail();
         });
         graph->Seal("draft", rows, /*resident=*/true);

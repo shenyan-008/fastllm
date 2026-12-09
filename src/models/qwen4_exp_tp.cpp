@@ -796,16 +796,18 @@ namespace fastllm {
                     dflashDraftDev = int(parsed);
                 }
             }
-            tp2DraftHead = (dflashDraftDev == devices[0] && devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
+            tp2DraftHead = (dflashDraftDev == devices[0] && (devices.size() == 2 || devices.size() == 4) &&
+                            FastllmInitTPDraftHead(devices));
             tp.ranks[0]->dflash->BindForTpRank0(*this, dflashDraftDev, tp2DraftHead);
             FastllmCudaSetDevice(devices[0]);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (draft cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        dflashDraftDev, tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (draft cuda:%d, lookahead=%d, tp_head=%d).\n",
+                        dflashDraftDev, tp.dflashLookahead, tp2DraftHead ? int(devices.size()) : 0);
             std::fflush(stdout);
         }
         const bool enableFp8Dense = (count == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4());
         size_t fp8DenseOrigBytesRank0 = 0, fp8DenseNewBytesRank0 = 0;
         int fp8DenseCountRank0 = 0;
+        bool boundTpDraftHeads = false;
         std::map<int, int> compactLayerCounts;
         // WeightMap uses an unordered_map. Sorting is essential for the per-layer
         // consolidation below to bound the number of live source allocations.
@@ -918,6 +920,24 @@ namespace fastllm {
                 // needs this replicated weight's parent CPU payload anymore.
                 source.FreeSpace();
             }
+            if (name == "lm_head.weight" && tp.hasDFlash && tp.ranks[0]->dflash && tp2DraftHead && !boundTpDraftHeads) {
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
+                boundTpDraftHeads = tp.ranks[0]->dflash->HasTp2DraftHeads();
+                AssertInFastLLM(boundTpDraftHeads, "Qwen4 TP DFlash2 sharded draft head binding failed.");
+            }
+            if (name == "lm_head.weight" && !tp.hasDFlash && HasMtpWeights() &&
+                Qwen4MtpDraftsPerStep() > 0) {
+                for (int r = 0; r < count; ++r) {
+                    FastllmCudaSetDevice(devices[r]);
+                    tp.ranks[r]->PrepareMtpDraftLmHeadWeight();
+                }
+                FastllmCudaSetDevice(devices.front());
+            }
             if (enableFp8Dense && Qwen4ShouldQuantizeDenseWeightFp8(name)) {
                 for (int r = 0; r < count; ++r) {
                     auto it = tp.ranks[r]->weight.weight.find(name);
@@ -968,9 +988,15 @@ namespace fastllm {
         }
         if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], dflashDraftDev);
-            if (tp2DraftHead) {
-                tp.ranks[0]->dflash->BindTp2DraftHeads(
-                    devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
+            if (tp2DraftHead && !boundTpDraftHeads) {
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
+                AssertInFastLLM(tp.ranks[0]->dflash->HasTp2DraftHeads(),
+                                "Qwen4 TP DFlash2 sharded draft head binding failed.");
             }
         }
         for (auto &rank : tp.ranks)
@@ -1017,7 +1043,7 @@ namespace fastllm {
         if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
             threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
             data.dataType == DataType::FLOAT16 && data.Count(0) >= 2048 &&
-            data.Count(0) <= 8192 && (data.Count(0) % 2048) == 0 &&
+            data.Count(0) <= 16384 && (data.Count(0) % 2048) == 0 &&
             !Qwen4TensorDumpDirectory() && FastllmCudaCustomPush16BReady4(device)) {
             deferredPrefillAllReduceData = &data;
             return;
@@ -1531,8 +1557,8 @@ namespace fastllm {
                 }
             }
         }
-        const bool allowMmMtp = Qwen4MmMtpEnabled() && !tp.hasDFlash &&
-            Qwen4MtpDraftsPerStep() > 0 && !kvMemConfig.enabled && !GetKVCacheInCPU();
+        const bool allowMmMtp = Qwen4MmMtpEnabled() &&
+            (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !kvMemConfig.enabled && !GetKVCacheInCPU();
         if ((precomputedEmbedding || hasVisualPatch) && !allowMmMtp)
             entry->mtpDisabled = true;
         auto &caches = entry->ranks;
@@ -1671,7 +1697,7 @@ namespace fastllm {
                                              lastTokens, r == 0 ? logits : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
                                               lastTokens, r == 0 ? logits : nullptr, nullptr,
-                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding || hasVisualPatch,
+                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding || hasVisualPatch || inputIds.dims[1] > 1,
                                               !hasMultimodalInput, false, hostInputTokens.empty() ? nullptr : &hostInputTokens,
                                               false, precomputedEmbedding ? &embedding : nullptr);
                 g_qwen4MmPrecomputedEmbed = nullptr;

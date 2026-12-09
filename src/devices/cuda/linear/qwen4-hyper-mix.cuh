@@ -123,7 +123,11 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
     const auto rows = normalized.Count(0) / normalized.dims.back();
     const int arch = FastllmCudaRuntimeArch();
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
-    return (independentDecode || (halfNormalized ? (arch >= 80 ? (rows >= 2) : (rows >= 32)) : (rows <= tcMaxN))) &&
+    const bool fp8HalfSmall = (arch == 75 && halfNormalized != nullptr &&
+        down.dataType == FP8_E4M3_BLOCK_128 && up.dataType == FP8_E4M3_BLOCK_128 &&
+        rows >= 1 && rows <= 8);
+    return (independentDecode || fp8HalfSmall ||
+            (halfNormalized ? (arch >= 80 ? (rows >= 2) : (rows >= 32)) : (rows <= tcMaxN))) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
 }
 

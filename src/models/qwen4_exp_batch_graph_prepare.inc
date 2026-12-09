@@ -156,10 +156,15 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
 
-        static const bool enableDeferLinear = []() {
+        static const int deferLinearEnv = []() {
             const char *e = std::getenv("FASTLLM_QWEN4_DEFER_LINEAR");
-            return !(e && e[0] == '0');
+            if (!e || !*e) return -1;
+            return (e[0] == '0') ? 0 : 1;
         }();
+        // On TP DFlash2, rank 0 alone defers recurrent commits while peer ranks commit
+        // behind DFlash draft, causing rank-0 GDN rebuild/commit stalls on the next verify step.
+        const bool enableDeferLinear = (deferLinearEnv >= 0) ? (deferLinearEnv != 0)
+            : !(threadTpOwner && threadTpOwner->hasDFlash);
         const bool deferLinear = indirectVerify && enableDeferLinear && capture && firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
         graph.verification.usedDeferredLinearSlot = deferLinear ? state.deferredLinearSlot : 0;
