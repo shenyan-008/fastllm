@@ -1,6 +1,7 @@
 #include "qwen4_exp_execution.h"
 #include "utils.h"
 #include "qwen4_exp_tp.h"
+extern void FastllmCudaFireQwen4MidHalfHook();
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -306,6 +307,10 @@ namespace fastllm {
         if (fusedDecode || sequentialGdn) {
             const auto gT1 = subNow();
 #ifdef USE_CUDA
+            // Wave 2b: Fire Zero-Bubble Mid-Block HC(h)+AG(h) hook right after conv1d so AG(h) overlaps GDN seq+out_proj!
+            if (!fusedDecode && sequentialGdn && sequence >= 1024) {
+                FastllmCudaFireQwen4MidHalfHook();
+            }
             const qwen4::GdnHeads heads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
             if (fusedDecode) {
                 Data gated;

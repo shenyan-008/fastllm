@@ -2769,7 +2769,9 @@ __global__ __launch_bounds__(64, 4) void Qwen4SparsePage4PlanHashBq2(
 // M13-B: SM75 Turing 256-thread (8 warps, 2 CTAs/SM = 16 warps/SM) for SPLIT=1 (groups==8)!
 // Bq=2, G=8 -> M=16 (exact 1 WMMA tile, halves 4-query union bloat at 64K..1M!), Bn=32 (8 pages/iter ->
 // 2.67x fewer barriers & softmax/rescales vs G8Bq4 Bn=16!), accO[2] zero register spills, V prefetched before QK WMMA.
-// Static SMEM = 8448 (shQ) + 16896 (shBuf) + 4096 (shQkPart) + 1024 (shP) + 64 (shAlpha) + 288 (meta) = 30,816 B <= 32 KiB.
+// Wave 2b-1b: Zero-bank-conflict stride 40 (shQkPart/shP), double-buffered loadTileMeta (hides 872K page-table misses),
+// zero-copy (localQ, peerQ), groupOffset for 4-quarter P2P pipelining.
+// Static SMEM = 8448 (shQ) + 16896 (shBuf) + 5120 (shQkPart) + 1280 (shP) + 128 (Alpha/Max) + 576 (DB meta) = 32,448 B <= 32 KiB.
 template<bool Fp8 = false>
 __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         const half * __restrict__ query, const half * __restrict__ key,
@@ -2782,7 +2784,10 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         uint64_t keyStride, uint64_t valueStride,
         float scale, Qwen4CacheAddress address,
         const half * __restrict__ gate = nullptr,
-        float2 * __restrict__ lseOut = nullptr) {
+        float2 * __restrict__ lseOut = nullptr,
+        const half * __restrict__ peerQuery = nullptr,
+        int localHalf = 0,
+        int groupOffset = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     using namespace nvcuda;
     __shared__ __align__(32) half shQ[16][264];            //  8,448 B
@@ -2790,16 +2795,16 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         half kv[32][264];                                  // 16,896 B
         float outStage[16][128];                           //  8,192 B
     } shBuf;
-    __shared__ __align__(32) half shQkPart[4][16][32];     //  4,096 B
-    __shared__ __align__(32) half shP[16][32];             //  1,024 B
+    __shared__ __align__(32) half shQkPart[4][16][40];     //  5,120 B (stride 40: 0 bank conflicts!)
+    __shared__ __align__(32) half shP[16][40];             //  1,280 B (stride 40: 0 bank conflicts!)
     __shared__ float shAlpha[16];                          //     64 B
     __shared__ float shRowMax[16];                         //     64 B
-    __shared__ uint64_t shPageBaseK[8];                    //     64 B
-    __shared__ uint64_t shPageBaseV[8];                    //     64 B
-    __shared__ int32_t shTok[32];                          //    128 B
-    __shared__ uint8_t shTokMask[32];                      //     32 B
+    __shared__ uint64_t shPageBaseK[2][8];                 //    128 B (double-buffered)
+    __shared__ uint64_t shPageBaseV[2][8];                 //    128 B (double-buffered)
+    __shared__ int32_t shTok[2][32];                       //    256 B (double-buffered)
+    __shared__ uint8_t shTokMask[2][32];                   //     64 B (double-buffered)
 
-    const int g = blockIdx.x;
+    const int g = groupOffset + blockIdx.x;
     const int subGroups = max(1, queryHeads / (8 * max(1, address.heads)));
     const int kvHead = blockIdx.y / subGroups;
     const int firstHead = blockIdx.y * 8;
@@ -2830,16 +2835,16 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         else return __ldg(reinterpret_cast<const uint4 *>(ptr + off));
     };
     auto unpackKV = [&](RawKV r) -> uint4 {
-        if constexpr (Fp8) return make_uint4(Qwen4Fp8Pair(r.x), Qwen4Fp8Pair(r.x >> 16), Qwen4Fp8Pair(r.y), Qwen4Fp8Pair(r.y >> 16));
+        if constexpr (Fp8) return make_uint4(Qwen4Fp8Pair(r.x), Qwen4Fp8PairHi(r.x), Qwen4Fp8Pair(r.y), Qwen4Fp8PairHi(r.y));
         else return r;
     };
-    auto offKFor = [&](int r) -> uint64_t {
-        return page4Contig ? (shPageBaseK[r >> 2] + uint64_t(r & 3) * tokStep)
-                           : address.Offset(false, kvHead, shTok[r], keyStride);
+    auto offKFor = [&](int m, int r) -> uint64_t {
+        return page4Contig ? (shPageBaseK[m][r >> 2] + uint64_t(r & 3) * tokStep)
+                           : address.Offset(false, kvHead, shTok[m][r], keyStride);
     };
-    auto offVFor = [&](int r) -> uint64_t {
-        return page4Contig ? (shPageBaseV[r >> 2] + uint64_t(r & 3) * tokStep)
-                           : address.Offset(true, kvHead, shTok[r], valueStride);
+    auto offVFor = [&](int m, int r) -> uint64_t {
+        return page4Contig ? (shPageBaseV[m][r >> 2] + uint64_t(r & 3) * tokStep)
+                           : address.Offset(true, kvHead, shTok[m][r], valueStride);
     };
 
     const half2 hScale = __float2half2_rn(scale);
@@ -2850,10 +2855,12 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         const int c = (i & 31) << 3;      // 0, 8, ..., 248
         const int q = r >> 3;             // 0..1
         const int h = r & 7;              // 0..7
+        const half *qSrc = peerQuery ? (((h >> 2) == localHalf) ? query : peerQuery) : query;
+        const int qHeadIdx = peerQuery ? (h & 3) : (firstHead + h);
         union { uint4 u4; half2 h2[4]; } qv;
         qv.u4 = (q < activeQ)
                 ? *reinterpret_cast<const uint4 *>(
-                      query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c)
+                      qSrc + (uint64_t(qHeadIdx) * sequence + (qStart + q)) * 256 + c)
                 : make_uint4(0, 0, 0, 0);
         qv.h2[0] = __hmul2(qv.h2[0], hScale);
         qv.h2[1] = __hmul2(qv.h2[1], hScale);
@@ -2862,22 +2869,22 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
         *reinterpret_cast<uint4 *>(&shQ[r][c]) = qv.u4;
     }
 
-    auto loadTileMeta = [&](int pBase) {
+    auto loadTileMeta = [&](int pBase, int mSlot) {
         if (page4Contig) {
             if (tid < 8) {
                 const int pIdx = pBase + tid;
                 if (pIdx < numActivePages) {
                     const uint32_t m4 = myMasks[pIdx];
                     const int tok0 = myPages[pIdx] * 4;
-                    shPageBaseK[tid] = address.Offset(false, kvHead, tok0, keyStride);
-                    shPageBaseV[tid] = address.Offset(true, kvHead, tok0, valueStride);
+                    shPageBaseK[mSlot][tid] = address.Offset(false, kvHead, tok0, keyStride);
+                    shPageBaseV[mSlot][tid] = address.Offset(true, kvHead, tok0, valueStride);
                     #pragma unroll
                     for (int si = 0; si < 4; ++si) {
-                        shTokMask[tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                        shTokMask[mSlot][tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
                     }
                 } else {
                     #pragma unroll
-                    for (int si = 0; si < 4; ++si) shTokMask[tid * 4 + si] = 0;
+                    for (int si = 0; si < 4; ++si) shTokMask[mSlot][tid * 4 + si] = 0;
                 }
             }
         } else {
@@ -2887,11 +2894,11 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
                 const int pIdx = pBase + pi;
                 if (pIdx < numActivePages) {
                     const uint32_t m4 = myMasks[pIdx];
-                    shTokMask[tid] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
-                    shTok[tid] = myPages[pIdx] * 4 + si;
+                    shTokMask[mSlot][tid] = static_cast<uint8_t>((m4 >> (si * 8)) & 0x03u);
+                    shTok[mSlot][tid] = myPages[pIdx] * 4 + si;
                 } else {
-                    shTokMask[tid] = 0;
-                    shTok[tid] = 0;
+                    shTokMask[mSlot][tid] = 0;
+                    shTok[mSlot][tid] = 0;
                 }
             }
         }
@@ -2910,16 +2917,17 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
     float rowMax[2] = {-1.0e38f, -1.0e38f};
     float rowSum[2] = {0.0f, 0.0f};
 
-    if (numActivePages > 0) loadTileMeta(0);
+    int curMeta = 0;
+    if (numActivePages > 0) loadTileMeta(0, 0);
     __syncthreads();
 
     uint4 kReg0 = make_uint4(0, 0, 0, 0), kReg1 = make_uint4(0, 0, 0, 0);
     uint4 kReg2 = make_uint4(0, 0, 0, 0), kReg3 = make_uint4(0, 0, 0, 0);
     if (numActivePages > 0) {
-        if (shTokMask[kvR0]) kReg0 = unpackKV(loadRawKV(key, offKFor(kvR0) + kvC));
-        if (shTokMask[kvR1]) kReg1 = unpackKV(loadRawKV(key, offKFor(kvR1) + kvC));
-        if (shTokMask[kvR2]) kReg2 = unpackKV(loadRawKV(key, offKFor(kvR2) + kvC));
-        if (shTokMask[kvR3]) kReg3 = unpackKV(loadRawKV(key, offKFor(kvR3) + kvC));
+        if (shTokMask[0][kvR0]) kReg0 = unpackKV(loadRawKV(key, offKFor(0, kvR0) + kvC));
+        if (shTokMask[0][kvR1]) kReg1 = unpackKV(loadRawKV(key, offKFor(0, kvR1) + kvC));
+        if (shTokMask[0][kvR2]) kReg2 = unpackKV(loadRawKV(key, offKFor(0, kvR2) + kvC));
+        if (shTokMask[0][kvR3]) kReg3 = unpackKV(loadRawKV(key, offKFor(0, kvR3) + kvC));
     }
 
     for (int pBase = 0; pBase < numActivePages; pBase += 8) {
@@ -2931,12 +2939,18 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
 
         // Prefetch raw V BEFORE QK WMMA so V HBM latency overlaps BOTH QK WMMA and Softmax!
         RawKV vRaw0{}, vRaw1{}, vRaw2{}, vRaw3{};
-        const uint8_t vm0 = shTokMask[kvR0], vm1 = shTokMask[kvR1], vm2 = shTokMask[kvR2], vm3 = shTokMask[kvR3];
-        if (vm0) vRaw0 = loadRawKV(value, offVFor(kvR0) + kvC);
-        if (vm1) vRaw1 = loadRawKV(value, offVFor(kvR1) + kvC);
-        if (vm2) vRaw2 = loadRawKV(value, offVFor(kvR2) + kvC);
-        if (vm3) vRaw3 = loadRawKV(value, offVFor(kvR3) + kvC);
-        const uint8_t colMask = shTokMask[lane];
+        const uint8_t vm0 = shTokMask[curMeta][kvR0], vm1 = shTokMask[curMeta][kvR1];
+        const uint8_t vm2 = shTokMask[curMeta][kvR2], vm3 = shTokMask[curMeta][kvR3];
+        if (vm0) vRaw0 = loadRawKV(value, offVFor(curMeta, kvR0) + kvC);
+        if (vm1) vRaw1 = loadRawKV(value, offVFor(curMeta, kvR1) + kvC);
+        if (vm2) vRaw2 = loadRawKV(value, offVFor(curMeta, kvR2) + kvC);
+        if (vm3) vRaw3 = loadRawKV(value, offVFor(curMeta, kvR3) + kvC);
+        const uint8_t colMask = shTokMask[curMeta][lane];
+
+        // Prefetch next tile meta into double-buffered slot BEFORE QK WMMA+Softmax (hides 872K page-table misses!)
+        const int nextPBase = pBase + 8;
+        const int nextMeta = curMeta ^ 1;
+        if (nextPBase < numActivePages) loadTileMeta(nextPBase, nextMeta);
 
         // QK WMMA: 2 along N (32 keys) x 4 along K (256 dims), full-rate 130 TFLOP/s FP16 accum!
         {
@@ -2952,7 +2966,7 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
                 wmma::load_matrix_sync(kb, &shBuf.kv[nOff][kBase + d], 264);
                 wmma::mma_sync(qc, qa, kb, qc);
             }
-            wmma::store_matrix_sync(&shQkPart[qkK][0][nOff], qc, 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(&shQkPart[qkK][0][nOff], qc, 40, wmma::mem_row_major);
         }
         __syncthreads();
 
@@ -2995,24 +3009,23 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
             shP[rB][lane] = __float2half_rn(p1);
         }
 
-        // Write unpacked V into shBuf.kv (dead since QK __syncthreads) + load next tile meta!
+        // Write unpacked V into shBuf.kv (dead since QK __syncthreads); nextMeta is already loaded!
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vm0 ? unpackKV(vRaw0) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vm1 ? unpackKV(vRaw1) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR2][kvC]) = vm2 ? unpackKV(vRaw2) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR3][kvC]) = vm3 ? unpackKV(vRaw3) : make_uint4(0, 0, 0, 0);
-        const int nextPBase = pBase + 8;
-        if (nextPBase < numActivePages) loadTileMeta(nextPBase);
         __syncthreads();
 
-        // Prefetch next K BEFORE PV WMMA!
+        // Prefetch next K BEFORE PV WMMA using nextMeta!
         RawKV kRaw0{}, kRaw1{}, kRaw2{}, kRaw3{};
         uint8_t km0 = 0, km1 = 0, km2 = 0, km3 = 0;
         if (nextPBase < numActivePages) {
-            km0 = shTokMask[kvR0]; km1 = shTokMask[kvR1]; km2 = shTokMask[kvR2]; km3 = shTokMask[kvR3];
-            if (km0) kRaw0 = loadRawKV(key, offKFor(kvR0) + kvC);
-            if (km1) kRaw1 = loadRawKV(key, offKFor(kvR1) + kvC);
-            if (km2) kRaw2 = loadRawKV(key, offKFor(kvR2) + kvC);
-            if (km3) kRaw3 = loadRawKV(key, offKFor(kvR3) + kvC);
+            km0 = shTokMask[nextMeta][kvR0]; km1 = shTokMask[nextMeta][kvR1];
+            km2 = shTokMask[nextMeta][kvR2]; km3 = shTokMask[nextMeta][kvR3];
+            if (km0) kRaw0 = loadRawKV(key, offKFor(nextMeta, kvR0) + kvC);
+            if (km1) kRaw1 = loadRawKV(key, offKFor(nextMeta, kvR1) + kvC);
+            if (km2) kRaw2 = loadRawKV(key, offKFor(nextMeta, kvR2) + kvC);
+            if (km3) kRaw3 = loadRawKV(key, offKFor(nextMeta, kvR3) + kvC);
         }
 
         // PV WMMA: 8 warps split D=256 into 8x32 (only 2 tiles/warp -> accO[2], 0 spills!)
@@ -3022,8 +3035,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pa0, pa1;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
             wmma::fragment<wmma::accumulator, 16, 16, 16, half> pv;
-            wmma::load_matrix_sync(pa0, &shP[0][0], 32);
-            wmma::load_matrix_sync(pa1, &shP[0][16], 32);
+            wmma::load_matrix_sync(pa0, &shP[0][0], 40);
+            wmma::load_matrix_sync(pa1, &shP[0][16], 40);
             const int dBase = warp * 32;
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -3048,6 +3061,7 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm75G8Bq2Bn32(
             kReg2 = km2 ? unpackKV(kRaw2) : make_uint4(0, 0, 0, 0);
             kReg3 = km3 ? unpackKV(kRaw3) : make_uint4(0, 0, 0, 0);
         }
+        curMeta = nextMeta;
         __syncthreads();
     }
 
@@ -3470,40 +3484,46 @@ __global__ __launch_bounds__(512, 1) void Qwen4SparseFlashPage4Sm75G8Bq4Bn32(
 // peerO: [4, seq, 256] FP16, peerLse: [4, seq] float2{max_log2, sum}.
 // If gate != nullptr: output is token-major [1, seq, 4*256] FP16 (gated).
 // If gate == nullptr: output is head-major  [4, seq, 256]   FP16 (ungated).
+// Wave 2b-1b: Warp-uniform LSE merge (1 warp per (h, row), 0 int div/mod, 32x fewer exp2/rcp!) + row slice support.
 __global__ void Qwen4PairSplitKvMergeGateKernel(
         const half * __restrict__ localO, const float2 * __restrict__ localLse,
         const half * __restrict__ peerO, const float2 * __restrict__ peerLse,
         const half * __restrict__ gate, half * __restrict__ output,
-        int sequence, int localHalf) {
-    const int totalVecs = 4 * sequence * 32; // 4 heads * seq * (256/8) uint4s
-    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < totalVecs; idx += gridDim.x * blockDim.x) {
-        const int c8 = idx & 31;
-        const int rowHead = idx >> 5;
-        const int row = rowHead % sequence;
-        const int h = rowHead / sequence; // 0..3
+        int sequence, int localHalf, int rowStart = 0, int sliceRows = -1) {
+    const int nRows = (sliceRows > 0) ? sliceRows : sequence;
+    const int totalWarps = nRows * 4;
+    const int lane = threadIdx.x & 31;
+    const int warpsPerBlock = blockDim.x >> 5;
+    for (int w = blockIdx.x * warpsPerBlock + (threadIdx.x >> 5); w < totalWarps; w += gridDim.x * warpsPerBlock) {
+        const int h = w & 3;
+        const int row = rowStart + (w >> 2);
         const int localH = localHalf * 4 + h;
-        const float2 lA = localLse[uint64_t(localH) * sequence + row];
-        const float2 lB = peerLse[uint64_t(h) * sequence + row];
-        const bool hasA = (lA.y > 0.0f && lA.x > -1.0e30f);
-        const bool hasB = (lB.y > 0.0f && lB.x > -1.0e30f);
         float wA = 0.0f, wB = 0.0f;
-        if (hasA && hasB) {
-            const float mx = fmaxf(lA.x, lB.x);
-            const float eA = lA.y * qwen4FastExp2(lA.x - mx);
-            const float eB = lB.y * qwen4FastExp2(lB.x - mx);
-            const float inv = __frcp_rn(eA + eB);
-            wA = eA * inv;
-            wB = eB * inv;
-        } else if (hasA) {
-            wA = 1.0f;
-        } else if (hasB) {
-            wB = 1.0f;
+        if (lane == 0) {
+            const float2 lA = __ldg(localLse + uint64_t(localH) * sequence + row);
+            const float2 lB = __ldg(peerLse + uint64_t(h) * sequence + row);
+            const bool hasA = (lA.y > 0.0f && lA.x > -1.0e30f);
+            const bool hasB = (lB.y > 0.0f && lB.x > -1.0e30f);
+            if (hasA && hasB) {
+                const float mx = fmaxf(lA.x, lB.x);
+                const float eA = lA.y * qwen4FastExp2(lA.x - mx);
+                const float eB = lB.y * qwen4FastExp2(lB.x - mx);
+                const float inv = __frcp_rn(eA + eB);
+                wA = eA * inv;
+                wB = eB * inv;
+            } else if (hasA) {
+                wA = 1.0f;
+            } else if (hasB) {
+                wB = 1.0f;
+            }
         }
+        wA = __shfl_sync(0xffffffffu, wA, 0);
+        wB = __shfl_sync(0xffffffffu, wB, 0);
         union { uint4 u4; half2 h2[4]; } vA, vB, vOut;
-        vA.u4 = __ldg(reinterpret_cast<const uint4 *>(localO + (uint64_t(localH) * sequence + row) * 256) + c8);
-        vB.u4 = __ldg(reinterpret_cast<const uint4 *>(peerO + (uint64_t(h) * sequence + row) * 256) + c8);
+        vA.u4 = __ldg(reinterpret_cast<const uint4 *>(localO + (uint64_t(localH) * sequence + row) * 256) + lane);
+        vB.u4 = __ldg(reinterpret_cast<const uint4 *>(peerO + (uint64_t(h) * sequence + row) * 256) + lane);
         if (gate) {
-            const uint64_t tokOff = (uint64_t(row) * 4 + h) * 32 + c8;
+            const uint64_t tokOff = (uint64_t(row) * 4 + h) * 32 + lane;
             union { uint4 u4; half2 h2[4]; } vG;
             vG.u4 = __ldg(reinterpret_cast<const uint4 *>(gate) + tokOff);
 #pragma unroll
@@ -3523,7 +3543,7 @@ __global__ void Qwen4PairSplitKvMergeGateKernel(
                 const float2 b = __half22float2(vB.h2[k]);
                 vOut.h2[k] = __floats2half2_rn(fmaf(a.x, wA, b.x * wB), fmaf(a.y, wA, b.y * wB));
             }
-            reinterpret_cast<uint4 *>(output + (uint64_t(h) * sequence + row) * 256)[c8] = vOut.u4;
+            reinterpret_cast<uint4 *>(output + (uint64_t(h) * sequence + row) * 256)[lane] = vOut.u4;
         }
     }
 }

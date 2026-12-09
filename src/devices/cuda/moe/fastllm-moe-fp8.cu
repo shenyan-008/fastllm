@@ -7707,6 +7707,8 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
 }
 }
 
+extern void FastllmCudaFireQwen4MidHalfHook();
+
 namespace {
 __device__ __forceinline__ uint32_t Sm75Fp8x2ToF16x2_4Insn(uint32_t packed, uint32_t prmtSel) {
     uint32_t x, m, out;
@@ -10255,6 +10257,10 @@ static bool RunSm75TensorCoreMoeImpl(const fastllm::Data &input, fastllm::Data &
                     scratch->numBlocksDual + 1, scratch->workCounters + 1, hidden, topk, hidden / 128);
             }
             if (doMoeProf) cudaEventRecord(ev2, stream);
+            // Wave 2b: Fire Zero-Bubble Mid-Block HC(h)+AG(h) hook right between GateUp and Down so AG(h) overlaps Down!
+            if (batch >= 1024) {
+                FastllmCudaFireQwen4MidHalfHook();
+            }
 
             // BuildTilesDual wrote [0]=n64, [1]=n32 -> map to [0]=0 (n128), [1]=n64, [2]=n32 for unified Down!
             if (!useBm128GateUp) {

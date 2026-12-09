@@ -1,4 +1,29 @@
 #include "qwen_dflash_runtime.h"
+namespace {
+thread_local void (*g_qwen4MidHalfHookFn)(void *) = nullptr;
+thread_local void *g_qwen4MidHalfHookCtx = nullptr;
+struct Qwen4MidHalfHookGuard {
+    void (*prevFn)(void *);
+    void *prevCtx;
+    Qwen4MidHalfHookGuard(void (*fn)(void *), void *ctx)
+        : prevFn(g_qwen4MidHalfHookFn), prevCtx(g_qwen4MidHalfHookCtx) {
+        g_qwen4MidHalfHookFn = fn;
+        g_qwen4MidHalfHookCtx = ctx;
+    }
+    ~Qwen4MidHalfHookGuard() {
+        g_qwen4MidHalfHookFn = prevFn;
+        g_qwen4MidHalfHookCtx = prevCtx;
+    }
+};
+}
+void FastllmCudaFireQwen4MidHalfHook() {
+    if (auto fn = g_qwen4MidHalfHookFn) {
+        void *ctx = g_qwen4MidHalfHookCtx;
+        g_qwen4MidHalfHookFn = nullptr;
+        g_qwen4MidHalfHookCtx = nullptr;
+        fn(ctx);
+    }
+}
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaQwen4Tp4P2PArBeginOverlap(int rank, const int *devices4);
 bool FastllmCudaQwen4Tp4P2PAllReduceTileAux(int rank, const int *devices4, void *data, int count, int dataType,
@@ -11684,7 +11709,8 @@ namespace fastllm {
             // must not zero the whole aggregate before each Data constructor.
             LayerWorkspace() {}
         };
-        std::optional<LayerWorkspace> layerData;
+        std::unique_ptr<LayerWorkspace> layerData;
+        std::unique_ptr<LayerWorkspace> nextLayerData;
         Qwen4MtpGdnModeGuard mtpGdnMode;
         Qwen38ForwardScope qwenDispatch;
         std::optional<HybridExecutionScope> hybridStep;
@@ -11698,6 +11724,12 @@ namespace fastllm {
         int spHcPendingAgSlot = -1;
         int spHcPreStartedRs0Slot = -1;
         bool spHcKeptShardedTargetHidden = false;
+        bool spHcMidHcDoneHalf0 = false;
+        int spHcPreStartedRs1Slot = -1;
+        bool spHcMidHoldAttnTemps = false;
+        Data spHcMidDownDeq, spHcMidUpDeq, spHcMidInjDeq;
+        Data *spHcMidDownPtr = nullptr, *spHcMidUpPtr = nullptr, *spHcMidInjPtr = nullptr;
+        std::string spHcMidCachedPrefix;
 #endif
         ForwardWorkspace(Qwen4ExpModel &model, ExecutionMode graphMode,
             int batch,
@@ -12195,6 +12227,133 @@ namespace fastllm {
 #endif
         }
 
+        bool CanMidHcPipe() const {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            static const bool enabled = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_MID_HC_PIPE");
+                return !(e && e[0] == '0');
+            }();
+            static const bool useInt8Ag = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_AG_FP16");
+                return !(e && e[0] == '1');
+            }();
+            return enabled && useInt8Ag && spHcActive && spHcTwoHalf &&
+                   !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr &&
+                   model.threadTpRank >= 0 && model.threadTpOwner != nullptr &&
+                   model.threadTpOwner->devices.size() == 4 &&
+                   hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
+                   hiddenStates->dataType == DataType::BFLOAT16 &&
+                   hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
+                   hiddenStates->dims[1] == spHcRows &&
+                   model.hcCount == 4 && (hiddenStates->dims[2] % 16) == 0 &&
+                   (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
+                   !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed &&
+                   (spHcRows % 2) == 0 && (spHcTotalRows % 2) == 0 && spHcTotalRows >= 2048 &&
+                   ((size_t(spHcRows / 2) * (hiddenStates->dims[2] / model.hcCount)) & 127u) == 0u;
+#else
+            return false;
+#endif
+        }
+
+        void RunSpHcSingleHalf(int h, const Data &block, const Data &prevInjection,
+                               const std::string &prefix, Data &mixedOut,
+                               Data &injectionOut, int waitRsSlot) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            const int rows = spHcTotalRows;
+            const int fullWidth = hiddenStates->dims[2];
+            const int width = fullWidth / model.hcCount;
+            const int halfTotal = rows / 2;
+            const int halfSpRows = spHcRows / 2;
+            const int device = hiddenStates->dataDeviceIds.front();
+            const int rank = model.threadTpRank;
+            const int *devs = model.threadTpOwner->devices.data();
+            auto barrierFn = [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); };
+            void *barrierCtx = model.threadTpOwner;
+            Data &normWeight = model.weight[prefix + "hc_norm.weight"];
+
+            auto prepFull = [&](Data &d, DataType dt, const std::vector<int> &dims) {
+                if (d.dataDevice != DataDevice::CUDA || d.dataType != dt || d.dims != dims ||
+                    !d.cudaData || d.dataDeviceIds != std::vector<int>{device} ||
+                    d.expansionBytes < size_t(dims[0]) * dims[1] * dims[2] * (dt == DataType::FLOAT32 ? 4 : 2)) {
+                    d.FreeSpace();
+                    d.dataType = dt;
+                    d.UpdateUnitSize();
+                    d.Resize(dims);
+                    d.ToDevice(DataDevice::CUDA, {device}, false);
+                    d.Allocate(false);
+                }
+            };
+            prepFull(mixedOut, DataType::FLOAT16, {1, rows, width});
+            prepFull(injectionOut, DataType::FLOAT32, {1, spHcRows, model.hcCount});
+
+            if (spHcMidCachedPrefix != prefix) {
+                spHcMidDownDeq.FreeSpace();
+                spHcMidUpDeq.FreeSpace();
+                spHcMidInjDeq.FreeSpace();
+                spHcMidDownPtr = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], spHcMidDownDeq, device);
+                spHcMidUpPtr = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], spHcMidUpDeq, device);
+                spHcMidInjPtr = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], spHcMidInjDeq, device);
+                AssertInFastLLM(spHcMidDownPtr && spHcMidUpPtr && spHcMidInjPtr, "Qwen4 Mid-HC weight prep failed.");
+                spHcMidCachedPrefix = prefix;
+            }
+            if (waitRsSlot >= 0) {
+                FastllmCudaQwen4Tp4P2PArWaitTile(rank, waitRsSlot);
+            }
+            auto makeRowView = [&](Data &v, const Data &src, int firstRow, int cnt, int cols) {
+                const size_t elemBytes = (src.dataType == DataType::FLOAT32) ? 4 : 2;
+                v.isFake = false;
+                v.cudaDataBorrowed = true;
+                v.multiDeviceData = false;
+                v.dataDevice = DataDevice::CUDA;
+                v.dataDeviceIds = {device};
+                v.dataType = src.dataType;
+                v.UpdateUnitSize();
+                v.dims = {1, cnt, cols};
+                v.strides = {size_t(cnt) * cols, size_t(cols), 1};
+                v.expansionDims = v.dims;
+                v.expansionSize = size_t(cnt) * cols;
+                v.expansionBytes = v.expansionSize * elemBytes;
+                v.cudaData = static_cast<uint8_t *>(src.cudaData) + size_t(firstRow) * cols * elemBytes;
+            };
+            const bool fullPrevInj = (prevInjection.Count(0) == size_t(rows) * model.hcCount);
+            const int localOff = h * halfSpRows;
+            const int globalOff = h * halfTotal + rank * halfSpRows;
+            Data inV, blkV, prevInjV, dstV, mixV, injV, tileScales, tileProj;
+            makeRowView(inV, *hiddenStates, localOff, halfSpRows, fullWidth);
+            makeRowView(blkV, block, globalOff, halfSpRows, width);
+            makeRowView(prevInjV, prevInjection, fullPrevInj ? globalOff : localOff, halfSpRows, model.hcCount);
+            makeRowView(dstV, *hiddenStates, localOff, halfSpRows, fullWidth);
+            makeRowView(mixV, mixedOut, globalOff, halfSpRows, width);
+            makeRowView(injV, injectionOut, localOff, halfSpRows, model.hcCount);
+            bool fusedInj = false;
+            if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
+                                        model.rms_norm_eps, dstV, tileScales, tileProj,
+                                        spHcMidInjPtr, &injV, &fusedInj) ||
+                !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
+                                            *spHcMidDownPtr, *spHcMidInjPtr, *spHcMidUpPtr, model.hcCount,
+                                            mixV, injV, DataType::FLOAT16, fusedInj)) {
+                ErrorInFastLLM("Qwen4 Mid-HC single-half tile failed.");
+            }
+            uint8_t *mixHalf = static_cast<uint8_t *>(mixedOut.cudaData) +
+                size_t(h) * halfTotal * width * sizeof(uint16_t);
+            AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherBegin(
+                rank, devs, mixHalf, halfSpRows, 0, halfSpRows, width, h,
+                true, true, barrierFn, barrierCtx), "Qwen4 Mid-HC AG begin failed.");
+            AssertInFastLLM(FastllmCudaQwen4Tp4P2PSpAllGatherEnqueue(
+                rank, devs, mixHalf, halfSpRows, 0, halfSpRows, width, h, true),
+                "Qwen4 Mid-HC AG enqueue failed.");
+            if (h == 1) {
+                spHcMidCachedPrefix.clear();
+                spHcMidDownDeq.FreeSpace();
+                spHcMidUpDeq.FreeSpace();
+                spHcMidInjDeq.FreeSpace();
+                spHcMidDownPtr = spHcMidUpPtr = spHcMidInjPtr = nullptr;
+            }
+#else
+            (void)h; (void)block; (void)prevInjection; (void)prefix; (void)mixedOut; (void)injectionOut; (void)waitRsSlot;
+#endif
+        }
+
         ~ForwardWorkspace() {
 #ifdef USE_CUDA
             FastllmCudaSetLinearExactBatchThreshold(previousLinearExactBatchThreshold);
@@ -12240,7 +12399,9 @@ namespace fastllm {
                               !qwen4MtpDecodeEquivalentTarget &&
                               work->inputIds.dims.size() >= 2 && work->inputIds.dims[1] >= 1024;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (work->spHcActive && work->spHcTwoHalf && work->spHcPendingAgSlot >= 0 &&
+        const bool midFromGdn = work->spHcMidHcDoneHalf0 && work->spHcPreStartedRs1Slot >= 0;
+        const bool stdTwoHalf = !midFromGdn && work->spHcPendingAgSlot >= 0;
+        if (work->spHcActive && work->spHcTwoHalf && (midFromGdn || stdTwoHalf) &&
             work->model.threadTpRank >= 0 && work->model.threadTpOwner != nullptr &&
             work->layerData->mlpInput.dataDevice == DataDevice::CUDA &&
             work->layerData->mlpInput.dataType == DataType::FLOAT16 &&
@@ -12288,22 +12449,91 @@ namespace fastllm {
             makeHalfView(in1, work->layerData->mlpInput, halfTotal);
             makeHalfView(out1, mlpOut, halfTotal);
 
-            // Stage 1: MoE(Half 0) overlaps AG(Half 1) from Attn-HC!
+            // Stage 1: MoE(Half 0)
             work->model.allowDeferPrefillAllReduce = true;
-            work->model.RunMoE(layer, in0, out0, true, work->prefill);
-            work->model.deferredPrefillAllReduceData = nullptr;
+            if (midFromGdn) {
+                const std::string mlpHyperPrefix = work->model.languagePrefix + "layers." +
+                    std::to_string(layer) + ".mlp_hyper_connection.";
+                bool mlpH1Done = false;
+                auto runMlpHcH1 = [&]() {
+                    if (mlpH1Done) return;
+                    mlpH1Done = true;
+                    work->RunSpHcSingleHalf(1, work->layerData->attentionOutput, work->layerData->attentionInjection,
+                                            mlpHyperPrefix, work->layerData->mlpInput, work->mlpBlock->injection,
+                                            work->spHcPreStartedRs1Slot);
+                    work->spHcPreStartedRs1Slot = -1;
+                };
+                {
+                    Qwen4MidHalfHookGuard guard([](void *p) { (*static_cast<decltype(runMlpHcH1)*>(p))(); }, &runMlpHcH1);
+                    work->model.RunMoE(layer, in0, out0, true, work->prefill);
+                }
+                if (!mlpH1Done) runMlpHcH1();
+                work->model.deferredPrefillAllReduceData = nullptr;
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, 1);
+                work->spHcMidHcDoneHalf0 = false;
+                if (work->spHcMidHoldAttnTemps) {
+                    if (Qwen4ReusePrefillWorkspace(work->inputIds.dims[1]) && !work->verificationCapture) {
+                        ReleasePrefillTemporary(work->layerData->attentionInput);
+                        ReleasePrefillTemporary(work->layerData->attentionOutput);
+                        ReleasePrefillTemporary(work->layerData->attentionInjection);
+                    }
+                    work->spHcMidHoldAttnTemps = false;
+                }
+            } else {
+                // Standard TwoHalf: MoE(Half 0) overlaps AG(Half 1) from Attn-HC!
+                work->model.RunMoE(layer, in0, out0, true, work->prefill);
+                work->model.deferredPrefillAllReduceData = nullptr;
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, work->spHcPendingAgSlot);
+                work->spHcPendingAgSlot = -1;
+            }
 
-            // Wait AG(Half 1) (already finished during MoE(Half 0)!)
-            FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, work->spHcPendingAgSlot);
-            work->spHcPendingAgSlot = -1;
-
-            // Stage 2: Launch RS(Half 0) BEFORE MoE(Half 1) so MoE(Half 1) overlaps RS(Half 0)!
+            // Stage 2: Launch RS(Half 0) BEFORE MoE(Half 1) so MoE(Half 1) overlaps RS(Half 0) (+ Attn-HC(L+1)(H0)+AG(H0)!)
+            const std::string nextAttnPrefix = work->model.languagePrefix + "layers." +
+                std::to_string(layer + 1) + ".attn_hyper_connection.";
+            const bool sameDevNext = canDefer &&
+                SelectDeviceFromMap(work->model.deviceMap, layer + 1, work->model.block_cnt) ==
+                SelectDeviceFromMap(work->model.deviceMap, layer + 2, work->model.block_cnt);
+            const bool canMidPipeNext = sameDevNext && work->CanMidHcPipe() &&
+                work->model.dataType == DataType::FLOAT16 &&
+                !work->model.IsHcPrefixSharded(nextAttnPrefix);
             if (canDefer) {
                 AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs) &&
                     FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
                         rank, devs, mlpOut.cudaData, halfSpRows, 0, halfSpRows, width, 0,
                         barrierFn, barrierCtx), "Qwen4 SP-HC MoE pre-RS H0 failed.");
-                work->spHcPreStartedRs0Slot = 0;
+                if (!canMidPipeNext) work->spHcPreStartedRs0Slot = 0;
+            }
+            if (canMidPipeNext) {
+                work->nextLayerData.reset(new ForwardWorkspace::LayerWorkspace());
+                Qwen4PrefillTemporaries({&work->nextLayerData->attentionNorm, &work->nextLayerData->attentionInput,
+                    &work->nextLayerData->attentionInjection, &work->nextLayerData->attentionOutput,
+                    &work->nextLayerData->mlpNorm, &work->nextLayerData->mlpProjection, &work->nextLayerData->mlpInput});
+                bool nextH0Done = false;
+                auto runNextAttnHcH0 = [&]() {
+                    if (nextH0Done) return;
+                    nextH0Done = true;
+                    work->RunSpHcSingleHalf(0, mlpOut, work->mlpBlock->injection,
+                                            nextAttnPrefix, work->nextLayerData->attentionInput,
+                                            work->nextLayerData->attentionInjection, 0);
+                };
+                {
+                    Qwen4MidHalfHookGuard guard([](void *p) { (*static_cast<decltype(runNextAttnHcH0)*>(p))(); }, &runNextAttnHcH0);
+                    work->model.RunMoE(layer, in1, out1, true, work->prefill);
+                }
+                if (!nextH0Done) runNextAttnHcH0();
+                FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, 0);
+                uint8_t *mlpOutH1 = static_cast<uint8_t *>(mlpOut.cudaData) +
+                    size_t(halfTotal) * width * sizeof(uint16_t);
+                AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs) &&
+                    FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                        rank, devs, mlpOutH1, halfSpRows, 0, halfSpRows, width, 1,
+                        barrierFn, barrierCtx), "Qwen4 Mid-HC MoE pre-RS H1 failed.");
+                work->spHcMidHcDoneHalf0 = true;
+                work->spHcPreStartedRs1Slot = 1;
+                work->spHcPreStartedRs0Slot = -1;
+                work->model.allowDeferPrefillAllReduce = false;
+                work->model.deferredPrefillAllReduceData = nullptr;
+                return;
             }
             work->model.RunMoE(layer, in1, out1, true, work->prefill);
             work->model.allowDeferPrefillAllReduce = false;
@@ -12767,10 +12997,14 @@ namespace fastllm {
 
     }
     int Qwen4ExpModel::BeginForwardLayer(ForwardWorkspace &f, int &layer) {
-        f.layerData.emplace();
-        Qwen4PrefillTemporaries({&f.layerData->attentionNorm, &f.layerData->attentionInput,
-            &f.layerData->attentionInjection, &f.layerData->attentionOutput,
-            &f.layerData->mlpNorm, &f.layerData->mlpProjection, &f.layerData->mlpInput});
+        if (f.nextLayerData) {
+            f.layerData = std::move(f.nextLayerData);
+        } else {
+            f.layerData.reset(new ForwardWorkspace::LayerWorkspace());
+            Qwen4PrefillTemporaries({&f.layerData->attentionNorm, &f.layerData->attentionInput,
+                &f.layerData->attentionInjection, &f.layerData->attentionOutput,
+                &f.layerData->mlpNorm, &f.layerData->mlpProjection, &f.layerData->mlpInput});
+        }
         auto &inputIds = f.inputIds;
         auto &pastKeyValues = f.pastKeyValues;
         auto &targetMultiHidden = f.targetMultiHidden;
@@ -12960,6 +13194,8 @@ namespace fastllm {
         const std::string attentionHyperPrefix =
             layerPrefix + "attn_hyper_connection.";
         const DataType attnMixType = dataType == FLOAT16 ? FLOAT16 : FLOAT32;
+        bool deferredAttnHcH1 = false;
+        bool skipMlpHcInRunAttn = false;
         if (f.mlpBlock) {
             static const bool enableAttnPipe = []() {
                 const char *e = std::getenv("FASTLLM_QWEN4_SP_HC_ATTN_PIPE");
@@ -12973,6 +13209,26 @@ namespace fastllm {
             const bool deferMlpAg = enableAttnPipe && f.spHcActive && f.spHcTwoHalf &&
                 !qwen4MtpDecodeEquivalentTarget && verificationCapture == nullptr &&
                 !needDFlashCapture;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (f.spHcMidHcDoneHalf0 && f.spHcPreStartedRs1Slot >= 0) {
+                if (this->IsLinearAttentionLayer(layer) && !needDFlashCapture && f.CanMidHcPipe() &&
+                    !IsHcPrefixSharded(attentionHyperPrefix) && attnMixType == DataType::FLOAT16) {
+                    deferredAttnHcH1 = true;
+                } else {
+                    f.RunSpHcSingleHalf(1, f.mlpBlock->output, f.mlpBlock->injection,
+                                        attentionHyperPrefix, attentionInput, attentionInjection,
+                                        f.spHcPreStartedRs1Slot);
+                    f.spHcPreStartedRs1Slot = -1;
+                    f.spHcMidHcDoneHalf0 = false;
+                    deferredPrefillAllReduceData = nullptr;
+                    if (deferMlpAg) {
+                        f.spHcPendingAgSlot = 1;
+                    } else {
+                        FastllmCudaQwen4Tp4P2PSpAllGatherWait(threadTpRank, 1);
+                    }
+                }
+            } else
+#endif
             if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
                     attentionHyperPrefix, attentionInput, attentionInjection, attnMixType,
                     deferMlpAg)) {
@@ -13072,9 +13328,11 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         }
-        f.mlpBlock.emplace();
-        Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
-        if (dflash && !requestState->mtpDisabled && requestState->mtpState && requestState->mtpState->dflashSession) {
+        if (!deferredAttnHcH1) {
+            f.mlpBlock.emplace();
+            Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
+        }
+        if (!deferredAttnHcH1 && dflash && !requestState->mtpDisabled && requestState->mtpState && requestState->mtpState->dflashSession) {
             const int dflashSkip = requestState->mtpState->dflashSession->prefillSkipPrefix;
             if (dflashSkip < inputIds.dims[1]) {
                 dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput, false, dflashSkip);
@@ -13107,7 +13365,7 @@ namespace fastllm {
 #endif
         if (this->IsLinearAttentionLayer(layer)) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            if (f.spHcActive && f.spHcTwoHalf && f.spHcPendingAgSlot >= 0 &&
+            if (f.spHcActive && f.spHcTwoHalf && (deferredAttnHcH1 || f.spHcPendingAgSlot >= 0) &&
                 threadTpRank >= 0 && threadTpOwner != nullptr &&
                 attentionInput.dataDevice == DataDevice::CUDA &&
                 attentionInput.dataType == DataType::FLOAT16 &&
@@ -13149,29 +13407,88 @@ namespace fastllm {
                 makeHalf(in1, attentionInput, halfTotal);
                 makeHalf(out1, attentionOutput, halfTotal);
 
-                // Stage 1: GDN(Half 0) overlaps 100% of MLP-HC AG(Half 1)!
-                RunLinearAttention(layer, in0, pastKeyValues[layer].first,
-                                   pastKeyValues[layer].second, out0,
-                                   verificationCapture, inputIds.dims[1] > 1);
-                deferredPrefillAllReduceData = nullptr;
+                // Stage 1: GDN(Half 0)
+                if (deferredAttnHcH1) {
+                    bool h1Done = false;
+                    auto runAttnHcH1 = [&]() {
+                        if (h1Done) return;
+                        h1Done = true;
+                        f.RunSpHcSingleHalf(1, f.mlpBlock->output, f.mlpBlock->injection,
+                                            attentionHyperPrefix, attentionInput, attentionInjection,
+                                            f.spHcPreStartedRs1Slot);
+                        f.spHcPreStartedRs1Slot = -1;
+                    };
+                    {
+                        Qwen4MidHalfHookGuard guard([](void *p) { (*static_cast<decltype(runAttnHcH1)*>(p))(); }, &runAttnHcH1);
+                        RunLinearAttention(layer, in0, pastKeyValues[layer].first,
+                                           pastKeyValues[layer].second, out0,
+                                           verificationCapture, inputIds.dims[1] > 1);
+                    }
+                    if (!h1Done) runAttnHcH1();
+                    deferredPrefillAllReduceData = nullptr;
+                    FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, 1);
+                    f.spHcMidHcDoneHalf0 = false;
+                    // Previous layer's mlpBlock is now 100% consumed; allocate this layer's mlpBlock.
+                    f.mlpBlock.emplace();
+                    Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
+                } else {
+                    RunLinearAttention(layer, in0, pastKeyValues[layer].first,
+                                       pastKeyValues[layer].second, out0,
+                                       verificationCapture, inputIds.dims[1] > 1);
+                    deferredPrefillAllReduceData = nullptr;
+                    FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, f.spHcPendingAgSlot);
+                    f.spHcPendingAgSlot = -1;
+                }
 
-                // Wait MLP-HC AG(Half 1) (already complete during GDN(H0) -> 0 us stall!)
-                FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, f.spHcPendingAgSlot);
-                f.spHcPendingAgSlot = -1;
-
-                // Stage 2: Launch RS(Half 0) BEFORE GDN(Half 1) so GDN(H1) overlaps 100% of RS(H0)!
+                // Stage 2: Launch RS(Half 0) BEFORE GDN(Half 1) (+ mid-block MLP-HC(H0)+AG(H0)!)
+                const std::string gdnMlpHyperPrefix = layerPrefix + "mlp_hyper_connection.";
+                const bool gdnMlpFp16 = (dataType == FLOAT16 && executionMode == ExecutionMode::Gpu &&
+                                         !qwen4MtpDecodeEquivalentTarget && inputIds.dims[1] > 64);
+                const bool midPipeMlpHc = canDeferAttnAr && gdnMlpFp16 && f.CanMidHcPipe() &&
+                    layer != this->pleLayer && !IsHcPrefixSharded(gdnMlpHyperPrefix);
                 if (canDeferAttnAr) {
                     AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs) &&
                         FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
                             rank, devs, attentionOutput.cudaData, halfSpRows, 0, halfSpRows, width, 0,
                             barrierFn, barrierCtx), "Qwen4 SP-HC GDN pre-RS H0 failed.");
-                    f.spHcPreStartedRs0Slot = 0;
+                    if (!midPipeMlpHc) f.spHcPreStartedRs0Slot = 0;
                 }
-                RunLinearAttention(layer, in1, pastKeyValues[layer].first,
-                                   pastKeyValues[layer].second, out1,
-                                   verificationCapture, inputIds.dims[1] > 1);
-                deferredPrefillAllReduceData = &attentionOutput;
+                if (midPipeMlpHc) {
+                    bool mlpH0Done = false;
+                    auto runMlpHcH0 = [&]() {
+                        if (mlpH0Done) return;
+                        mlpH0Done = true;
+                        f.RunSpHcSingleHalf(0, attentionOutput, attentionInjection,
+                                            gdnMlpHyperPrefix, f.layerData->mlpInput, f.mlpBlock->injection, 0);
+                    };
+                    {
+                        Qwen4MidHalfHookGuard guard([](void *p) { (*static_cast<decltype(runMlpHcH0)*>(p))(); }, &runMlpHcH0);
+                        RunLinearAttention(layer, in1, pastKeyValues[layer].first,
+                                           pastKeyValues[layer].second, out1,
+                                           verificationCapture, inputIds.dims[1] > 1);
+                    }
+                    if (!mlpH0Done) runMlpHcH0();
+                    FastllmCudaQwen4Tp4P2PSpAllGatherWait(rank, 0);
+                    uint8_t *attnOutH1 = static_cast<uint8_t *>(attentionOutput.cudaData) +
+                        size_t(halfTotal) * width * sizeof(uint16_t);
+                    AssertInFastLLM(FastllmCudaQwen4Tp4P2PArBeginOverlap(rank, devs) &&
+                        FastllmCudaQwen4Tp4P2PSpReduceScatterAsync(
+                            rank, devs, attnOutH1, halfSpRows, 0, halfSpRows, width, 1,
+                            barrierFn, barrierCtx), "Qwen4 Mid-HC GDN pre-RS H1 failed.");
+                    deferredPrefillAllReduceData = nullptr;
+                    f.spHcMidHcDoneHalf0 = true;
+                    f.spHcPreStartedRs1Slot = 1;
+                    f.spHcPreStartedRs0Slot = -1;
+                    f.spHcMidHoldAttnTemps = true;
+                    skipMlpHcInRunAttn = true;
+                } else {
+                    RunLinearAttention(layer, in1, pastKeyValues[layer].first,
+                                       pastKeyValues[layer].second, out1,
+                                       verificationCapture, inputIds.dims[1] > 1);
+                    deferredPrefillAllReduceData = &attentionOutput;
+                }
             } else {
+                AssertInFastLLM(!deferredAttnHcH1, "Qwen4 Mid-HC deferred Attn-HC H1 state mismatch.");
                 if (f.spHcPendingAgSlot >= 0) {
                     FastllmCudaQwen4Tp4P2PSpAllGatherWait(threadTpRank, f.spHcPendingAgSlot);
                     f.spHcPendingAgSlot = -1;
@@ -13351,7 +13668,13 @@ namespace fastllm {
             }
         }
 #endif
-        if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
+        if (skipMlpHcInRunAttn) {
+#ifdef USE_CUDA
+            if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
+                ReleasePrefillTemporary(attentionInput);
+            }
+#endif
+        } else if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
                 mlpHyperPrefix, f.layerData->mlpInput, f.mlpBlock->injection, mlpPrefillType,
                 f.spHcActive && f.spHcTwoHalf)) {
 #ifdef USE_CUDA
@@ -13594,6 +13917,15 @@ namespace fastllm {
                 f.spHcTwoHalf = false;
                 f.spHcPendingAgSlot = -1;
                 f.spHcPreStartedRs0Slot = -1;
+                f.spHcMidHcDoneHalf0 = false;
+                f.spHcPreStartedRs1Slot = -1;
+                f.spHcMidHoldAttnTemps = false;
+                f.spHcMidCachedPrefix.clear();
+                f.spHcMidDownDeq.FreeSpace();
+                f.spHcMidUpDeq.FreeSpace();
+                f.spHcMidInjDeq.FreeSpace();
+                f.spHcMidDownPtr = f.spHcMidUpPtr = f.spHcMidInjPtr = nullptr;
+                f.nextLayerData.reset();
             } else
 #endif
             {
