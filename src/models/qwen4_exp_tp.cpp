@@ -17,6 +17,16 @@ bool FastllmCudaCustomPush16BReady4(int deviceId);
 void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
 void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int tpCount,
                                             const void *cpuPtr, size_t bytes, size_t reserveBytes);
+bool FastllmCudaRegisterDualFp16Weight(int dev, const void *fp8Src, int k, int m);
+bool FastllmCudaRegisterDualFp16Packed4(
+        int dev,
+        const void *src0, bool isFp8_0, int k0,
+        const void *src1, bool isFp8_1, int k1,
+        const void *src2, bool isFp8_2, int k2,
+        const void *src3, bool isFp8_3, int k3,
+        int m, int paddedTotalK, bool registerSubSlices);
+void FastllmCudaFinalizeDualFp16Cache(int dev);
+size_t FastllmCudaDualFp16CacheBytes(int dev, int *singleCountOut, int *packedCountOut);
 #endif
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
@@ -1008,6 +1018,126 @@ namespace fastllm {
                 FastllmCudaReleaseIdleCachedBuffers(d);
             }
         }
+#if !defined(USE_ROCM)
+        if (FastllmCudaRuntimeArch() == 75 && enableFp8Dense && fp8DenseCountRank0 > 0 && count == 4) {
+            const char *dualEnv = std::getenv("FASTLLM_SM75_DUAL_FP16_CACHE");
+            const auto freeSizes = FastllmCudaGetFreeSizes();
+            const long long free0 = (devices[0] >= 0 && devices[0] < (int)freeSizes.size()) ? freeSizes[devices[0]] : 0;
+            const bool wantDualFp16 = (dualEnv && dualEnv[0] != '\0')
+                ? (dualEnv[0] != '0')
+                : (free0 >= (7680LL << 20)); // Auto-enable on NVFP4 (>=7.5 GiB free); skip on tight-VRAM FP8 (~5.5 GiB)
+            if (wantDualFp16) {
+                for (int r = 0; r < count; ++r) {
+                    const int dev = devices[r];
+                    FastllmCudaSetDevice(dev);
+                    auto &wmap = tp.ranks[r]->weight.weight;
+                    auto findW = [&](const std::string &k) -> Data * {
+                        auto it = wmap.find(k);
+                        if (it == wmap.end() || it->second.dataDevice != DataDevice::CUDA ||
+                            !it->second.cudaData || it->second.dims.size() != 2) return nullptr;
+                        return &it->second;
+                    };
+                    auto regRouterShared = [&](const std::string &mlp) {
+                        Data *rt = findW(mlp + "gate.weight");
+                        Data *gu = findW(mlp + "shared_expert.gateup_proj.weight");
+                        Data *gt = findW(mlp + "shared_expert_gate.weight");
+                        if (rt && gu && gt && rt->dataType == DataType::FLOAT16 &&
+                            gu->dataType == DataType::FP8_E4M3_BLOCK_128 && gt->dataType == DataType::FLOAT16 &&
+                            rt->dims[1] == gu->dims[1] && rt->dims[1] == gt->dims[1] && (rt->dims[1] % 128) == 0) {
+                            const int padK = (rt->dims[0] + gu->dims[0] + gt->dims[0] + 7) & ~7;
+                            FastllmCudaRegisterDualFp16Packed4(
+                                dev,
+                                rt->cudaData, false, rt->dims[0],
+                                gu->cudaData, true, gu->dims[0],
+                                gt->cudaData, false, gt->dims[0],
+                                nullptr, false, 0,
+                                rt->dims[1], padK, true);
+                        }
+                    };
+                    auto regGdnPacked = [&](const std::string &lin) {
+                        Data *qkv = findW(lin + "in_proj_qkv.weight");
+                        Data *z = findW(lin + "in_proj_z.weight");
+                        Data *b = findW(lin + "in_proj_b.weight");
+                        Data *a = findW(lin + "in_proj_a.weight");
+                        if (qkv && z && b && a &&
+                            qkv->dataType == DataType::FP8_E4M3_BLOCK_128 && z->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            b->dataType == DataType::FLOAT16 && a->dataType == DataType::FLOAT16 &&
+                            qkv->dims[1] == z->dims[1] && qkv->dims[1] == b->dims[1] && qkv->dims[1] == a->dims[1] &&
+                            (qkv->dims[1] % 128) == 0) {
+                            const int totK = qkv->dims[0] + z->dims[0] + b->dims[0] + a->dims[0];
+                            FastllmCudaRegisterDualFp16Packed4(
+                                dev,
+                                qkv->cudaData, true, qkv->dims[0],
+                                z->cudaData, true, z->dims[0],
+                                b->cudaData, false, b->dims[0],
+                                a->cudaData, false, a->dims[0],
+                                qkv->dims[1], totK, true);
+                        }
+                    };
+                    auto regQsaPacked = [&](const std::string &attn) {
+                        Data *qw = findW(attn + "q_proj.weight");
+                        Data *kw = findW(attn + "k_proj.weight");
+                        Data *vw = findW(attn + "v_proj.weight");
+                        Data *iw = findW(attn + "indexer.index_qk_proj.weight");
+                        if (qw && kw && vw &&
+                            qw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            kw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            vw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            qw->dims[1] == kw->dims[1] && qw->dims[1] == vw->dims[1] && (qw->dims[1] % 128) == 0) {
+                            if (iw && iw->dataType == DataType::FP8_E4M3_BLOCK_128 && iw->dims[1] == qw->dims[1]) {
+                                const int totK = qw->dims[0] + kw->dims[0] + vw->dims[0] + iw->dims[0];
+                                FastllmCudaRegisterDualFp16Packed4(
+                                    dev,
+                                    qw->cudaData, true, qw->dims[0],
+                                    kw->cudaData, true, kw->dims[0],
+                                    vw->cudaData, true, vw->dims[0],
+                                    iw->cudaData, true, iw->dims[0],
+                                    qw->dims[1], totK, true);
+                            } else {
+                                const int totK = qw->dims[0] + kw->dims[0] + vw->dims[0];
+                                FastllmCudaRegisterDualFp16Packed4(
+                                    dev,
+                                    qw->cudaData, true, qw->dims[0],
+                                    kw->cudaData, true, kw->dims[0],
+                                    vw->cudaData, true, vw->dims[0],
+                                    nullptr, false, 0,
+                                    qw->dims[1], totK, true);
+                            }
+                        }
+                    };
+                    for (int l = 0; l < block_cnt; ++l) {
+                        const std::string lp = languagePrefix + "layers." + std::to_string(l) + ".";
+                        regRouterShared(lp + "mlp.");
+                        if (IsLinearAttentionLayer(l)) regGdnPacked(lp + "linear_attn.");
+                        else regQsaPacked(lp + "self_attn.");
+                    }
+                    regRouterShared("mtp.layers.0.mlp.");
+                    regQsaPacked("mtp.layers.0.self_attn.");
+                    // Register remaining FP8 dense weights (out_proj, o_proj, shared down_proj, HC down/up, PLE, mtp.fc_*)
+                    // Explicitly exclude lm_head.weight!
+                    for (auto &kv : wmap) {
+                        if (kv.first == "lm_head.weight") continue;
+                        Data &w = kv.second;
+                        if (w.dataDevice != DataDevice::CUDA || !w.cudaData || w.isFake ||
+                            w.dataType != DataType::FP8_E4M3_BLOCK_128 || w.dims.size() != 2 ||
+                            w.dims[0] <= 0 || w.dims[1] <= 0 || (w.dims[1] % 128) != 0) {
+                            continue;
+                        }
+                        FastllmCudaRegisterDualFp16Weight(dev, w.cudaData, w.dims[0], w.dims[1]);
+                    }
+                    FastllmCudaFinalizeDualFp16Cache(dev);
+                }
+                int nSingle = 0, nPacked = 0;
+                const size_t bytes0 = FastllmCudaDualFp16CacheBytes(devices[0], &nSingle, &nPacked);
+                const auto freeAfter = FastllmCudaGetFreeSizes();
+                const long long free0After = (devices[0] >= 0 && devices[0] < (int)freeAfter.size()) ? freeAfter[devices[0]] : 0;
+                std::printf("[Qwen4 TP] Dual-Format Persistent FP16 Cache: %d singles, %d packed, %.1f MiB/GPU (free: %.2f -> %.2f GiB).\n",
+                            nSingle, nPacked, bytes0 / (1024.0 * 1024.0),
+                            free0 / (1024.0 * 1024.0 * 1024.0),
+                            free0After / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+#endif
         FastllmCudaSetDevice(devices.front());
 #if defined(__GLIBC__)
         // Return released TP source allocations before prefill warmup peaks.
@@ -1043,7 +1173,7 @@ namespace fastllm {
         if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
             threadTpOwner->devices.size() == 4 && FastllmCudaGraphIsCapturingFast() &&
             data.dataType == DataType::FLOAT16 && data.Count(0) >= 2048 &&
-            data.Count(0) <= 16384 && (data.Count(0) % 2048) == 0 &&
+            data.Count(0) <= 32768 && (data.Count(0) % 2048) == 0 &&
             !Qwen4TensorDumpDirectory() && FastllmCudaCustomPush16BReady4(device)) {
             deferredPrefillAllReduceData = &data;
             return;
@@ -1083,7 +1213,7 @@ namespace fastllm {
         }
         if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 4 &&
             !FastllmCudaGraphIsCapturingFast() &&
-            data.dataType == DataType::FLOAT16 && data.Count(0) <= 16384 &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) <= 32768 &&
             FastllmCudaCustomPushAllReduce4(data.cudaData, data.cudaData, int(data.Count(0)), int(data.dataType), device)) {
             return;
         }

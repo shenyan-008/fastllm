@@ -607,9 +607,11 @@ static __global__ void Sm75Nvfp4Decode(
 
 static void ConfigureSm75Nvfp4DecodeKernels() {
     MarlinMoeKernelFn sm75Kernels[] = {
-        Sm75Nvfp4Decode<true, 4, 8, 256>, Sm75Nvfp4Decode<true, 8, 4, 256>,
-        Sm75Nvfp4Decode<false, 8, 4, 256>, Sm75Nvfp4Decode<true, 4, 8, 512>,
-        Sm75Nvfp4Decode<true, 8, 4, 512>, Sm75Nvfp4Decode<false, 8, 4, 512>,
+        Sm75Nvfp4Decode<true, 4, 8, 128>, Sm75Nvfp4Decode<true, 8, 4, 128>,
+        Sm75Nvfp4Decode<false, 8, 4, 128>, Sm75Nvfp4Decode<true, 4, 8, 256>,
+        Sm75Nvfp4Decode<true, 8, 4, 256>, Sm75Nvfp4Decode<false, 8, 4, 256>,
+        Sm75Nvfp4Decode<true, 4, 8, 512>, Sm75Nvfp4Decode<true, 8, 4, 512>,
+        Sm75Nvfp4Decode<false, 8, 4, 512>,
     };
     for (MarlinMoeKernelFn k : sm75Kernels) {
         if (cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -662,10 +664,13 @@ static bool LaunchNvfp4E4M3MarlinMoe(
     int sharedMemory = GetNvfp4E4M3MarlinMoeSharedMemorySize(
         gate && !shortN, smallBatch, bf16, narrowPrefill);
     if (sm75Decode) {
-        // The gate has enough routes to fill the wider N128 tile at four tokens.
-        const bool narrowN = gate && rows < 4;
+        // The gate has enough routes to fill the wider N128 tile at four tokens (eight for Inter=128).
         const int inter = gate ? (outputColumns / 2) : inputColumns;
-        if (inter == 256) {
+        const bool narrowN = gate && (inter == 128 ? rows <= 8 : rows < 4);
+        if (inter == 128) {
+            kernel = narrowN ? Sm75Nvfp4Decode<true, 4, 8, 128> :
+                     gate ? Sm75Nvfp4Decode<true, 8, 4, 128> : Sm75Nvfp4Decode<false, 8, 4, 128>;
+        } else if (inter == 256) {
             kernel = narrowN ? Sm75Nvfp4Decode<true, 4, 8, 256> :
                      gate ? Sm75Nvfp4Decode<true, 8, 4, 256> : Sm75Nvfp4Decode<false, 8, 4, 256>;
         } else {
@@ -4776,8 +4781,14 @@ static bool RunNvfp4E4M3MarlinMoe(
     }
 
     constexpr int threads = 256;
+    static const bool enableSm75Decode128 = []() {
+        const char *e = std::getenv("FASTLLM_SM75_NVFP4_DECODE_128");
+        return !(e && e[0] == '0');
+    }();
     const bool sm75Decode = !bf16 && smallBatch && batch <= 32 && topk == 8 &&
-        cache->hidden == 2048 && (cache->intermediate == 256 || cache->intermediate == 512) &&
+        cache->hidden == 2048 &&
+        ((enableSm75Decode128 && cache->intermediate == 128) ||
+         cache->intermediate == 256 || cache->intermediate == 512) &&
         FastllmCudaRuntimeArch() == 75;
     const bool sm75Prefill = !bf16 && !smallBatch && !customActivation && !skipAbsent &&
         batch >= 2048 && topk == 8 && cache->hidden == 2048 && cache->intermediate == 256 &&
@@ -5650,6 +5661,42 @@ int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices) {
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch) {
     return fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(
         weights, weightsBatch) != nullptr;
+}
+
+struct FastllmNvfp4MarlinCacheView {
+    int device = -1;
+    int experts = 0;
+    int hidden = 0;
+    int intermediate = 0;
+    int sms = 0;
+    bool bf16 = false;
+    const uint32_t *gateWeight = nullptr;
+    const uint32_t *downWeight = nullptr;
+    const uint8_t *gateScale = nullptr;
+    const uint8_t *downScale = nullptr;
+    const float *gateGlobalScale = nullptr;
+    const float *downGlobalScale = nullptr;
+};
+
+bool FastllmCudaGetNvfp4MarlinCacheView(
+        fastllm::Data **weights, int weightsBatch, FastllmNvfp4MarlinCacheView &view) {
+    auto cache = fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(weights, weightsBatch);
+    if (!cache || !cache->ready || cache->retired.load(std::memory_order_acquire)) {
+        return false;
+    }
+    view.device = cache->device;
+    view.experts = cache->experts;
+    view.hidden = cache->hidden;
+    view.intermediate = cache->intermediate;
+    view.sms = cache->sms;
+    view.bf16 = cache->bf16;
+    view.gateWeight = cache->gateWeight;
+    view.downWeight = cache->downWeight;
+    view.gateScale = cache->gateScale;
+    view.downScale = cache->downScale;
+    view.gateGlobalScale = cache->gateGlobalScale;
+    view.downGlobalScale = cache->downGlobalScale;
+    return true;
 }
 
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(

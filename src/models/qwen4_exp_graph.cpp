@@ -15,6 +15,10 @@
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
 #endif
+#if !defined(USE_ROCM)
+extern bool FastllmCudaHasDualFp16Cache(int dev);
+#endif
+
 namespace fastllm {
 #ifdef USE_CUDA
     void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
@@ -171,12 +175,13 @@ namespace fastllm {
             typed.cudaData != nullptr && !typed.multiDeviceData &&
             typed.dims.size() >= 2) {
             const int qsaRows = int(typed.Count(0) / typed.dims.back());
-            if (qsaRows >= 1 && qsaRows <= 8) {
+            const int dev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds[0];
+            const int maxFusedQsaRows = FastllmCudaHasDualFp16Cache(dev) ? 16 : 8;
+            if (qsaRows >= 1 && qsaRows <= maxFusedQsaRows) {
                 Data &qW = weight[attention + "q_proj.weight"];
                 Data &kW = weight[attention + "k_proj.weight"];
                 Data &vW = weight[attention + "v_proj.weight"];
                 Data &iW = weight[indexer + "index_qk_proj.weight"];
-                const int dev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds[0];
                 const Data *ws[4] = {&qW, &kW, &vW, &iW};
                 Data *os[4] = {projections.queryGate, projections.key, projections.value, &projected};
                 bool okPrep = true;

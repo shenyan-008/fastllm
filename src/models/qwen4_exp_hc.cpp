@@ -223,7 +223,7 @@ namespace fastllm {
                 ? (normalized.Count(0) / normalized.dims.back()) : 0;
             const bool halfProjectionWeights =
                 (downWeight.dataType == DataType::FLOAT16 ||
-                 (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 && normRows >= 1 && normRows <= 8)) &&
+                 (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 && normRows >= 1 && normRows <= 16)) &&
                 injectionWeight.dataType == DataType::FLOAT16;
             static const bool allowFp8HalfStorage = []() {
                 const char *e = std::getenv("FASTLLM_SM75_HYPER_PROJ_FP16_IN");
@@ -308,7 +308,7 @@ namespace fastllm {
                 blockOutput.dataType == DataType::FLOAT16 &&
                 injectionWeights.dataType == DataType::FLOAT32 &&
                 normWeight.dataType == DataType::FLOAT32 &&
-                this->hcCount == 4 && this->embed_dim == 2048 && rows >= 1 && rows <= 8;
+                this->hcCount == 4 && this->embed_dim == 2048 && rows >= 1 && rows <= 16;
             if (canFuse) {
                 const bool useShard = shardedHc && tpShardedHc;
                 auto normDims = hyperInput.dims;

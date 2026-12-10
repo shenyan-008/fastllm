@@ -602,6 +602,7 @@ if (USE_CUDA)
         src/devices/cuda/moe/fastllm-moe-v41-gguf.cu
         src/devices/cuda/moe/fastllm-block16-experts.cu
         src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
+        src/devices/cuda/moe/fastllm-moe-nvfp4-sm75.cu
         src/devices/cuda/linear/fastllm-linear-int8.cu
         src/devices/cuda/linear/fastllm-linear-int4.cu
         src/devices/cuda/linear/fastllm-linear-int4group.cu

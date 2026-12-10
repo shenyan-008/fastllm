@@ -88,7 +88,8 @@ bool FastllmCudaCustomPushTop1Merge4Ready(int deviceId);
 bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
                                      void *outTokenId, void *outTokenFloat, int deviceId);
 bool FastllmCudaCustomPushFastTop1Verify4(const float *logits, int width, int vocabOffset, int rows,
-                                          void *partialsBuf, void *outTokenIds, int deviceId);
+                                          void *partialsBuf, void *outTokenIds, int deviceId,
+                                          void *outTokenFloats = nullptr);
 bool FastllmCudaCustomPushSampleMerge4(const void *localPartial16B, const void *ctrlDevice,
                                        void *outTokenId, void *outTokenFloat, int deviceId);
 bool FastllmCudaCustomPushTop64SampleMerge4(const void *localTop64, int vocabOffset,
@@ -15286,6 +15287,38 @@ namespace fastllm {
         Data prefillPosData(DataType::FLOAT32, {1, promptLen}, prefillPos);
 
         try {
+            // Warm paged sparse QSA prefill path once (> indexerBudget=2048) after ReserveServingCache
+            // so the very first user request avoids the ~630ms cold Chunk 0 paged-QSA init penalty!
+            if (GetChunkedPrefillSize() >= 2560) {
+                const int warmLen = 2560;
+                std::vector<std::pair<Data, Data>> pagedWarmCache;
+                pagedWarmCache.reserve(this->block_cnt);
+                for (int layer = 0; layer < this->block_cnt; ++layer) {
+                    const DataType cacheType = this->IsLinearAttentionLayer(layer)
+                        ? DataType::FLOAT32 : this->dataType;
+                    pagedWarmCache.emplace_back(Data(cacheType), Data(cacheType));
+                }
+                std::vector<float> wIds(warmLen), wPos(warmLen);
+                uint32_t wSeed = 1337u;
+                for (int t = 0; t < warmLen; ++t) {
+                    wSeed = wSeed * 1664525u + 1013904223u;
+                    wIds[t] = float(1 + (wSeed % uint32_t(std::min(vocab - 1, 10000))));
+                    wPos[t] = float(t);
+                }
+                GenerationConfig warmCfg = cfg;
+                warmCfg.input_token_length = warmLen;
+                warmCfg.output_token_limit = 1;
+                warmCfg.do_sample = false;
+                Data wIn(DataType::FLOAT32, {1, warmLen}, wIds);
+                Data wP(DataType::FLOAT32, {1, warmLen}, wPos);
+                Forward(wIn, emptyMask, wP, pagedWarmCache, warmCfg);
+                if (threadTpState) {
+                    threadTpState->RunRanks([](int) { ForceDeviceSync(); });
+                } else {
+                    ForceDeviceSync();
+                }
+                ClearWarmupCache(pagedWarmCache);
+            }
             for (int i = 0; i < maxBs; ++i) {
                 caches[i].reserve(this->block_cnt);
                 for (int layer = 0; layer < this->block_cnt; ++layer) {

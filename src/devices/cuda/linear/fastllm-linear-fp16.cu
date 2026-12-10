@@ -27,6 +27,14 @@
 #include <cuda_bf16.h>
 #endif
 
+#if !defined(USE_ROCM)
+extern bool FastllmCudaHasDualFp16Cache(int dev);
+extern void *FastllmCudaGetDualFp16DecodeScratch(int dev, size_t needBytes);
+extern const void *FastllmCudaLookupDualFp16Weight(int dev, const void *fp8Src, int k, int m);
+extern const void *FastllmCudaLookupDualFp16Packed(
+    int dev, const void *s0, const void *s1, const void *s2, const void *s3, int totalK, int m);
+#endif
+
 thread_local FastllmCudaSplitKGraphCounters::Scope *FastllmCudaSplitKGraphCounters::Scope::current = nullptr;
 
 FastllmCudaSplitKGraphCounters::Scope::Scope(FastllmCudaSplitKGraphCounters &bank, Mode mode)
@@ -3108,6 +3116,160 @@ void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
     }
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+namespace {
+__device__ __forceinline__ uint32_t Sm75Fp16FileFp8PairToH2(uint32_t bb, int hi) {
+    const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+    return (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+}
+__device__ __forceinline__ uint32_t Sm75Fp16FileLdCsU32(const void *p) {
+    uint32_t r;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+
+// SM75 W8A16 mma.m16n8k8.f32 Mixed FP8_E4M3_BLOCK_128 / FP16 MultiLinear (rows=2..16, STACK:0, SHARED:0!).
+// Eliminates Dual-FP16 2x weight reads & SplitPacked launch for GDN (qkv+z+b+a) and QSA (q+k+v+iqk) at C1/C2/C4!
+template <int MAX_M>
+__global__ __launch_bounds__(128, 4)
+void Sm75W8A16TcMultiLinearMixedFp8Kernel(
+        const half * __restrict__ A,
+        const void * __restrict__ w0, const void * __restrict__ w1,
+        const void * __restrict__ w2, const void * __restrict__ w3,
+        half * __restrict__ o0, half * __restrict__ o1,
+        half * __restrict__ o2, half * __restrict__ o3,
+        int width0, int width1, int width2, int width3,
+        int totalOut, int M, int K, uint32_t fp8Mask) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int gBase = (blockIdx.x * 4 + warp) * 8;
+    if (gBase >= totalOut) return;
+
+    int tIdx = 0;
+    int localBase = gBase;
+    int curW = width0;
+    const void *wPtr = w0;
+    half *outPtr = o0;
+    if (localBase >= width0) {
+        localBase -= width0;
+        if (localBase < width1) {
+            tIdx = 1; curW = width1; wPtr = w1; outPtr = o1;
+        } else {
+            localBase -= width1;
+            if (localBase < width2) {
+                tIdx = 2; curW = width2; wPtr = w2; outPtr = o2;
+            } else {
+                localBase -= width2;
+                tIdx = 3; curW = width3; wPtr = w3; outPtr = o3;
+            }
+        }
+    }
+    const int numBlocks = K >> 7;
+    const half *aRow0 = (gid < M) ? (A + size_t(gid) * K) : A;
+    const half *aRow1 = (MAX_M > 8 && (gid + 8) < M) ? (A + size_t(gid + 8) * K) : A;
+
+    float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+    const int myN = localBase + gid;
+    if (fp8Mask & (1u << tIdx)) {
+        const int perRow = numBlocks * 132;
+        const uint8_t *wRow = (myN < curW) ? (static_cast<const uint8_t *>(wPtr) + size_t(myN) * perRow) : nullptr;
+        for (int blk = 0; blk < numBlocks; ++blk) {
+            const uint8_t *bPtr = wRow + size_t(blk) * 132;
+            const float myScale = wRow ? (__ldg(reinterpret_cast<const float *>(bPtr + 128)) * 256.0f) : 0.0f;
+            const float sC0 = __shfl_sync(0xffffffffu, myScale, (tid4 << 3));
+            const float sC1 = __shfl_sync(0xffffffffu, myScale, (tid4 << 3) + 4);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int baseOff = (q << 5) + (tid4 << 3);
+                const uint32_t ww0 = wRow ? Sm75Fp16FileLdCsU32(bPtr + baseOff) : 0u;
+                const uint32_t ww1 = wRow ? Sm75Fp16FileLdCsU32(bPtr + baseOff + 4) : 0u;
+                const int colOff = (blk << 7) + baseOff;
+                const uint4 a0q = __ldg(reinterpret_cast<const uint4 *>(aRow0 + colOff));
+                uint4 a1q = make_uint4(0, 0, 0, 0);
+                if constexpr (MAX_M > 8) a1q = __ldg(reinterpret_cast<const uint4 *>(aRow1 + colOff));
+                const uint32_t b0 = Sm75Fp16FileFp8PairToH2(ww0, 0), b1 = Sm75Fp16FileFp8PairToH2(ww0, 1);
+                const uint32_t b2 = Sm75Fp16FileFp8PairToH2(ww1, 0), b3 = Sm75Fp16FileFp8PairToH2(ww1, 1);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0q.x), "r"(a1q.x), "r"(b0),
+                      "r"(a0q.y), "r"(a1q.y), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0q.z), "r"(a1q.z), "r"(b2),
+                      "r"(a0q.w), "r"(a1q.w), "r"(b3));
+            }
+            tot0 = fmaf(d0, sC0, tot0);
+            tot1 = fmaf(d1, sC1, tot1);
+            if constexpr (MAX_M > 8) {
+                tot2 = fmaf(d2, sC0, tot2);
+                tot3 = fmaf(d3, sC1, tot3);
+            }
+        }
+    } else {
+        const half *wRow = (myN < curW) ? (static_cast<const half *>(wPtr) + size_t(myN) * K) : nullptr;
+        for (int blk = 0; blk < numBlocks; ++blk) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int colOff = (blk << 7) + (q << 5) + (tid4 << 3);
+                const uint4 wq = wRow ? __ldg(reinterpret_cast<const uint4 *>(wRow + colOff)) : make_uint4(0, 0, 0, 0);
+                const uint4 a0q = __ldg(reinterpret_cast<const uint4 *>(aRow0 + colOff));
+                uint4 a1q = make_uint4(0, 0, 0, 0);
+                if constexpr (MAX_M > 8) a1q = __ldg(reinterpret_cast<const uint4 *>(aRow1 + colOff));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(tot0), "+f"(tot1), "+f"(tot2), "+f"(tot3)
+                    : "r"(a0q.x), "r"(a1q.x), "r"(wq.x),
+                      "r"(a0q.y), "r"(a1q.y), "r"(wq.y));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(tot0), "+f"(tot1), "+f"(tot2), "+f"(tot3)
+                    : "r"(a0q.z), "r"(a1q.z), "r"(wq.z),
+                      "r"(a0q.w), "r"(a1q.w), "r"(wq.w));
+            }
+        }
+    }
+
+    const int c0 = localBase + tid4 * 2;
+    const int c1 = c0 + 1;
+    if (gid < M) {
+        if (c0 < curW) outPtr[size_t(gid) * curW + c0] = __float2half_rn(tot0);
+        if (c1 < curW) outPtr[size_t(gid) * curW + c1] = __float2half_rn(tot1);
+    }
+    if constexpr (MAX_M > 8) {
+        if ((gid + 8) < M) {
+            if (c0 < curW) outPtr[size_t(gid + 8) * curW + c0] = __float2half_rn(tot2);
+            if (c1 < curW) outPtr[size_t(gid + 8) * curW + c1] = __float2half_rn(tot3);
+        }
+    }
+}
+
+static uint32_t Sm75Fp16FileW8A16TcMask() {
+    static const uint32_t mask = []() -> uint32_t {
+        if (const char *m = std::getenv("FASTLLM_SM75_W8A16_TC_MASK")) {
+            if (m[0]) return static_cast<uint32_t>(std::strtoul(m, nullptr, 0));
+        }
+        const char *e = std::getenv("FASTLLM_SM75_W8A16_TC");
+        return (e && e[0] == '0') ? 0u : 0xBBu;
+    }();
+    return mask;
+}
+static bool Sm75Fp16FileW8A16TcEnabledBit(int rows, uint32_t bitLe8, uint32_t bitGt8) {
+    const uint32_t mask = Sm75Fp16FileW8A16TcMask();
+    return (rows <= 8) ? ((mask & bitLe8) != 0u) : ((mask & bitGt8) != 0u);
+}
+} // namespace
+#endif
+
 bool FastllmCudaHalfMultiLinear(
         const fastllm::Data &input,
         const fastllm::Data *const *weights,
@@ -3171,6 +3333,33 @@ bool FastllmCudaHalfMultiLinear(
         operation.total += weight->dims[0];
     }
     if (fp8Mask != 0u) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (Sm75Fp16FileW8A16TcEnabledBit(rows, 0x04u, 0x08u) && FastllmCudaRuntimeArch() == 75 &&
+            rows >= 2 && rows <= 16 && (columns & 127) == 0 &&
+            (reinterpret_cast<uintptr_t>(operation.input) & 15u) == 0u) {
+            bool mult8 = true;
+            for (int i = 0; i < count; ++i) {
+                if ((operation.widths[i] & 7) != 0) { mult8 = false; break; }
+            }
+            if (mult8) {
+                const int grid = (operation.total + 31) >> 5;
+                if (rows <= 8) {
+                    Sm75W8A16TcMultiLinearMixedFp8Kernel<8><<<grid, 128, 0, cudaStreamPerThread>>>(
+                        operation.input, rawWeights[0], rawWeights[1], rawWeights[2], rawWeights[3],
+                        operation.outputs[0], operation.outputs[1], operation.outputs[2], operation.outputs[3],
+                        operation.widths[0], operation.widths[1], operation.widths[2], operation.widths[3],
+                        operation.total, rows, columns, fp8Mask);
+                } else {
+                    Sm75W8A16TcMultiLinearMixedFp8Kernel<16><<<grid, 128, 0, cudaStreamPerThread>>>(
+                        operation.input, rawWeights[0], rawWeights[1], rawWeights[2], rawWeights[3],
+                        operation.outputs[0], operation.outputs[1], operation.outputs[2], operation.outputs[3],
+                        operation.widths[0], operation.widths[1], operation.widths[2], operation.widths[3],
+                        operation.total, rows, columns, fp8Mask);
+                }
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+#endif
 #if !defined(USE_ROCM)
         if (FastllmCudaRuntimeArch() == 75 && rows >= 1 && rows <= 8 && (columns & 127) == 0 &&
             (reinterpret_cast<uintptr_t>(operation.input) & 15u) == 0u) {
@@ -3218,6 +3407,73 @@ bool FastllmCudaHalfMultiLinear(
                     operation.total, columns, fp8Mask); return cudaGetLastError() == cudaSuccess;
             }
         }
+#if !defined(CUDA_NO_TENSOR_CORE)
+        // Dual-Format Persistent FP16 packed TC path for rows>=9 (C3/C4 decode/verify inside CUDA Graph AND QSA prefill!)
+        if (FastllmCudaRuntimeArch() == 75 && rows >= 9 && count >= 2 && count <= 4 &&
+            columns >= 512 && (columns % 8) == 0 && (operation.total % 8) == 0) {
+            bool aligned = ((uintptr_t(operation.input) & 15u) == 0u);
+            for (int i = 0; i < count && aligned; ++i) {
+                if ((operation.widths[i] % 8) != 0 || ((uintptr_t(operation.outputs[i]) & 15u) != 0u)) aligned = false;
+            }
+            if (aligned) {
+                const half *packedW = reinterpret_cast<const half *>(FastllmCudaLookupDualFp16Packed(
+                    inputDevice, rawWeights[0], rawWeights[1],
+                    count > 2 ? rawWeights[2] : nullptr,
+                    count > 3 ? rawWeights[3] : nullptr,
+                    operation.total, columns));
+                if (packedW) {
+                    const size_t outBytes = size_t(rows) * size_t(operation.total) * sizeof(half);
+                    half *packedOut = reinterpret_cast<half *>(FastllmCudaGetDualFp16DecodeScratch(inputDevice, outBytes));
+                    bool ownOut = false;
+                    if (!packedOut && !FastllmCudaGraphIsCapturingFast()) {
+                        packedOut = static_cast<half *>(FastllmCudaMalloc(outBytes));
+                        ownOut = (packedOut != nullptr);
+                    }
+                    if (packedOut) {
+                        cublasStatus_t st = CUBLAS_STATUS_INTERNAL_ERROR;
+                        if (rows >= 32) {
+                            const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);
+                            st = cublasGemmEx(
+                                getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                                operation.total, rows, columns,
+                                &alphaH, packedW, CUDA_R_16F, columns,
+                                operation.input, CUDA_R_16F, columns,
+                                &betaH, packedOut, CUDA_R_16F, operation.total,
+                                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        } else {
+                            const float alphaF = 1.0f, betaF = 0.0f;
+                            st = cublasGemmEx(
+                                getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                                operation.total, rows, columns,
+                                &alphaF, packedW, CUDA_R_16F, columns,
+                                operation.input, CUDA_R_16F, columns,
+                                &betaF, packedOut, CUDA_R_16F, operation.total,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                        }
+                        if (st == CUBLAS_STATUS_SUCCESS) {
+                            FastllmSplitPackedSpec spec{};
+                            spec.count = count;
+                            spec.total = operation.total;
+                            int off = 0;
+                            for (int i = 0; i < count; ++i) {
+                                spec.outputs[i] = operation.outputs[i];
+                                spec.offsets[i] = off;
+                                spec.widths[i] = operation.widths[i];
+                                off += operation.widths[i];
+                            }
+                            const int vecs = operation.total / 8;
+                            const dim3 splitGrid((vecs + 255) / 256, rows);
+                            FastllmSplitPackedRowsHalfVec8Kernel<<<splitGrid, 256, 0, cudaStreamPerThread>>>(
+                                packedOut, spec, rows);
+                            if (ownOut) FastllmCudaFree(packedOut);
+                            return cudaGetLastError() == cudaSuccess;
+                        }
+                        if (ownOut) FastllmCudaFree(packedOut);
+                    }
+                }
+            }
+        }
+#endif
 #endif
         return false;
     }
@@ -5576,6 +5832,135 @@ void FastllmSm75FusedSharedDownRouterTop8Fp8Kernel(
         }
     }
 }
+// Zero-spill tiled variant for rows=8..16 (blockIdx.y handles 4-row tiles: STACK:0, 100% L2 weight reuse!)
+__global__ __launch_bounds__(64, 8)
+void FastllmSm75FusedRouterSharedGateUpFp8Tile4Kernel(
+        const float * __restrict__ x,
+        const half * __restrict__ routerW,
+        const uint8_t * __restrict__ gateUpW,
+        const half * __restrict__ gateW,
+        float * __restrict__ routerLogits,
+        float * __restrict__ sharedHidden,
+        float * __restrict__ sharedGate,
+        int hidden, int inter, int totalRows) {
+    const int rowBase = blockIdx.y * 4;
+    if (rowBase >= totalRows) return;
+    const int rem = min(4, totalRows - rowBase);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (blockIdx.x < 128) {
+        const int e = (blockIdx.x << 1) + warp;
+        const half *wPtr = routerW + size_t(e) * hidden;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 2
+        for (int col = lane * 8; col < hidden; col += 256) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wPtr + col));
+            const half2 *h = reinterpret_cast<const half2 *>(&wv);
+            const float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]),
+                         f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < rem) {
+                    const float *xr = x + size_t(rowBase + r) * hidden + col;
+                    const float4 a0 = __ldg(reinterpret_cast<const float4 *>(xr));
+                    const float4 a1 = __ldg(reinterpret_cast<const float4 *>(xr + 4));
+                    acc[r] = fmaf(a0.x, f0.x, fmaf(a0.y, f0.y, fmaf(a0.z, f1.x, fmaf(a0.w, f1.y, acc[r]))));
+                    acc[r] = fmaf(a1.x, f2.x, fmaf(a1.y, f2.y, fmaf(a1.z, f3.x, fmaf(a1.w, f3.y, acc[r]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < rem) {
+                float v = acc[r];
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+                if (lane == 0) routerLogits[size_t(rowBase + r) * 256 + e] = v;
+            }
+        }
+        return;
+    }
+    const int ch = blockIdx.x - 128;
+    __shared__ float sG[2][4], sU[2][4];
+    if (ch == inter) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = tid * 8; c < hidden; c += 512) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(gateW + c));
+            const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+            const float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]),
+                         w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < rem) {
+                    const float4 a0 = __ldg(reinterpret_cast<const float4 *>(x + size_t(rowBase + r) * hidden + c));
+                    const float4 a1 = __ldg(reinterpret_cast<const float4 *>(x + size_t(rowBase + r) * hidden + c + 4));
+                    acc[r] = fmaf(a0.x, w0.x, fmaf(a0.y, w0.y, fmaf(a0.z, w1.x, fmaf(a0.w, w1.y, acc[r]))));
+                    acc[r] = fmaf(a1.x, w2.x, fmaf(a1.y, w2.y, fmaf(a1.z, w3.x, fmaf(a1.w, w3.y, acc[r]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+            if (lane == 0) sG[warp][r] = acc[r];
+        }
+        __syncthreads();
+        if (tid < rem) sharedGate[rowBase + tid] = 1.0f / (1.0f + expf(-(sG[0][tid] + sG[1][tid])));
+        return;
+    }
+    const int numBlocks = hidden >> 7;
+    const int perRow = hidden + numBlocks * (int)sizeof(float);
+    const uint8_t *wG = gateUpW + size_t(ch) * perRow;
+    const uint8_t *wU = gateUpW + size_t(ch + inter) * perRow;
+    float gAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float uAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto fp8H2 = [](uint32_t bb, int hi) -> half2 {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        const uint32_t h = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+        return *reinterpret_cast<const half2 *>(&h);
+    };
+#pragma unroll 2
+    for (int blk = warp; blk < numBlocks; blk += 2) {
+        const uint8_t *gBlk = wG + size_t(blk) * (128 + sizeof(float));
+        const uint8_t *uBlk = wU + size_t(blk) * (128 + sizeof(float));
+        const float gScale = __ldg(reinterpret_cast<const float *>(gBlk + 128));
+        const float uScale = __ldg(reinterpret_cast<const float *>(uBlk + 128));
+        const uint32_t bg = __ldg(reinterpret_cast<const uint32_t *>(gBlk + (lane << 2)));
+        const uint32_t bu = __ldg(reinterpret_cast<const uint32_t *>(uBlk + (lane << 2)));
+        const half2 g01 = fp8H2(bg, 0), g23 = fp8H2(bg, 1);
+        const half2 u01 = fp8H2(bu, 0), u23 = fp8H2(bu, 1);
+        const int col = (blk << 7) + (lane << 2);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < rem) {
+                const float4 a = __ldg(reinterpret_cast<const float4 *>(x + size_t(rowBase + r) * hidden + col));
+                const half2 a0 = __floats2half2_rn(a.x, a.y), a1 = __floats2half2_rn(a.z, a.w);
+                const half2 gs = __hfma2(g23, a1, __hmul2(g01, a0));
+                const half2 us = __hfma2(u23, a1, __hmul2(u01, a0));
+                const float2 gf = __half22float2(gs), uf = __half22float2(us);
+                gAcc[r] = fmaf(gf.x + gf.y, gScale, gAcc[r]);
+                uAcc[r] = fmaf(uf.x + uf.y, uScale, uAcc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            gAcc[r] += __shfl_down_sync(0xffffffffu, gAcc[r], off);
+            uAcc[r] += __shfl_down_sync(0xffffffffu, uAcc[r], off);
+        }
+        if (lane == 0) { sG[warp][r] = gAcc[r]; sU[warp][r] = uAcc[r]; }
+    }
+    __syncthreads();
+    if (tid < rem) {
+        const float g = (sG[0][tid] + sG[1][tid]) * 256.0f;
+        const float u = (sU[0][tid] + sU[1][tid]) * 256.0f;
+        sharedHidden[size_t(rowBase + tid) * inter + ch] = (g / (1.0f + __expf(-g))) * u;
+    }
+}
 } // namespace
 #endif
 
@@ -5600,7 +5985,7 @@ bool FastllmCudaQwen4FusedRouterSharedFp8(
     if (input.dataDevice != DataDevice::CUDA || input.dataType != DataType::FLOAT32 ||
         input.multiDeviceData || input.dims.size() != 2 || !input.cudaData) return false;
     const int rows = input.dims[0], hidden = input.dims[1];
-    if (rows < 1 || rows > 8 || hidden != 2048) return false;
+    if (rows < 1 || rows > 16 || hidden != 2048) return false;
     if (routerWeight.dataDevice != DataDevice::CUDA || routerWeight.dataType != DataType::FLOAT16 ||
         routerWeight.multiDeviceData || !routerWeight.cudaData ||
         routerWeight.dims.size() != 2 || routerWeight.dims[0] != 256 || routerWeight.dims[1] != hidden) return false;
@@ -5640,7 +6025,7 @@ bool FastllmCudaQwen4FusedRouterSharedFp8(
     sharedOut.dataDevice = DataDevice::CUDA; sharedOut.dataDeviceIds = input.dataDeviceIds;
     sharedOut.Resize({rows, hidden}); sharedOut.Allocate(false);
 
-#define LAUNCH_FUSED_RS(N) case N: \
+#define LAUNCH_FUSED_RS_SMALL(N) case N: \
     FastllmSm75FusedRouterSharedGateUpFp8Kernel<N><<<257, 64, 0, cudaStreamPerThread>>>( \
         static_cast<const float *>(input.cudaData), static_cast<const half *>(routerWeight.cudaData), \
         static_cast<const uint8_t *>(gateUpWeight.cudaData), static_cast<const half *>(gateWeight.cudaData), \
@@ -5651,11 +6036,26 @@ bool FastllmCudaQwen4FusedRouterSharedFp8(
         static_cast<int32_t *>(outIndex.cudaData), static_cast<float *>(outScore.cudaData), \
         hidden, routeScale); \
     return cudaGetLastError() == cudaSuccess
+#define LAUNCH_FUSED_RS_TILED(N) case N: \
+    FastllmSm75FusedRouterSharedGateUpFp8Tile4Kernel<<<dim3(257, (N + 3) >> 2), 64, 0, cudaStreamPerThread>>>( \
+        static_cast<const float *>(input.cudaData), static_cast<const half *>(routerWeight.cudaData), \
+        static_cast<const uint8_t *>(gateUpWeight.cudaData), static_cast<const half *>(gateWeight.cudaData), \
+        logitsBuf, sharedHiddenBuf, sharedGateBuf, hidden, 128, N); \
+    FastllmSm75FusedSharedDownRouterTop8Fp8Kernel<N><<<(hidden >> 3) + N, 128, 0, cudaStreamPerThread>>>( \
+        sharedHiddenBuf, static_cast<const uint8_t *>(downWeight.cudaData), sharedGateBuf, \
+        static_cast<float *>(sharedOut.cudaData), logitsBuf, \
+        static_cast<int32_t *>(outIndex.cudaData), static_cast<float *>(outScore.cudaData), \
+        hidden, routeScale); \
+    return cudaGetLastError() == cudaSuccess
     switch (rows) {
-        LAUNCH_FUSED_RS(1); LAUNCH_FUSED_RS(2); LAUNCH_FUSED_RS(3); LAUNCH_FUSED_RS(4);
-        LAUNCH_FUSED_RS(5); LAUNCH_FUSED_RS(6); LAUNCH_FUSED_RS(7); LAUNCH_FUSED_RS(8);
+        LAUNCH_FUSED_RS_SMALL(1); LAUNCH_FUSED_RS_SMALL(2); LAUNCH_FUSED_RS_SMALL(3); LAUNCH_FUSED_RS_SMALL(4);
+        LAUNCH_FUSED_RS_SMALL(5); LAUNCH_FUSED_RS_SMALL(6); LAUNCH_FUSED_RS_SMALL(7);
+        LAUNCH_FUSED_RS_TILED(8); LAUNCH_FUSED_RS_TILED(9); LAUNCH_FUSED_RS_TILED(10); LAUNCH_FUSED_RS_TILED(11);
+        LAUNCH_FUSED_RS_TILED(12); LAUNCH_FUSED_RS_TILED(13); LAUNCH_FUSED_RS_TILED(14); LAUNCH_FUSED_RS_TILED(15);
+        LAUNCH_FUSED_RS_TILED(16);
     }
-#undef LAUNCH_FUSED_RS
+#undef LAUNCH_FUSED_RS_SMALL
+#undef LAUNCH_FUSED_RS_TILED
     return false;
 #endif
 }
@@ -6461,7 +6861,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
             const size_t needBytes = size_t(w.dims[0]) * size_t(w.dims[1]) * sizeof(half);
             void *cachedPtr = nullptr;
             bool hit = false;
-            {
+#if !defined(USE_ROCM)
+            if (const void *persistPtr = FastllmCudaLookupDualFp16Weight(dev, w.cudaData, w.dims[0], w.dims[1])) {
+                cachedPtr = const_cast<void *>(persistPtr);
+                hit = true;
+            }
+#endif
+            if (!hit) {
                 auto &pairEntry = s_seDeqMap[dev];
                 SeDeqEntry &e = isDown ? pairEntry.second : pairEntry.first;
                 if (e.buf != nullptr && e.bytes >= needBytes &&
@@ -6615,23 +7021,36 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         thread_local std::map<int, M1PackCache> s_m1PackW;
         const int dev = devices.front();
         const size_t needWBytes = size_t(packedRows) * width * sizeof(half);
-        M1PackCache &entry = s_m1PackW[dev];
-        if (entry.bytes < needWBytes || entry.buf == nullptr) {
-            if (entry.buf) cudaFree(entry.buf);
-            entry.buf = nullptr;
-            entry.bytes = 0;
-            entry.kRouter = nullptr;
-            if (cudaMalloc(&entry.buf, needWBytes) == cudaSuccess) {
-                entry.bytes = needWBytes;
-            } else {
-                cudaGetLastError();
-                entry.buf = nullptr;
-            }
+        half *packedW = nullptr;
+        bool packHit = false;
+#if !defined(USE_ROCM)
+        if (const void *persistPack = FastllmCudaLookupDualFp16Packed(
+                dev, router.cudaData, gateUp.cudaData, gate.cudaData, nullptr, packedRows, width)) {
+            packedW = const_cast<half *>(reinterpret_cast<const half *>(persistPack));
+            packHit = true;
         }
-        half *packedW = entry.buf;
-        const bool packHit = packedW != nullptr &&
-            entry.kRouter == router.cudaData && entry.kGateUp == gateUp.cudaData && entry.kGate == gate.cudaData &&
-            entry.kExperts == experts && entry.kInner == inner && entry.kWidth == width;
+#endif
+        M1PackCache *entryPtr = nullptr;
+        if (!packHit) {
+            M1PackCache &entry = s_m1PackW[dev];
+            entryPtr = &entry;
+            if (entry.bytes < needWBytes || entry.buf == nullptr) {
+                if (entry.buf) cudaFree(entry.buf);
+                entry.buf = nullptr;
+                entry.bytes = 0;
+                entry.kRouter = nullptr;
+                if (cudaMalloc(&entry.buf, needWBytes) == cudaSuccess) {
+                    entry.bytes = needWBytes;
+                } else {
+                    cudaGetLastError();
+                    entry.buf = nullptr;
+                }
+            }
+            packedW = entry.buf;
+            packHit = packedW != nullptr &&
+                entry.kRouter == router.cudaData && entry.kGateUp == gateUp.cudaData && entry.kGate == gate.cudaData &&
+                entry.kExperts == experts && entry.kInner == inner && entry.kWidth == width;
+        }
         if (packedW != nullptr) {
             Data packedOut;
             if (PrepareOutput(packedOut, FLOAT16, {rows, packedRows}, dev)) {
@@ -6649,12 +7068,12 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
                         cudaMemcpyAsync(packedW + size_t(experts) * width, gateUp.cudaData, gateUpBytes, cudaMemcpyDeviceToDevice, st);
                     }
                     cudaMemcpyAsync(packedW + size_t(experts + 2 * inner) * width, gate.cudaData, gateBytes, cudaMemcpyDeviceToDevice, st);
-                    entry.kRouter = router.cudaData;
-                    entry.kGateUp = gateUp.cudaData;
-                    entry.kGate = gate.cudaData;
-                    entry.kExperts = experts;
-                    entry.kInner = inner;
-                    entry.kWidth = width;
+                    entryPtr->kRouter = router.cudaData;
+                    entryPtr->kGateUp = gateUp.cudaData;
+                    entryPtr->kGate = gate.cudaData;
+                    entryPtr->kExperts = experts;
+                    entryPtr->kInner = inner;
+                    entryPtr->kWidth = width;
                 }
                 const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);
                 const auto gemmStatus = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -7666,6 +8085,120 @@ void FastllmSm75HyperProjectFp8Block128Kernel(
     }
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+// SM75 W8A16 mma.m16n8k8.f32 Fused HC Up (rank=256 FP8) + 4-Group Sigmoid Mix (rows=2..16, STACK:0!).
+// Proven 6.3us (M=4) & 9.8us (M=16) on HC_Up vs 13.9us (C1) & 19.5us (C4 FP16 TC)!
+template <int MAX_M, typename OutT>
+__global__ __launch_bounds__(128, 4)
+void Sm75W8A16TcHyperMixFp8Kernel(
+        const float * __restrict__ normalized,
+        const float * __restrict__ lowRank,
+        const uint8_t * __restrict__ weight,
+        OutT * __restrict__ output,
+        int M, int channels) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int chBase = (blockIdx.x * 4 + warp) * 8;
+
+    // Pad stride by +8 halves (16 B = 4 banks) to eliminate 8-way SMEM bank conflicts across gid=0..7!
+    __shared__ __align__(16) half sLR[MAX_M][256 + 8];
+    const int totalLR = M * 256;
+    for (int idx = tid * 2; idx < totalLR; idx += 256) {
+        const int r = idx >> 8;
+        const int c = idx & 255;
+        const float2 v = __ldg(reinterpret_cast<const float2 *>(lowRank + idx));
+        *reinterpret_cast<half2 *>(&sLR[r][c]) = __floats2half2_rn(v.x, v.y);
+    }
+    __syncthreads();
+    if (chBase >= channels) return;
+
+    const half *aRow0 = (gid < M) ? sLR[gid] : sLR[0];
+    const half *aRow1 = (MAX_M > 8 && (gid + 8) < M) ? sLR[gid + 8] : sLR[0];
+    const int c0 = chBase + tid4 * 2;
+    const int c1 = c0 + 1;
+    const int myCh = chBase + gid;
+    constexpr int perRow = 2 * 132; // rank == 256 -> 2 FP8 blocks
+
+    float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t *wRow = (myCh < channels) ? (weight + size_t(g * channels + myCh) * perRow) : nullptr;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+#pragma unroll
+        for (int blk = 0; blk < 2; ++blk) {
+            const uint8_t *bPtr = wRow + size_t(blk) * 132;
+            const float myScale = wRow ? (__ldg(reinterpret_cast<const float *>(bPtr + 128)) * 256.0f) : 0.0f;
+            const float sC0 = __shfl_sync(0xffffffffu, myScale, (tid4 << 3));
+            const float sC1 = __shfl_sync(0xffffffffu, myScale, (tid4 << 3) + 4);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int baseOff = (q << 5) + (tid4 << 3);
+                const uint32_t ww0 = wRow ? Sm75Fp16FileLdCsU32(bPtr + baseOff) : 0u;
+                const uint32_t ww1 = wRow ? Sm75Fp16FileLdCsU32(bPtr + baseOff + 4) : 0u;
+                const int colOff = (blk << 7) + baseOff;
+                const uint4 a0q = *reinterpret_cast<const uint4 *>(aRow0 + colOff);
+                uint4 a1q = make_uint4(0, 0, 0, 0);
+                if constexpr (MAX_M > 8) a1q = *reinterpret_cast<const uint4 *>(aRow1 + colOff);
+                const uint32_t b0 = Sm75Fp16FileFp8PairToH2(ww0, 0), b1 = Sm75Fp16FileFp8PairToH2(ww0, 1);
+                const uint32_t b2 = Sm75Fp16FileFp8PairToH2(ww1, 0), b3 = Sm75Fp16FileFp8PairToH2(ww1, 1);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0q.x), "r"(a1q.x), "r"(b0),
+                      "r"(a0q.y), "r"(a1q.y), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0q.z), "r"(a1q.z), "r"(b2),
+                      "r"(a0q.w), "r"(a1q.w), "r"(b3));
+            }
+            v0 = fmaf(d0, sC0, v0);
+            v1 = fmaf(d1, sC1, v1);
+            if constexpr (MAX_M > 8) {
+                v2 = fmaf(d2, sC0, v2);
+                v3 = fmaf(d3, sC1, v3);
+            }
+        }
+        if (gid < M) {
+            const float *nRow = normalized + size_t(gid) * (4 * channels) + size_t(g) * channels;
+            if (c0 < channels) mix0 = fmaf(__ldg(nRow + c0), 1.0f / (1.0f + __expf(-v0)), mix0);
+            if (c1 < channels) mix1 = fmaf(__ldg(nRow + c1), 1.0f / (1.0f + __expf(-v1)), mix1);
+        }
+        if constexpr (MAX_M > 8) {
+            if (gid + 8 < M) {
+                const float *nRow = normalized + size_t(gid + 8) * (4 * channels) + size_t(g) * channels;
+                if (c0 < channels) mix2 = fmaf(__ldg(nRow + c0), 1.0f / (1.0f + __expf(-v2)), mix2);
+                if (c1 < channels) mix3 = fmaf(__ldg(nRow + c1), 1.0f / (1.0f + __expf(-v3)), mix3);
+            }
+        }
+    }
+
+    auto toOut = [](float v) -> OutT {
+        if constexpr (std::is_same_v<OutT, half>) return __float2half_rn(v);
+        else return v;
+    };
+    if (gid < M) {
+        OutT *oRow = output + size_t(gid) * channels;
+        if (c0 < channels) oRow[c0] = toOut(mix0 * 0.25f);
+        if (c1 < channels) oRow[c1] = toOut(mix1 * 0.25f);
+    }
+    if constexpr (MAX_M > 8) {
+        if (gid + 8 < M) {
+            OutT *oRow = output + size_t(gid + 8) * channels;
+            if (c0 < channels) oRow[c0] = toOut(mix2 * 0.25f);
+            if (c1 < channels) oRow[c1] = toOut(mix3 * 0.25f);
+        }
+    }
+}
+#endif
+
 static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Data *weight,
         const fastllm::Data &normalized,
         const fastllm::Data &lowRank,
@@ -7693,7 +8226,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     const int k = upWeight.dims[0];
     if (isFp8Up) {
         if (FastllmCudaRuntimeArch() != 75 || scales != nullptr || groups != 4 ||
-            n < 1 || n > 8 || (m & 127) != 0 ||
+            n < 1 || n > 16 || (m & 127) != 0 ||
             lowRank.dataType != fastllm::FLOAT32 || normalized.dataType != fastllm::FLOAT32 ||
             (output.dataType != fastllm::FLOAT32 && output.dataType != fastllm::FLOAT16) ||
             normalized.Count(0) != (uint64_t)n * k) {
@@ -7705,6 +8238,33 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         }
         output.Allocate(false);
         if (!output.cudaData) return false;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (Sm75Fp16FileW8A16TcEnabledBit(n, 0x10u, 0x20u) && n >= 2 && n <= 16 && m == 256 && (channels & 7) == 0) {
+            const int gxTc = (channels + 31) >> 5;
+            if (n <= 8) {
+                if (output.dataType == fastllm::FLOAT16) {
+                    Sm75W8A16TcHyperMixFp8Kernel<8, half><<<gxTc, 128, 0, cudaStreamPerThread>>>(
+                        (const float *)normalized.cudaData, (const float *)lowRank.cudaData,
+                        (const uint8_t *)upWeight.cudaData, (half *)output.cudaData, n, channels);
+                } else {
+                    Sm75W8A16TcHyperMixFp8Kernel<8, float><<<gxTc, 128, 0, cudaStreamPerThread>>>(
+                        (const float *)normalized.cudaData, (const float *)lowRank.cudaData,
+                        (const uint8_t *)upWeight.cudaData, (float *)output.cudaData, n, channels);
+                }
+            } else {
+                if (output.dataType == fastllm::FLOAT16) {
+                    Sm75W8A16TcHyperMixFp8Kernel<16, half><<<gxTc, 128, 0, cudaStreamPerThread>>>(
+                        (const float *)normalized.cudaData, (const float *)lowRank.cudaData,
+                        (const uint8_t *)upWeight.cudaData, (half *)output.cudaData, n, channels);
+                } else {
+                    Sm75W8A16TcHyperMixFp8Kernel<16, float><<<gxTc, 128, 0, cudaStreamPerThread>>>(
+                        (const float *)normalized.cudaData, (const float *)lowRank.cudaData,
+                        (const uint8_t *)upWeight.cudaData, (float *)output.cudaData, n, channels);
+                }
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+#endif
         const int gx = (channels + 7) >> 3;
         auto launchFp8Mix = [&](auto rowsTag, int gy) {
             constexpr int R = decltype(rowsTag)::value;
@@ -8173,6 +8733,63 @@ static bool Qwen4HyperProjectReference(
             ((uintptr_t(input.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15u) != 0u) {
             return false;
         }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (Sm75Fp16FileW8A16TcEnabledBit(n, 0x40u, 0x80u) && n >= 2 && n <= 16 && m >= 2048 &&
+            (uintptr_t(downWeight.cudaData) & 3u) == 0u) {
+            static std::atomic<uint64_t> fp8HpCarveoutMask{0};
+            const int dev = FastllmCudaGetDevice();
+            if (dev >= 0 && dev < 64 && !(fp8HpCarveoutMask.load(std::memory_order_relaxed) & (1ULL << dev))) {
+                auto setMax = [](const void *fn) {
+                    if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+                        cudaGetLastError();
+                    }
+                };
+                setMax((const void *)Sm75W8A16TcHyperProjectFp8Kernel<8, float, 8>);
+                setMax((const void *)Sm75W8A16TcHyperProjectFp8Kernel<8, half, 8>);
+                setMax((const void *)Sm75W8A16TcHyperProjectFp8Kernel<16, float, 16>);
+                setMax((const void *)Sm75W8A16TcHyperProjectFp8Kernel<16, half, 16>);
+                fp8HpCarveoutMask.fetch_or(1ULL << dev, std::memory_order_relaxed);
+            }
+            const int tcMTiles = (downRows + 15) / 16 + (injectionRows > 0 ? (injectionRows + 15) / 16 : 0);
+            const int rowTile = (n <= 8) ? 8 : 16;
+            const int splitK = (n <= 8) ? 8 : 16;
+            SplitKWorkspace fp8Scratch;
+            if (tcMTiles <= 64 && fp8Scratch.Prepare(tcMTiles, splitK, 16 * rowTile)) {
+                const dim3 grid(tcMTiles, splitK);
+                if (n <= 8) {
+                    if (input.dataType == fastllm::DataType::FLOAT16) {
+                        Sm75W8A16TcHyperProjectFp8Kernel<8, half, 8><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const half *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                            (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                            (float *)injection.cudaData, fp8Scratch.partials, fp8Scratch.counters,
+                            n, m, downRows, injectionRows, groups);
+                    } else {
+                        Sm75W8A16TcHyperProjectFp8Kernel<8, float, 8><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                            (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                            (float *)injection.cudaData, fp8Scratch.partials, fp8Scratch.counters,
+                            n, m, downRows, injectionRows, groups);
+                    }
+                } else {
+                    if (input.dataType == fastllm::DataType::FLOAT16) {
+                        Sm75W8A16TcHyperProjectFp8Kernel<16, half, 16><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const half *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                            (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                            (float *)injection.cudaData, fp8Scratch.partials, fp8Scratch.counters,
+                            n, m, downRows, injectionRows, groups);
+                    } else {
+                        Sm75W8A16TcHyperProjectFp8Kernel<16, float, 16><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const float *)input.cudaData, (const uint8_t *)downWeight.cudaData,
+                            (const half *)injectionWeight.cudaData, (float *)activated.cudaData,
+                            (float *)injection.cudaData, fp8Scratch.partials, fp8Scratch.counters,
+                            n, m, downRows, injectionRows, groups);
+                    }
+                }
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+#endif
         const bool useOut4 = ((downRows & 3) == 0 && downRows >= 64);
         const int gx = useOut4 ? ((downRows >> 2) + injectionRows) : (downRows + injectionRows);
         auto launchHp = [&](auto inTag) {

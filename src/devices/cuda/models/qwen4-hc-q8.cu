@@ -13,6 +13,8 @@
 #include <type_traits>
 #include <unordered_map>
 
+extern const void *FastllmCudaLookupDualFp16Weight(int dev, const void *fp8Src, int k, int m);
+
 // Q8_0 HC projections. Keeps exact target int8 codes and FP16 scales unchanged.
 // On SM80+, TryPackedHyperRead uses bit-identical tiled planar Q8_0 layouts with
 // FP16 Tensor Core MMA (exact lossless int8 -> fp16 unpack) and PDL overlap across
@@ -935,13 +937,31 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
 #else
     if (FastllmCudaRuntimeArch() < 70) return nullptr;
     if (w.dataType == FP8_E4M3_BLOCK_128 && w.dims.size() == 2 &&
-        w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0 &&
-        PrepareOutput(scratch, FLOAT16, w.dims, device)) {
-        FastllmCudaFP8E4M3Block128ToHalfScaled(
-            static_cast<const uint8_t *>(w.cudaData), scratch.cudaData,
-            w.dims[0], w.dims[1]);
-        checkCudaErrors("HC FP8B128 prefill weights", cudaGetLastError());
-        return &scratch;
+        w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0) {
+        if (const void *persistPtr = ::FastllmCudaLookupDualFp16Weight(device, w.cudaData, w.dims[0], w.dims[1])) {
+            scratch.FreeSpace();
+            scratch.isFake = false;
+            scratch.cudaDataBorrowed = true;
+            scratch.multiDeviceData = false;
+            scratch.dataDevice = DataDevice::CUDA;
+            scratch.dataDeviceIds = {device};
+            scratch.dataType = DataType::FLOAT16;
+            scratch.UpdateUnitSize();
+            scratch.dims = w.dims;
+            scratch.strides = {size_t(w.dims[1]), 1};
+            scratch.expansionDims.clear();
+            scratch.expansionSize = size_t(w.dims[0]) * size_t(w.dims[1]);
+            scratch.expansionBytes = scratch.expansionSize * sizeof(half);
+            scratch.cudaData = const_cast<void *>(persistPtr);
+            return &scratch;
+        }
+        if (PrepareOutput(scratch, FLOAT16, w.dims, device)) {
+            FastllmCudaFP8E4M3Block128ToHalfScaled(
+                static_cast<const uint8_t *>(w.cudaData), scratch.cudaData,
+                w.dims[0], w.dims[1]);
+            checkCudaErrors("HC FP8B128 prefill weights", cudaGetLastError());
+            return &scratch;
+        }
     }
     if (w.dataType != DATA_GGUF_FORMAT || w.ggmlType != GGML_TYPE_Q8_0 || w.dims.size() != 2 ||
         w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[1] % 32 ||

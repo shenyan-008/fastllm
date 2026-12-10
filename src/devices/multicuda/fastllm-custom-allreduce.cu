@@ -470,28 +470,28 @@ __global__ void FastllmCustomScalarMaxUint64Kernel(CustomArPointers data,
     if (lane == 0) output[row] = value;
 }
 
-// 4-GPU 1-Barrier 16-Byte Posted-Push FP16 AllReduce (for count <= 16384, count % 8 == 0).
+// 4-GPU 1-Barrier 16-Byte Posted-Push FP16 AllReduce (for count <= 32768, count % 8 == 0; up to 16 rows x 2048!).
 // Eliminates start barrier + PCIe non-posted P2P reads; uses 3 rotating frames & __ldcg local loads.
 struct CustomArPush16BFlag4 {
-    alignas(128) uint32_t arrive[3][8][4];
-    alignas(128) uint32_t step[8];
+    alignas(128) uint32_t arrive[3][16][4];
+    alignas(128) uint32_t step[16];
 };
 struct CustomArCombineFlag4 {
-    alignas(128) uint32_t arrive[3][8][4];
-    alignas(128) uint32_t localReady[3][8];
-    alignas(128) uint32_t step[8][4];
+    alignas(128) uint32_t arrive[3][16][4];
+    alignas(128) uint32_t localReady[3][16];
+    alignas(128) uint32_t step[16][4];
 };
 struct CustomArPush16BPtrs4 { char *buf[4]; };
 struct CustomArPush16BFlagPtrs4 { CustomArPush16BFlag4 *flag[4]; };
 struct CustomArCombineFlagPtrs4 { CustomArCombineFlag4 *flag[4]; };
-constexpr size_t kCustomArPush16BSlotBytes = 32768 + 128;
+constexpr size_t kCustomArPush16BSlotBytes = 65536 + 128;
 constexpr size_t kCustomArPush16BFrameBytes = kCustomArPush16BSlotBytes * 4;
 constexpr size_t kCustomArPairFrameBytes = 131072; // 128 KiB -> fits up to 60 rows of [4, 256] FP16 + float2 ML
 
-// 4-GPU Device-Only PIX P2P Broadcast (up to 256 KiB, 16B aligned, 3 rotating frames).
-// Eliminates NCCL host-proxy wakeup (~1.3-1.6ms stall) inside CUDA Graphs.
+// 4-GPU Device-Only PIX P2P Broadcast (up to 512 KiB = 16 rows x 8192 FP32, 16B aligned, 3 rotating frames).
+// Eliminates NCCL host-proxy wakeup (~1.3-1.6ms stall) inside CUDA Graphs for both C1..C2 and C4!
 constexpr int kCustomBcastBlocks = 16;
-constexpr size_t kCustomBcastFrameBytes = 262144;
+constexpr size_t kCustomBcastFrameBytes = 524288;
 struct CustomArBcastFlag4 {
     alignas(128) uint32_t arrive[3][kCustomBcastBlocks];
     alignas(128) uint32_t ack[3][kCustomBcastBlocks][4];
@@ -1134,6 +1134,7 @@ __global__ __launch_bounds__(32, 4)
 void FastllmCustomPushFastTop1MergeMultiRowKernel4(
         const uint2 * __restrict__ partials, int numChunks, int vocabOffset, int rows,
         int32_t * __restrict__ outTokenIds,
+        float * __restrict__ outTokenFloats,
         char * __restrict__ localBuf,
         char * __restrict__ peerBufA, char * __restrict__ peerBufB, char * __restrict__ peerBufC,
         CustomArPush16BFlag4 * __restrict__ flagA,
@@ -1204,6 +1205,7 @@ void FastllmCustomPushFastTop1MergeMultiRowKernel4(
         mergeOne(p2, bestId, bestVal);
         mergeOne(p3, bestId, bestVal);
         outTokenIds[lane] = bestId;
+        if (outTokenFloats) outTokenFloats[lane] = static_cast<float>(bestId);
     }
 }
 
@@ -3447,14 +3449,14 @@ bool LaunchRegisteredCustomAr(CustomArState &state, CustomArPointers rankData,
     }
     if (state.push16BReady && state.devices.size() == 4 &&
         dataType == fastllm::DataType::FLOAT16 &&
-        count > 0 && count <= 16384 && (count % 8) == 0) {
+        count > 0 && count <= 32768 && (count % 8) == 0) {
         static const bool allowPush16B = []() {
             const char *e = std::getenv("FASTLLM_DISABLE_PUSH16B_AR");
             return !(e && e[0] == '1');
         }();
         if (allowPush16B) {
             const int packedCount = count / 8;
-            const int pushGrid = std::max(1, std::min(8, (packedCount + 255) / 256));
+            const int pushGrid = std::max(1, std::min(16, (packedCount + 255) / 256));
             FastllmCustomPush16BFp16Kernel4<<<pushGrid, 256, 0, cudaStreamPerThread>>>(
                 reinterpret_cast<const half *>(data),
                 reinterpret_cast<half *>(dest),
@@ -5459,7 +5461,7 @@ bool FastllmCudaCustomAllReduce(void *data, void *dest, int count,
 // zero host barriers, zero D2D staging memcpy. Used by eager small-batch TP4 steps (e.g. MTP draft).
 bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count,
                                      int dataType, int deviceId) {
-    if (dataType != fastllm::DataType::FLOAT16 || count <= 0 || count > 16384 || (count & 7) != 0) {
+    if (dataType != fastllm::DataType::FLOAT16 || count <= 0 || count > 32768 || (count & 7) != 0) {
         return false;
     }
     if (!data || !dest || (((uintptr_t)data | (uintptr_t)dest) & 15u) != 0) {
@@ -5483,7 +5485,7 @@ bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count,
     }
     if (rank < 0) return false;
     const int packedCount = count / 8;
-    const int pushGrid = std::max(1, std::min(8, (packedCount + 255) / 256));
+    const int pushGrid = std::max(1, std::min(16, (packedCount + 255) / 256));
     FastllmCustomPush16BFp16Kernel4<<<pushGrid, 256, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const half *>(data),
         reinterpret_cast<half *>(dest),
@@ -5522,7 +5524,7 @@ bool FastllmCudaCustomPush16BCombineRmsNorm4(
         void *normalizedHalfOut, int rows, int groups, int groupChannels,
         float eps, int shardRank, int deviceId) {
     if (!blockIn || !hyperInput || !injection || !normWeight || !residualOut || !normalizedOut ||
-        rows <= 0 || rows > 8 || groups != 4 || groupChannels != 2048 ||
+        rows <= 0 || rows > 16 || groups != 4 || groupChannels != 2048 ||
         (shardRank >= 0 && shardRank >= 4)) {
         return false;
     }
@@ -5696,7 +5698,8 @@ bool FastllmCudaCustomPushTop1Merge4(const void *localTop2, int vocabOffset,
 }
 
 bool FastllmCudaCustomPushFastTop1Verify4(const float *logits, int width, int vocabOffset, int rows,
-                                          void *partialsBuf, void *outTokenIds, int deviceId) {
+                                          void *partialsBuf, void *outTokenIds, int deviceId,
+                                          void *outTokenFloats) {
     if (!logits || !partialsBuf || !outTokenIds || width <= 0 || rows <= 0 || rows > 32) return false;
     CustomArState &state = GetCustomArState();
     if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
@@ -5716,6 +5719,7 @@ bool FastllmCudaCustomPushFastTop1Verify4(const float *logits, int width, int vo
     FastllmCustomPushFastTop1MergeMultiRowKernel4<<<1, 32, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const uint2 *>(partialsBuf), numChunks, vocabOffset, rows,
         reinterpret_cast<int32_t *>(outTokenIds),
+        reinterpret_cast<float *>(outTokenFloats),
         state.hcPushPtrs.buf[rank],
         state.hcPushPtrs.buf[rA], state.hcPushPtrs.buf[rB], state.hcPushPtrs.buf[rC],
         state.hcPushFlags.flag[rA], state.hcPushFlags.flag[rB], state.hcPushFlags.flag[rC],

@@ -25,6 +25,14 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
         const Data &input, const Data &indices, const Data &scores,
         const Data &sharedFp32, Data &middle, Data &output,
         Data **weights, int count, int parallelLayer);
+bool FastllmCudaSm75SmallBatchNvfp4MoeAddSharedFp16WithJoin(
+        const Data &input, const Data &indices, const Data &scores,
+        const Data &sharedFp32, Data &middle, Data &output,
+        Data **weights, int count, int parallelLayer);
+bool FastllmCudaSm75SmallBatchBf16MoeAddSharedFp16WithJoin(
+        const Data &input, const Data &indices, const Data &scores,
+        const Data &sharedFp32, Data &middle, Data &output,
+        Data **weights, int count, int parallelLayer);
 }
 bool FastllmCudaCanTryNvfp4MoeAddShared(
         const fastllm::Data &input, fastllm::Data **weights, int count);
@@ -43,6 +51,12 @@ bool FastllmCudaTryNvfp4MarlinAddShared(
 bool FastllmCudaQwen4MoeJoinFloat16(
         const float *routed, const float *shared, void *output, int count);
 bool FastllmCudaSm75TensorCoreMoeAddShared(
+        const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared,
+        fastllm::Data &output, fastllm::Data **weights, int weightsBatch);
+bool FastllmCudaCanUseSm75Nvfp4TcPrefill(
+        const fastllm::Data &input, fastllm::Data **weights, int weightsBatch);
+bool FastllmCudaSm75Nvfp4TensorCoreMoeAddShared(
         const fastllm::Data &input, const fastllm::Data &index,
         const fastllm::Data &score, const fastllm::Data &shared,
         fastllm::Data &output, fastllm::Data **weights, int weightsBatch);
@@ -196,12 +210,15 @@ namespace fastllm {
         qwen4::ResidentExpertPrefill expertPrefill;
         Data *sharedTarget = &sharedOutput;
         bool fusedRoutedMain = false;
+        const bool sm75Nvfp4TcPrefill = !prepared && !qwen4MtpDecodeEquivalentTarget &&
+            executionMode == ExecutionMode::Gpu && fp16Reduction && gpuPrefill &&
+            FastllmCudaCanUseSm75Nvfp4TcPrefill(flattened, moeWeights.data(), (int)moeWeights.size());
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
             if (fp16Reduction && gpuPrefill && flattened.dims[0] > 64 && FastllmCudaRuntimeArch() == 75) {
                 if (output.cudaDataBorrowed && output.cudaData && output.dataType == FLOAT16 &&
                     output.Count(0) == flattened.Count(0) &&
                     moeWeights.size() >= 4 && moeWeights[2] != nullptr &&
-                    moeWeights[2]->dataType == DataType::FP8_E4M3) {
+                    (moeWeights[2]->dataType == DataType::FP8_E4M3 || sm75Nvfp4TcPrefill)) {
                     output.Resize(flattened.dims);
                     sharedTarget = &output;
                 } else {
@@ -222,7 +239,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         bool usedFusedRouterShared = false;
         if (!prepared && !projectedShared && flattened.dims.size() == 2 &&
-            flattened.dims[0] >= 1 && flattened.dims[0] <= 8 &&
+            flattened.dims[0] >= 1 && flattened.dims[0] <= 16 &&
             FastllmCudaQwen4FusedRouterSharedFp8(
                 flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"],
@@ -346,7 +363,7 @@ namespace fastllm {
         Data &localOutput = (bf16Reduction || fp16Reduction) ? accumulator : output;
         Data &routedOutput = direct ? localOutput : routed;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
+        if (direct && !prepared && !sm75Nvfp4TcPrefill && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
             executionMode == ExecutionMode::Gpu &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,
                                    bf16Reduction ? BFLOAT16 : (fp16Reduction ? FLOAT16 : FLOAT32), output, w1, w2)) {
@@ -361,10 +378,18 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
             sharedOutput.dataType == FLOAT32 &&
-            FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(expertInput, index, score, sharedOutput,
-                                                             w1, output, moeWeights.data(),
-                                                             (int)moeWeights.size(),
-                                                             usedFusedRouterShared ? -1 : deviceLayer)) {
+            (FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(expertInput, index, score, sharedOutput,
+                                                               w1, output, moeWeights.data(),
+                                                               (int)moeWeights.size(),
+                                                               usedFusedRouterShared ? -1 : deviceLayer) ||
+             FastllmCudaSm75SmallBatchNvfp4MoeAddSharedFp16WithJoin(expertInput, index, score, sharedOutput,
+                                                                    w1, output, moeWeights.data(),
+                                                                    (int)moeWeights.size(),
+                                                                    usedFusedRouterShared ? -1 : deviceLayer) ||
+             FastllmCudaSm75SmallBatchBf16MoeAddSharedFp16WithJoin(expertInput, index, score, sharedOutput,
+                                                                   w1, output, moeWeights.data(),
+                                                                   (int)moeWeights.size(),
+                                                                   usedFusedRouterShared ? -1 : deviceLayer))) {
             const auto mT3 = subNow();
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
@@ -392,7 +417,7 @@ namespace fastllm {
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
             moeWeights.size() >= 4 && moeWeights[2] != nullptr &&
-            moeWeights[2]->dataType == DataType::FP8_E4M3 &&
+            (moeWeights[2]->dataType == DataType::FP8_E4M3 || sm75Nvfp4TcPrefill) &&
             (sharedTarget->dataType == FLOAT32 || sharedTarget->dataType == FLOAT16)) {
             const bool swapInPlace = (sharedTarget == &sharedOutput && sharedOutput.dataType == FLOAT16 &&
                                       output.cudaData == nullptr && output.cpuData == nullptr &&
@@ -410,9 +435,14 @@ namespace fastllm {
             };
             if (swapInPlace) moveOwnedData(output, sharedOutput);
             const Data &sharedArg = (sharedTarget == &output || swapInPlace) ? output : *sharedTarget;
-            if (FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
-                                                      output, moeWeights.data(),
-                                                      (int)moeWeights.size())) {
+            const bool ranSm75Tc = sm75Nvfp4TcPrefill
+                ? FastllmCudaSm75Nvfp4TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
+                                                             output, moeWeights.data(),
+                                                             (int)moeWeights.size())
+                : FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
+                                                        output, moeWeights.data(),
+                                                        (int)moeWeights.size());
+            if (ranSm75Tc) {
                 const auto mT3 = subNow();
                 if (!usedFusedRouterShared) FastllmCudaGraphMarkParallelJoin(deviceLayer);
                 output.Reshape(input.dims);
