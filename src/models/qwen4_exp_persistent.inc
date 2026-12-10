@@ -7,8 +7,14 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
     using Clock = std::chrono::steady_clock;
 
     static constexpr size_t kStagingBytes = size_t(8) << 20;
+    static constexpr size_t kImportRankStagingBytes = size_t(8) << 20;
     static constexpr size_t kMaxWriteQueue = 16;
     static constexpr int kDefaultDrainTimeoutMs = 60000;
+
+    static uint64_t SteadyNowNs() {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count());
+    }
 
     static uint64_t ReadMemAvailableBytes() {
         FILE *f = std::fopen("/proc/meminfo", "r");
@@ -134,6 +140,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
     struct ExportState {
         int issued = 0;
+        int mtpIssued = 0;
         Json::array kv;
         std::string parentKey;
         int parentLen = 0;
@@ -201,8 +208,16 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
     // Reusable pinned staging buffers + lowest-priority copy streams.
     void *exportPinned = nullptr;
     void *importPinned = nullptr;
+    std::vector<void *> rankImportPinned;
+    std::vector<std::array<void *, 2>> rankImportEvents;
     std::vector<void *> copyStreams;
     std::vector<int> copyStreamDevices;
+
+    // Decode-yield scheduling state (keeps background D2H off PLX PCIe during active MTP3 decode).
+    bool exportYieldDecode = true;
+    int exportYieldMaxMs = 30000;
+    std::atomic<uint64_t> lastDecodeActivityNs{0};
+    std::atomic<bool> decodeBusy{false};
 
     // Write thread state.
     std::mutex writeMutex;
@@ -246,6 +261,84 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         policy = Env("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto");
         diskLimit = EnvU64("FASTLLM_PREFIX_CACHE_DISK_BYTES", uint64_t(256) << 30);
         restoreTimeoutMs = EnvInt("FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS", 100000);
+        const std::string yieldEnv = Env("FASTLLM_PREFIX_EXPORT_YIELD_DECODE", "1");
+        exportYieldDecode = (yieldEnv != "0" && yieldEnv != "false" && yieldEnv != "off");
+        exportYieldMaxMs = EnvInt("FASTLLM_PREFIX_EXPORT_YIELD_MAX_MS", 30000);
+    }
+
+    void NotifyDecodeActivity(bool active) {
+        if (active) {
+            lastDecodeActivityNs.store(SteadyNowNs(), std::memory_order_relaxed);
+            decodeBusy.store(true, std::memory_order_release);
+        } else {
+            decodeBusy.store(false, std::memory_order_release);
+            lastDecodeActivityNs.store(0, std::memory_order_release);
+            writeCv.notify_all();
+        }
+    }
+
+    void MarkPromptEndGrace() {
+        if (!exportYieldDecode) return;
+        lastDecodeActivityNs.store(SteadyNowNs(), std::memory_order_relaxed);
+    }
+
+    bool HasLowKvFreeHeadroom() const {
+        const auto ranks = Ranks();
+        if (ranks.empty() || !ranks[0] || !ranks[0]->servingCache) return false;
+        for (int l = 0; l < model->block_cnt; ++l) {
+            if (model->IsLinearAttentionLayer(l)) continue;
+            if (!ranks[0]->IsActiveFullAttentionLayer(l)) continue;
+            auto &kPool = ranks[0]->servingCache->layers[l].first;
+            if (!kPool || kPool->maxPages <= 0) continue;
+            std::unique_lock<std::mutex> lock(kPool->pageIndexLocker, std::try_to_lock);
+            if (!lock.owns_lock()) return false;
+            return kPool->FreePageCount() * 4 < kPool->maxPages;
+        }
+        return false;
+    }
+
+    bool ShouldYieldToDecode(Clock::time_point waitStart) const {
+        if (!exportYieldDecode) return false;
+        if (admissionClosed.load(std::memory_order_acquire) ||
+            stopping.load(std::memory_order_acquire) ||
+            abortExport.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - waitStart).count();
+        if (waitedMs >= exportYieldMaxMs) return false;
+        if (HasLowKvFreeHeadroom()) return false;
+        const uint64_t nowNs = SteadyNowNs();
+        const uint64_t lastNs = lastDecodeActivityNs.load(std::memory_order_acquire);
+        const bool busy = decodeBusy.load(std::memory_order_acquire);
+        if (busy) {
+            // Safety cap: if decodeBusy was not explicitly cleared for >2s, resume export.
+            if (lastNs > 0 && nowNs > lastNs && (nowNs - lastNs) > 2000000000ULL) return false;
+            return true;
+        }
+        return lastNs > 0 && nowNs > lastNs && (nowNs - lastNs) < 80000000ULL;
+    }
+
+    void WaitForDecodeIdle(Clock::time_point waitStart) {
+        if (!exportYieldDecode) return;
+        while (ShouldYieldToDecode(waitStart)) {
+            std::unique_lock<std::mutex> lock(writeMutex);
+            if (writeQueue.size() >= 4 || reclaimWaiters > 0 ||
+                admissionClosed.load(std::memory_order_acquire) ||
+                stopping.load(std::memory_order_acquire) ||
+                abortExport.load(std::memory_order_acquire)) {
+                return;
+            }
+            writeCv.wait_for(lock, std::chrono::milliseconds(20), [this]() {
+                return admissionClosed.load(std::memory_order_acquire) ||
+                       stopping.load(std::memory_order_acquire) ||
+                       abortExport.load(std::memory_order_acquire) ||
+                       reclaimWaiters > 0 ||
+                       writeQueue.size() >= 4 ||
+                       (!decodeBusy.load(std::memory_order_acquire) &&
+                        lastDecodeActivityNs.load(std::memory_order_acquire) == 0);
+            });
+        }
     }
 
     ~Qwen4PersistentCache() {
@@ -433,12 +526,20 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             Check(exportPinned != nullptr && importPinned != nullptr, "qwen4_ssd_pinned_alloc_failed");
             copyStreams.resize(ranks.size(), nullptr);
             copyStreamDevices.resize(ranks.size(), 0);
+            rankImportPinned.resize(ranks.size(), nullptr);
+            rankImportEvents.resize(ranks.size(), {nullptr, nullptr});
             for (size_t r = 0; r < ranks.size(); ++r) {
                 const int dev = RankDevice(r, ranks[r]);
                 copyStreamDevices[r] = dev;
                 FastllmCudaSetDevice(dev);
                 copyStreams[r] = FastllmCudaStreamCreateLowestPriority();
                 Check(copyStreams[r] != nullptr, "qwen4_ssd_copy_stream_failed");
+                rankImportPinned[r] = FastllmCudaHostMalloc(kImportRankStagingBytes);
+                Check(rankImportPinned[r] != nullptr, "qwen4_ssd_rank_pinned_alloc_failed");
+                rankImportEvents[r][0] = FastllmCudaEventCreate();
+                rankImportEvents[r][1] = FastllmCudaEventCreate();
+                Check(rankImportEvents[r][0] != nullptr && rankImportEvents[r][1] != nullptr,
+                      "qwen4_ssd_rank_event_alloc_failed");
             }
 
             if (model->threadTpState) {
@@ -742,6 +843,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             std::lock_guard<std::mutex> lock(writeMutex);
             writeQueue.push_back(std::move(job));
         }
+        if (promptEnd) {
+            MarkPromptEndGrace();
+        }
         writeCv.notify_one();
     }
 
@@ -771,6 +875,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             if (wasBusy) {
                 abortExport.store(true, std::memory_order_release);
                 writeIdleCv.notify_all();
+                writeCv.notify_all();
             }
         }
         const bool hadQueued = !dropped.empty();
@@ -921,6 +1026,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         if (st.parentAdopted || st.issued > 0 || st.parentKey.empty() || st.parentLen <= 0) return;
         st.parentAdopted = true;
         try {
+            const int pageLen = std::max(1, GetPageLen());
             auto reader = store->BeginRead();
             Json parent = reader.LoadManifest(st.parentKey, storeIdentity);
             if (!parent.is_object() || parent["length"].int_value() != st.parentLen ||
@@ -929,30 +1035,58 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                 !parent["kv"].is_array()) {
                 return;
             }
-            int covered = 0;
+            int qsaCovered = 0;
+            int mtpCovered = 0;
+            bool hasMtpBundles = false;
             for (const auto &b : parent["kv"].array_items()) {
-                if (b["begin"].int_value() != covered || b["tokens"].int_value() <= 0) return;
-                covered += b["tokens"].int_value();
+                const std::string bKind = b["kind"].is_string() ? b["kind"].string_value() : "";
+                const int bBegin = b["begin"].int_value();
+                const int bTok = b["tokens"].int_value();
+                if (bTok <= 0 || (bTok % pageLen) != 0) return;
+                if (bKind == "mtp") {
+                    if (bBegin != mtpCovered) return;
+                    mtpCovered += bTok;
+                    hasMtpBundles = true;
+                } else {
+                    if (bBegin != qsaCovered) return;
+                    qsaCovered += bTok;
+                }
             }
-            if (covered != st.parentLen) return;
+            if (qsaCovered != st.parentLen) return;
+            if (hasMtpBundles) {
+                const Json &sp = parent["speculative"];
+                if (!sp.is_object() || sp["kind"].string_value() != "mtp" ||
+                    sp["draft_identity"].string_value() != draftIdentity ||
+                    mtpCovered > st.parentLen) {
+                    return;
+                }
+            }
             st.kv = parent["kv"].array_items();
             st.issued = st.parentLen;
-            PrefixCacheDebug("[Prefix SSD] Qwen4 adopted parent KV manifest: len=%d bundles=%zu.\n",
-                             st.parentLen, st.kv.size());
+            st.mtpIssued = mtpCovered;
+            PrefixCacheDebug("[Prefix SSD] Qwen4 adopted parent KV manifest: len=%d mtp_len=%d bundles=%zu.\n",
+                             st.parentLen, st.mtpIssued, st.kv.size());
         } catch (const std::exception &) {
             // Parent not yet on SSD or evicted; export full KV range cleanly.
         }
     }
 
     void ExportCheckpoint(WriteJob &job) {
+        const auto exportWaitStart = Clock::now();
+        WaitForDecodeIdle(exportWaitStart);
         const auto tStart = Clock::now();
         auto checkAborted = [&]() -> bool {
             return abortExport.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire);
         };
+        if (checkAborted()) {
+            writesSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         Qwen4CudaDeviceGuard devGuard;
         auto &st = *job.exportState;
         if (st.failed.load(std::memory_order_acquire)) {
             st.issued = 0;
+            st.mtpIssued = 0;
             st.kv.clear();
             st.parentAdopted = false;
             st.failed.store(false, std::memory_order_release);
@@ -980,9 +1114,16 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
         const int startPage = st.issued / pageLen;
         const int endPage = job.length / pageLen;
-        // Release already-persisted parent KV pages immediately so they never pin VRAM.
+        const bool useMtpDelta = DiskPrefixV5Enabled() && !job.mtpLeases.empty() && job.mtpKvTokens > 0 &&
+                                 st.mtpIssued <= (job.mtpKvTokens / pageLen) * pageLen &&
+                                 (st.mtpIssued % pageLen) == 0;
+        // Release already-persisted parent KV & MTP pages immediately so they never pin VRAM.
         if (startPage > 0) {
             for (auto &l : job.targetLeases) l->ReleaseUpTo(size_t(startPage));
+        }
+        if (useMtpDelta && st.mtpIssued > 0) {
+            const int mtpStartPage = st.mtpIssued / pageLen;
+            for (auto &l : job.mtpLeases) l->ReleaseUpTo(size_t(mtpStartPage));
         }
 
         // For large deltas (>=32K tokens), wait for any prior async V5 commit to flush to disk
@@ -1017,9 +1158,11 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             }
             const uint64_t estKvBytes = uint64_t(deltaTokens) * uint64_t(qsaLayers) *
                 (2ULL * uint64_t(globalKvHeads) * headBytes + uint64_t(idxBlockBytes) / uint64_t(ratio));
-            const uint64_t estMtpBytes = (!job.mtpLeases.empty() && job.mtpKvTokens > 0)
-                ? uint64_t(job.mtpKvTokens) * (2ULL * uint64_t(globalKvHeads) * headBytes + uint64_t(idxBlockBytes) / uint64_t(ratio))
-                : 0ULL;
+            const int mtpDeltaTokens = (!job.mtpLeases.empty() && job.mtpKvTokens > 0)
+                ? (useMtpDelta ? std::max(0, job.mtpKvTokens - st.mtpIssued) : job.mtpKvTokens)
+                : 0;
+            const uint64_t estMtpBytes = uint64_t(mtpDeltaTokens) *
+                (2ULL * uint64_t(globalKvHeads) * headBytes + uint64_t(idxBlockBytes) / uint64_t(ratio));
             const uint64_t estTotal = estKvBytes + estMtpBytes + (uint64_t(256) << 20);
             const uint64_t reserveBytes = uint64_t(3) << 30;
             const uint64_t avail = ReadMemAvailableBytes();
@@ -1041,14 +1184,17 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
         // 1. Export incremental target QSA KV + Indexer bundles [st.issued .. job.length).
         const int origIssued = st.issued;
+        const int origMtpIssued = st.mtpIssued;
         const size_t origKvSize = st.kv.size();
         auto rollbackSt = [&]() {
             st.issued = origIssued;
+            st.mtpIssued = origMtpIssued;
             st.kv.resize(origKvSize);
         };
         const int bundlePages = std::max(1, 512 / pageLen);
         std::vector<uint8_t> tmpPage;
         for (int pBegin = startPage; pBegin < endPage; pBegin += bundlePages) {
+            WaitForDecodeIdle(exportWaitStart);
             if (checkAborted()) {
                 rollbackSt();
                 writesSkipped.fetch_add(1, std::memory_order_relaxed);
@@ -1281,140 +1427,341 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                 std::memcpy(specPacked.data() + hidOff, r0Mtp->deferredTargetHidden.cpuData, hidBytes);
             }
 
-            // 3b. MTP K & V canonical [kvTok, globalKvHeads, headDim].
-            size_t mtpKOff = 0, mtpKBytes = 0, mtpVOff = 0, mtpVBytes = 0;
-            size_t mtpIdxOff = 0, mtpIdxBytes = 0;
             std::vector<std::shared_ptr<PageLease>> mtpSide[2];
             for (const auto &l : job.mtpLeases) mtpSide[l->side].push_back(l);
 
-            for (int side = 0; side < 2; ++side) {
-                const size_t segOff = specPacked.size();
-                const size_t segBytes = size_t(kvTok) * globalKvHeads * headBytes;
-                specPacked.resize(segOff + segBytes, 0);
-                uint8_t *dstBase = reinterpret_cast<uint8_t *>(specPacked.data() + segOff);
-                std::set<std::pair<int, int>> covered;
-                for (const auto &lease : mtpSide[side]) {
-                    const std::pair<int, int> keyCov{lease->kvHeadStart, lease->kvShardHalf};
-                    if (!covered.insert(keyCov).second) continue;
-                    const int tokOffInPage = (lease->kvShardHalf == 1) ? (pageLen / 2) : 0;
-                    const int batchPages = 64;
-                    for (int pStart = 0; pStart < mtpPages; pStart += batchPages) {
-                        if (checkAborted()) {
-                            rollbackSt();
-                            writesSkipped.fetch_add(1, std::memory_order_relaxed);
-                            PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP KV copy (len=%d).\n", job.length);
-                            return;
+            if (useMtpDelta) {
+                // V5 incremental MTP KV+Idx bundles appended into st.kv (immutable append-only chain),
+                // keeping per-turn stateBlobs constant (~64 MiB) so V5 ping-pong slots never spill!
+                const int fullMtpPages = kvTok / pageLen;
+                const int fullMtpTokens = fullMtpPages * pageLen;
+                const int mtpStartPage = st.mtpIssued / pageLen;
+                const int mtpBundlePages = std::max(1, 2048 / pageLen);
+                std::vector<uint8_t> deplanared(size_t(rowsPerPage) * std::max<size_t>(1, idxBlockBytes));
+
+                for (int pBegin = mtpStartPage; pBegin < fullMtpPages; pBegin += mtpBundlePages) {
+                    WaitForDecodeIdle(exportWaitStart);
+                    if (checkAborted()) {
+                        rollbackSt();
+                        writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                        PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during incremental MTP KV copy (len=%d).\n", job.length);
+                        return;
+                    }
+                    const int pCount = std::min(mtpBundlePages, fullMtpPages - pBegin);
+                    const int tokBegin = pBegin * pageLen;
+                    const int tokCount = pCount * pageLen;
+                    std::vector<char> bundlePayload;
+                    Json::array segments;
+
+                    for (int side = 0; side < 2; ++side) {
+                        const size_t segOff = bundlePayload.size();
+                        const size_t segBytes = size_t(tokCount) * globalKvHeads * headBytes;
+                        bundlePayload.resize(segOff + segBytes, 0);
+                        uint8_t *dstBase = reinterpret_cast<uint8_t *>(bundlePayload.data() + segOff);
+                        std::set<std::pair<int, int>> covered;
+                        for (const auto &lease : mtpSide[side]) {
+                            const std::pair<int, int> keyCov{lease->kvHeadStart, lease->kvShardHalf};
+                            if (!covered.insert(keyCov).second) continue;
+                            const int tokOffInPage = (lease->kvShardHalf == 1) ? (pageLen / 2) : 0;
+                            tmpPage.resize(size_t(pCount) * lease->physPageBytes);
+                            CopyGpuPagesBatchToHost(lease->rank, lease->device,
+                                                    static_cast<const uint8_t *>(lease->pool->cudaData),
+                                                    lease->ids.data() + pBegin, pCount,
+                                                    lease->physPageBytes, tmpPage.data());
+                            for (int bi = 0; bi < pCount; ++bi) {
+                                const uint8_t *pageData = tmpPage.data() + size_t(bi) * lease->physPageBytes;
+                                for (int tp = 0; tp < lease->physPageLen; ++tp) {
+                                    const int logTok = bi * pageLen + tokOffInPage + tp;
+                                    const size_t srcOff = size_t(tp) * lease->localKvHeads * headBytes;
+                                    const size_t dstOff = (size_t(logTok) * globalKvHeads + lease->kvHeadStart) * headBytes;
+                                    std::memcpy(dstBase + dstOff, pageData + srcOff,
+                                                size_t(lease->localKvHeads) * headBytes);
+                                }
+                            }
                         }
-                        const int take = std::min(batchPages, mtpPages - pStart);
-                        tmpPage.resize(size_t(take) * lease->physPageBytes);
-                        CopyGpuPagesBatchToHost(lease->rank, lease->device,
-                                                static_cast<const uint8_t *>(lease->pool->cudaData),
-                                                lease->ids.data() + pStart, take,
-                                                lease->physPageBytes, tmpPage.data());
-                        for (int bi = 0; bi < take; ++bi) {
-                            const int pi = pStart + bi;
-                            const uint8_t *pageData = tmpPage.data() + size_t(bi) * lease->physPageBytes;
-                            const int validPageTok = (pi + 1 == mtpPages) ? lastPageLen : pageLen;
+                        segments.push_back(Json::object{
+                            {"side", side}, {"offset", double(segOff)}, {"bytes", double(segBytes)},
+                        });
+
+                        if (side == 0 && idxBlockBytes > 0 && !mtpSide[0].empty() && mtpSide[0].front()->hasAux) {
+                            const auto &kLease = mtpSide[0].front();
+                            const size_t auxOff = bundlePayload.size();
+                            const size_t auxBytes = size_t(pCount) * rowsPerPage * idxBlockBytes;
+                            bundlePayload.resize(auxOff + auxBytes, 0);
+                            uint8_t *auxDst = reinterpret_cast<uint8_t *>(bundlePayload.data() + auxOff);
+                            tmpPage.resize(size_t(pCount) * kLease->auxPageBytes);
+                            CopyGpuPagesBatchToHost(kLease->rank, kLease->device,
+                                                    static_cast<const uint8_t *>(kLease->pool->auxiliaryPages->cudaData),
+                                                    kLease->ids.data() + pBegin, pCount,
+                                                    kLease->auxPageBytes, tmpPage.data());
+                            for (int bi = 0; bi < pCount; ++bi) {
+                                const uint8_t *pageData = tmpPage.data() + size_t(bi) * kLease->auxPageBytes;
+                                if (int8Idx) {
+                                    DeplanarInt8AuxPage(pageData, rowsPerPage, auxDst + size_t(bi) * rowsPerPage * 132);
+                                } else {
+                                    std::memcpy(auxDst + size_t(bi) * kLease->auxPageBytes, pageData, kLease->auxPageBytes);
+                                }
+                            }
+                            segments.push_back(Json::object{
+                                {"side", 2}, {"offset", double(auxOff)}, {"bytes", double(auxBytes)},
+                            });
+                        }
+                    }
+
+                    for (auto &l : job.mtpLeases) l->ReleaseUpTo(size_t(pBegin + pCount));
+                    auto chunks = writer.StoreBytes(bundlePayload.size(), [&](size_t off, char *out, size_t n) {
+                        std::memcpy(out, bundlePayload.data() + off, n);
+                    });
+                    st.kv.push_back(Json::object{
+                        {"kind", "mtp"},
+                        {"begin", tokBegin},
+                        {"tokens", tokCount},
+                        {"bytes", double(bundlePayload.size())},
+                        {"segments", segments},
+                        {"chunks", chunks},
+                    });
+                    st.mtpIssued = tokBegin + tokCount;
+                }
+
+                // 3b. Partial final MTP page [fullMtpTokens .. kvTok) (<= pageLen-1 tokens, ~134 KiB).
+                const int tailTokens = kvTok - fullMtpTokens;
+                size_t tailKOff = 0, tailKBytes = 0, tailVOff = 0, tailVBytes = 0;
+                size_t tailIdxOff = 0, tailIdxBytes = 0;
+                if (tailTokens > 0) {
+                    for (int side = 0; side < 2; ++side) {
+                        const size_t segOff = specPacked.size();
+                        const size_t segBytes = size_t(tailTokens) * globalKvHeads * headBytes;
+                        specPacked.resize(segOff + segBytes, 0);
+                        uint8_t *dstBase = reinterpret_cast<uint8_t *>(specPacked.data() + segOff);
+                        std::set<std::pair<int, int>> covered;
+                        for (const auto &lease : mtpSide[side]) {
+                            const std::pair<int, int> keyCov{lease->kvHeadStart, lease->kvShardHalf};
+                            if (!covered.insert(keyCov).second) continue;
+                            const int tokOffInPage = (lease->kvShardHalf == 1) ? (pageLen / 2) : 0;
+                            tmpPage.resize(lease->physPageBytes);
+                            CopyGpuPagesBatchToHost(lease->rank, lease->device,
+                                                    static_cast<const uint8_t *>(lease->pool->cudaData),
+                                                    lease->ids.data() + fullMtpPages, 1,
+                                                    lease->physPageBytes, tmpPage.data());
                             for (int tp = 0; tp < lease->physPageLen; ++tp) {
                                 const int inPage = tokOffInPage + tp;
-                                if (inPage >= validPageTok) break;
-                                const int logTok = pi * pageLen + inPage;
+                                if (inPage >= tailTokens) break;
                                 const size_t srcOff = size_t(tp) * lease->localKvHeads * headBytes;
-                                const size_t dstOff = (size_t(logTok) * globalKvHeads + lease->kvHeadStart) * headBytes;
-                                std::memcpy(dstBase + dstOff, pageData + srcOff,
+                                const size_t dstOff = (size_t(inPage) * globalKvHeads + lease->kvHeadStart) * headBytes;
+                                std::memcpy(dstBase + dstOff, tmpPage.data() + srcOff,
                                             size_t(lease->localKvHeads) * headBytes);
                             }
                         }
-                    }
-                }
-                if (side == 0) { mtpKOff = segOff; mtpKBytes = segBytes; }
-                else { mtpVOff = segOff; mtpVBytes = segBytes; }
+                        if (side == 0) { tailKOff = segOff; tailKBytes = segBytes; }
+                        else { tailVOff = segOff; tailVBytes = segBytes; }
 
-                // 3c. MTP Indexer completed blocks (kvTok / ratio).
-                if (side == 0 && idxBlockBytes > 0 && !mtpSide[0].empty() && mtpSide[0].front()->hasAux) {
-                    const auto &kLease = mtpSide[0].front();
-                    const int totalBlocks = kvTok / ratio;
-                    mtpIdxOff = specPacked.size();
-                    mtpIdxBytes = size_t(totalBlocks) * idxBlockBytes;
-                    specPacked.resize(mtpIdxOff + mtpIdxBytes, 0);
-                    uint8_t *auxDst = reinterpret_cast<uint8_t *>(specPacked.data() + mtpIdxOff);
-                    std::vector<uint8_t> deplanared(size_t(rowsPerPage) * idxBlockBytes);
-                    int writtenBlocks = 0;
-                    const int batchPages = 64;
-                    for (int pStart = 0; pStart < mtpPages && writtenBlocks < totalBlocks; pStart += batchPages) {
-                        if (checkAborted()) {
-                            rollbackSt();
-                            writesSkipped.fetch_add(1, std::memory_order_relaxed);
-                            PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP idx copy (len=%d).\n", job.length);
-                            return;
-                        }
-                        const int take = std::min(batchPages, mtpPages - pStart);
-                        tmpPage.resize(size_t(take) * kLease->auxPageBytes);
-                        CopyGpuPagesBatchToHost(kLease->rank, kLease->device,
-                                                static_cast<const uint8_t *>(kLease->pool->auxiliaryPages->cudaData),
-                                                kLease->ids.data() + pStart, take,
-                                                kLease->auxPageBytes, tmpPage.data());
-                        for (int bi = 0; bi < take && writtenBlocks < totalBlocks; ++bi) {
-                            const uint8_t *pageData = tmpPage.data() + size_t(bi) * kLease->auxPageBytes;
-                            const int takeBlocks = std::min(rowsPerPage, totalBlocks - writtenBlocks);
+                        const int tailIdxBlocks = tailTokens / ratio;
+                        if (side == 0 && tailIdxBlocks > 0 && idxBlockBytes > 0 &&
+                            !mtpSide[0].empty() && mtpSide[0].front()->hasAux) {
+                            const auto &kLease = mtpSide[0].front();
+                            tailIdxOff = specPacked.size();
+                            tailIdxBytes = size_t(tailIdxBlocks) * idxBlockBytes;
+                            specPacked.resize(tailIdxOff + tailIdxBytes, 0);
+                            tmpPage.resize(kLease->auxPageBytes);
+                            CopyGpuPagesBatchToHost(kLease->rank, kLease->device,
+                                                    static_cast<const uint8_t *>(kLease->pool->auxiliaryPages->cudaData),
+                                                    kLease->ids.data() + fullMtpPages, 1,
+                                                    kLease->auxPageBytes, tmpPage.data());
                             if (int8Idx) {
-                                DeplanarInt8AuxPage(pageData, rowsPerPage, deplanared.data());
-                                std::memcpy(auxDst + size_t(writtenBlocks) * 132, deplanared.data(),
-                                            size_t(takeBlocks) * 132);
+                                DeplanarInt8AuxPage(tmpPage.data(), rowsPerPage, deplanared.data());
+                                std::memcpy(specPacked.data() + tailIdxOff, deplanared.data(),
+                                            size_t(tailIdxBlocks) * 132);
                             } else {
-                                std::memcpy(auxDst + size_t(writtenBlocks) * idxBlockBytes, pageData,
-                                            size_t(takeBlocks) * idxBlockBytes);
+                                std::memcpy(specPacked.data() + tailIdxOff, tmpPage.data(), tailIdxBytes);
                             }
-                            writtenBlocks += takeBlocks;
                         }
                     }
                 }
-            }
-            job.mtpLeases.clear();
+                job.mtpLeases.clear();
 
-            // 3d. MTP QSA tail keys & positions ((kvTok % ratio) rows, always 3 for pageLen%4==0).
-            const int mtpTailRows = kvTok % ratio;
-            size_t tailKeyOff = 0, tailKeyBytes = 0, tailPosOff = 0, tailPosBytes = 0;
-            Json::array tailPosDimsJson;
-            if (mtpTailRows > 0) {
-                const auto &att = r0Mtp->attentionState;
-                auto itTk = att.indexerTailKeyTensors.find(model->block_cnt);
-                auto itTp = att.indexerTailPositionTensors.find(model->block_cnt);
-                Check(itTk != att.indexerTailKeyTensors.end() && itTk->second &&
-                      itTp != att.indexerTailPositionTensors.end() && itTp->second,
-                      "qwen4_ssd_mtp_tail_missing");
-                auto dumpSmallTensor = [&](const Data &t, size_t &outOff, size_t &outBytes) {
-                    outOff = specPacked.size();
-                    outBytes = t.GetBytes();
-                    specPacked.resize(outOff + outBytes);
-                    if (t.dataDevice == DataDevice::CUDA && t.cudaData) {
-                        const int dev0 = !t.dataDeviceIds.empty() ? t.dataDeviceIds.front() : RankDevice(0, ranks[0]);
-                        CopyGpuPageToHost(0, dev0, t.cudaData, specPacked.data() + outOff, outBytes);
-                    } else {
-                        Check(t.cpuData != nullptr, "qwen4_ssd_mtp_tail_cpu_null");
-                        std::memcpy(specPacked.data() + outOff, t.cpuData, outBytes);
-                    }
+                // 3c. MTP QSA tail keys & positions ((kvTok % ratio) rows, always 3 for pageLen%4==0).
+                const int mtpTailRows = kvTok % ratio;
+                size_t tailKeyOff = 0, tailKeyBytes = 0, tailPosOff = 0, tailPosBytes = 0;
+                Json::array tailPosDimsJson;
+                if (mtpTailRows > 0) {
+                    const auto &att = r0Mtp->attentionState;
+                    auto itTk = att.indexerTailKeyTensors.find(model->block_cnt);
+                    auto itTp = att.indexerTailPositionTensors.find(model->block_cnt);
+                    Check(itTk != att.indexerTailKeyTensors.end() && itTk->second &&
+                          itTp != att.indexerTailPositionTensors.end() && itTp->second,
+                          "qwen4_ssd_mtp_tail_missing");
+                    auto dumpSmallTensor = [&](const Data &t, size_t &outOff, size_t &outBytes) {
+                        outOff = specPacked.size();
+                        outBytes = t.GetBytes();
+                        specPacked.resize(outOff + outBytes);
+                        if (t.dataDevice == DataDevice::CUDA && t.cudaData) {
+                            const int dev0 = !t.dataDeviceIds.empty() ? t.dataDeviceIds.front() : RankDevice(0, ranks[0]);
+                            CopyGpuPageToHost(0, dev0, t.cudaData, specPacked.data() + outOff, outBytes);
+                        } else {
+                            Check(t.cpuData != nullptr, "qwen4_ssd_mtp_tail_cpu_null");
+                            std::memcpy(specPacked.data() + outOff, t.cpuData, outBytes);
+                        }
+                    };
+                    dumpSmallTensor(*itTk->second, tailKeyOff, tailKeyBytes);
+                    dumpSmallTensor(*itTp->second, tailPosOff, tailPosBytes);
+                    for (int d : itTp->second->dims) tailPosDimsJson.push_back(d);
+                }
+
+                specObj = Json::object{
+                    {"kind", "mtp"},
+                    {"format", "delta_v2"},
+                    {"tokens", job.length},
+                    {"kv_tokens", kvTok},
+                    {"kv_bundle_tokens", fullMtpTokens},
+                    {"draft_identity", draftIdentity},
+                    {"deferred_position", r0Mtp->deferredPosition},
+                    {"hidden_offset", double(hidOff)}, {"hidden_bytes", double(hidBytes)},
+                    {"tail_begin", fullMtpTokens},
+                    {"tail_tokens", tailTokens},
+                    {"tail_k_offset", double(tailKOff)}, {"tail_k_bytes", double(tailKBytes)},
+                    {"tail_v_offset", double(tailVOff)}, {"tail_v_bytes", double(tailVBytes)},
+                    {"tail_idx_offset", double(tailIdxOff)}, {"tail_idx_bytes", double(tailIdxBytes)},
+                    {"tail_rows", mtpTailRows},
+                    {"tail_key_offset", double(tailKeyOff)}, {"tail_key_bytes", double(tailKeyBytes)},
+                    {"tail_pos_offset", double(tailPosOff)}, {"tail_pos_bytes", double(tailPosBytes)},
+                    {"tail_pos_dims", tailPosDimsJson},
                 };
-                dumpSmallTensor(*itTk->second, tailKeyOff, tailKeyBytes);
-                dumpSmallTensor(*itTp->second, tailPosOff, tailPosBytes);
-                for (int d : itTp->second->dims) tailPosDimsJson.push_back(d);
-            }
+            } else {
+                // Legacy flat MTP KV export (for V4 store compatibility).
+                size_t mtpKOff = 0, mtpKBytes = 0, mtpVOff = 0, mtpVBytes = 0;
+                size_t mtpIdxOff = 0, mtpIdxBytes = 0;
 
-            specObj = Json::object{
-                {"kind", "mtp"},
-                {"tokens", job.length}, // V4 SelfCheckFunctional requires tokens == length
-                {"kv_tokens", kvTok},
-                {"draft_identity", draftIdentity},
-                {"deferred_position", r0Mtp->deferredPosition},
-                {"hidden_offset", double(hidOff)}, {"hidden_bytes", double(hidBytes)},
-                {"k_offset", double(mtpKOff)}, {"k_bytes", double(mtpKBytes)},
-                {"v_offset", double(mtpVOff)}, {"v_bytes", double(mtpVBytes)},
-                {"idx_offset", double(mtpIdxOff)}, {"idx_bytes", double(mtpIdxBytes)},
-                {"tail_rows", mtpTailRows},
-                {"tail_key_offset", double(tailKeyOff)}, {"tail_key_bytes", double(tailKeyBytes)},
-                {"tail_pos_offset", double(tailPosOff)}, {"tail_pos_bytes", double(tailPosBytes)},
-                {"tail_pos_dims", tailPosDimsJson},
-            };
+                for (int side = 0; side < 2; ++side) {
+                    const size_t segOff = specPacked.size();
+                    const size_t segBytes = size_t(kvTok) * globalKvHeads * headBytes;
+                    specPacked.resize(segOff + segBytes, 0);
+                    uint8_t *dstBase = reinterpret_cast<uint8_t *>(specPacked.data() + segOff);
+                    std::set<std::pair<int, int>> covered;
+                    for (const auto &lease : mtpSide[side]) {
+                        const std::pair<int, int> keyCov{lease->kvHeadStart, lease->kvShardHalf};
+                        if (!covered.insert(keyCov).second) continue;
+                        const int tokOffInPage = (lease->kvShardHalf == 1) ? (pageLen / 2) : 0;
+                        const int batchPages = 64;
+                        for (int pStart = 0; pStart < mtpPages; pStart += batchPages) {
+                            WaitForDecodeIdle(exportWaitStart);
+                            if (checkAborted()) {
+                                rollbackSt();
+                                writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                                PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP KV copy (len=%d).\n", job.length);
+                                return;
+                            }
+                            const int take = std::min(batchPages, mtpPages - pStart);
+                            tmpPage.resize(size_t(take) * lease->physPageBytes);
+                            CopyGpuPagesBatchToHost(lease->rank, lease->device,
+                                                    static_cast<const uint8_t *>(lease->pool->cudaData),
+                                                    lease->ids.data() + pStart, take,
+                                                    lease->physPageBytes, tmpPage.data());
+                            for (int bi = 0; bi < take; ++bi) {
+                                const int pi = pStart + bi;
+                                const uint8_t *pageData = tmpPage.data() + size_t(bi) * lease->physPageBytes;
+                                const int validPageTok = (pi + 1 == mtpPages) ? lastPageLen : pageLen;
+                                for (int tp = 0; tp < lease->physPageLen; ++tp) {
+                                    const int inPage = tokOffInPage + tp;
+                                    if (inPage >= validPageTok) break;
+                                    const int logTok = pi * pageLen + inPage;
+                                    const size_t srcOff = size_t(tp) * lease->localKvHeads * headBytes;
+                                    const size_t dstOff = (size_t(logTok) * globalKvHeads + lease->kvHeadStart) * headBytes;
+                                    std::memcpy(dstBase + dstOff, pageData + srcOff,
+                                                size_t(lease->localKvHeads) * headBytes);
+                                }
+                            }
+                        }
+                    }
+                    if (side == 0) { mtpKOff = segOff; mtpKBytes = segBytes; }
+                    else { mtpVOff = segOff; mtpVBytes = segBytes; }
+
+                    // 3c. MTP Indexer completed blocks (kvTok / ratio).
+                    if (side == 0 && idxBlockBytes > 0 && !mtpSide[0].empty() && mtpSide[0].front()->hasAux) {
+                        const auto &kLease = mtpSide[0].front();
+                        const int totalBlocks = kvTok / ratio;
+                        mtpIdxOff = specPacked.size();
+                        mtpIdxBytes = size_t(totalBlocks) * idxBlockBytes;
+                        specPacked.resize(mtpIdxOff + mtpIdxBytes, 0);
+                        uint8_t *auxDst = reinterpret_cast<uint8_t *>(specPacked.data() + mtpIdxOff);
+                        std::vector<uint8_t> deplanared(size_t(rowsPerPage) * idxBlockBytes);
+                        int writtenBlocks = 0;
+                        const int batchPages = 64;
+                        for (int pStart = 0; pStart < mtpPages && writtenBlocks < totalBlocks; pStart += batchPages) {
+                            WaitForDecodeIdle(exportWaitStart);
+                            if (checkAborted()) {
+                                rollbackSt();
+                                writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                                PrefixCacheInfo("[Prefix SSD] Qwen4 export yielded during MTP idx copy (len=%d).\n", job.length);
+                                return;
+                            }
+                            const int take = std::min(batchPages, mtpPages - pStart);
+                            tmpPage.resize(size_t(take) * kLease->auxPageBytes);
+                            CopyGpuPagesBatchToHost(kLease->rank, kLease->device,
+                                                    static_cast<const uint8_t *>(kLease->pool->auxiliaryPages->cudaData),
+                                                    kLease->ids.data() + pStart, take,
+                                                    kLease->auxPageBytes, tmpPage.data());
+                            for (int bi = 0; bi < take && writtenBlocks < totalBlocks; ++bi) {
+                                const uint8_t *pageData = tmpPage.data() + size_t(bi) * kLease->auxPageBytes;
+                                const int takeBlocks = std::min(rowsPerPage, totalBlocks - writtenBlocks);
+                                if (int8Idx) {
+                                    DeplanarInt8AuxPage(pageData, rowsPerPage, deplanared.data());
+                                    std::memcpy(auxDst + size_t(writtenBlocks) * 132, deplanared.data(),
+                                                size_t(takeBlocks) * 132);
+                                } else {
+                                    std::memcpy(auxDst + size_t(writtenBlocks) * idxBlockBytes, pageData,
+                                                size_t(takeBlocks) * idxBlockBytes);
+                                }
+                                writtenBlocks += takeBlocks;
+                            }
+                        }
+                    }
+                }
+                job.mtpLeases.clear();
+
+                // 3d. MTP QSA tail keys & positions ((kvTok % ratio) rows, always 3 for pageLen%4==0).
+                const int mtpTailRows = kvTok % ratio;
+                size_t tailKeyOff = 0, tailKeyBytes = 0, tailPosOff = 0, tailPosBytes = 0;
+                Json::array tailPosDimsJson;
+                if (mtpTailRows > 0) {
+                    const auto &att = r0Mtp->attentionState;
+                    auto itTk = att.indexerTailKeyTensors.find(model->block_cnt);
+                    auto itTp = att.indexerTailPositionTensors.find(model->block_cnt);
+                    Check(itTk != att.indexerTailKeyTensors.end() && itTk->second &&
+                          itTp != att.indexerTailPositionTensors.end() && itTp->second,
+                          "qwen4_ssd_mtp_tail_missing");
+                    auto dumpSmallTensor = [&](const Data &t, size_t &outOff, size_t &outBytes) {
+                        outOff = specPacked.size();
+                        outBytes = t.GetBytes();
+                        specPacked.resize(outOff + outBytes);
+                        if (t.dataDevice == DataDevice::CUDA && t.cudaData) {
+                            const int dev0 = !t.dataDeviceIds.empty() ? t.dataDeviceIds.front() : RankDevice(0, ranks[0]);
+                            CopyGpuPageToHost(0, dev0, t.cudaData, specPacked.data() + outOff, outBytes);
+                        } else {
+                            Check(t.cpuData != nullptr, "qwen4_ssd_mtp_tail_cpu_null");
+                            std::memcpy(specPacked.data() + outOff, t.cpuData, outBytes);
+                        }
+                    };
+                    dumpSmallTensor(*itTk->second, tailKeyOff, tailKeyBytes);
+                    dumpSmallTensor(*itTp->second, tailPosOff, tailPosBytes);
+                    for (int d : itTp->second->dims) tailPosDimsJson.push_back(d);
+                }
+
+                specObj = Json::object{
+                    {"kind", "mtp"},
+                    {"tokens", job.length}, // V4 SelfCheckFunctional requires tokens == length
+                    {"kv_tokens", kvTok},
+                    {"draft_identity", draftIdentity},
+                    {"deferred_position", r0Mtp->deferredPosition},
+                    {"hidden_offset", double(hidOff)}, {"hidden_bytes", double(hidBytes)},
+                    {"k_offset", double(mtpKOff)}, {"k_bytes", double(mtpKBytes)},
+                    {"v_offset", double(mtpVOff)}, {"v_bytes", double(mtpVBytes)},
+                    {"idx_offset", double(mtpIdxOff)}, {"idx_bytes", double(mtpIdxBytes)},
+                    {"tail_rows", mtpTailRows},
+                    {"tail_key_offset", double(tailKeyOff)}, {"tail_key_bytes", double(tailKeyBytes)},
+                    {"tail_pos_offset", double(tailPosOff)}, {"tail_pos_bytes", double(tailPosBytes)},
+                    {"tail_pos_dims", tailPosDimsJson},
+                };
+            }
         } else if (snapOf(0)->state.mtpState && snapOf(0)->state.mtpState->dflashSession) {
             const auto &draft = snapOf(0)->state.mtpState->dflashSession->proposal;
             if (draft.committedTokens == job.length && !draft.draftKeyValues.empty()) {
@@ -1817,6 +2164,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         ctx->prefixRestore.phase = PrefixCacheRestoreStatus::Reading;
         ctx->prefixRestore.tier = PrefixCacheRestoreStatus::SSD;
         ctx->prefixRestore.candidateTokens = best->length;
+        SetRequestStatusPhase(ctx->requestId, "cache_restore", "qwen4_ssd_restore_begin");
         readCv.notify_one();
     }
 
@@ -1960,109 +2308,364 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             }
         }
 
-        // Bump-allocated pinned H2D staging helper: pipelines up to 8 MiB of pages across all ranks
-        // without ever overwriting an in-flight async DMA buffer!
-        size_t importPinnedCursor = 0;
-        auto flushImportStreams = [&]() {
-            if (importPinnedCursor == 0) return;
-            for (size_t r = 0; r < rankCount; ++r) {
-                FastllmCudaSetDevice(copyStreamDevices[r]);
-                FastllmCudaStreamSynchronize(copyStreams[r]);
+        // Per-rank double-buffered pinned H2D staging (2 x 4 MiB per rank) with async CUDA events.
+        // Eliminates cross-rank sync stalls and enables true CPU-pack || PCIe-H2D overlap.
+        struct RankH2DRing {
+            uint8_t *base = nullptr;
+            size_t halfBytes = 0;
+            void *stream = nullptr;
+            void *events[2] = {nullptr, nullptr};
+            bool inFlight[2] = {false, false};
+            int active = 0;
+            size_t cursor = 0;
+
+            uint8_t *Alloc(size_t bytes) {
+                const size_t aligned = (bytes + 255u) & ~size_t(255u);
+                if (aligned > halfBytes) {
+                    throw std::runtime_error("qwen4_ssd_import_staging_small");
+                }
+                if (cursor + aligned > halfBytes) {
+                    Flip();
+                }
+                uint8_t *ptr = base + size_t(active) * halfBytes + cursor;
+                cursor += aligned;
+                return ptr;
             }
-            importPinnedCursor = 0;
-        };
-        auto allocImportSlot = [&](size_t bytes) -> uint8_t * {
-            Check(bytes <= kStagingBytes, "qwen4_ssd_import_staging_small");
-            const size_t aligned = (bytes + 255u) & ~size_t(255u);
-            if (importPinnedCursor + aligned > kStagingBytes) {
-                flushImportStreams();
+            void Flip() {
+                if (cursor > 0) {
+                    FastllmCudaEventRecord(events[active], stream);
+                    inFlight[active] = true;
+                }
+                active ^= 1;
+                cursor = 0;
+                if (inFlight[active]) {
+                    FastllmCudaEventSynchronize(events[active]);
+                    inFlight[active] = false;
+                }
             }
-            uint8_t *ptr = static_cast<uint8_t *>(importPinned) + importPinnedCursor;
-            importPinnedCursor += aligned;
-            return ptr;
+            void Drain() {
+                if (cursor > 0) {
+                    FastllmCudaEventRecord(events[active], stream);
+                    inFlight[active] = true;
+                    cursor = 0;
+                }
+                for (int h = 0; h < 2; ++h) {
+                    if (inFlight[h]) {
+                        FastllmCudaEventSynchronize(events[h]);
+                        inFlight[h] = false;
+                    }
+                }
+                FastllmCudaStreamSynchronize(stream);
+            }
         };
 
-        // 1. Stream KV bundles from SSD -> scatter to every active rank's GPU pages + auxiliaryPages.
-        const auto &kvBundles = state["kv"].array_items();
+        auto packKvPage = [&](uint8_t *dstPinned, const uint8_t *srcBase,
+                              int pageInBundle, int validPageTok,
+                              int physPageLen, int tokOffInPage,
+                              int kvHeadStart, int localKvHeads) {
+            if (validPageTok >= pageLen && localKvHeads == 1 && globalKvHeads == 2 && headBytes == 256) {
+                const uint8_t *srcTok = srcBase + (size_t(pageInBundle * pageLen + tokOffInPage) * 2 + size_t(kvHeadStart)) * 256;
+                uint8_t *dstTok = dstPinned;
+                for (int tp = 0; tp < physPageLen; ++tp) {
+                    std::memcpy(dstTok, srcTok, 256);
+                    dstTok += 256;
+                    srcTok += 512;
+                }
+                return;
+            }
+            if (validPageTok < pageLen) {
+                std::memset(dstPinned, 0, size_t(physPageLen) * size_t(localKvHeads) * headBytes);
+            }
+            const size_t copyBytes = size_t(localKvHeads) * headBytes;
+            const size_t tokStride = size_t(globalKvHeads) * headBytes;
+            for (int tp = 0; tp < physPageLen; ++tp) {
+                const int inPage = tokOffInPage + tp;
+                if (inPage >= validPageTok) break;
+                const int logTok = pageInBundle * pageLen + inPage;
+                const size_t srcOff = size_t(logTok) * tokStride + size_t(kvHeadStart) * headBytes;
+                std::memcpy(dstPinned + size_t(tp) * copyBytes, srcBase + srcOff, copyBytes);
+            }
+        };
+
+        // 1. Partition state["kv"] into Target QSA bundles and optional V5 incremental MTP bundles.
+        const auto &allKvBundles = state["kv"].array_items();
+        std::vector<const Json *> qsaBundles;
+        std::vector<const Json *> mtpBundles;
+        qsaBundles.reserve(allKvBundles.size());
         int coveredTokens = 0;
-        std::vector<char> bundleBuf;
-        for (const auto &bundle : kvBundles) {
+        int mtpBundleCoveredTokens = 0;
+        for (const auto &bundle : allKvBundles) {
+            const std::string bKind = bundle["kind"].is_string() ? bundle["kind"].string_value() : "";
             const int tokBegin = bundle["begin"].int_value();
             const int tokCount = bundle["tokens"].int_value();
-            const size_t bundleBytes = size_t(bundle["bytes"].number_value());
-            Check(tokBegin == coveredTokens && tokCount > 0 && (tokCount % pageLen) == 0 &&
-                  tokBegin + tokCount <= length, "qwen4_ssd_import_bundle_range");
-            bundleBuf.resize(bundleBytes);
-            reader->ReadBytes(bundle["chunks"], bundleBytes, [&](size_t off, const char *p, size_t n) {
-                std::memcpy(bundleBuf.data() + off, p, n);
-            });
-            const int pBegin = tokBegin / pageLen;
-            const int pCount = tokCount / pageLen;
+            Check(tokCount > 0 && (tokCount % pageLen) == 0, "qwen4_ssd_import_bundle_range");
+            if (bKind == "mtp") {
+                Check(tokBegin == mtpBundleCoveredTokens && tokBegin + tokCount <= length,
+                      "qwen4_ssd_import_mtp_bundle_range");
+                mtpBundleCoveredTokens += tokCount;
+                mtpBundles.push_back(&bundle);
+            } else {
+                Check(tokBegin == coveredTokens && tokBegin + tokCount <= length,
+                      "qwen4_ssd_import_bundle_range");
+                coveredTokens += tokCount;
+                qsaBundles.push_back(&bundle);
+            }
+        }
+        Check(coveredTokens == length, "qwen4_ssd_import_kv_incomplete");
 
-            for (const auto &seg : bundle["segments"].array_items()) {
-                const int layer = seg["layer"].int_value();
-                const int side = seg["side"].int_value();
-                const size_t segOff = size_t(seg["offset"].number_value());
-                const size_t segBytes = size_t(seg["bytes"].number_value());
-                Check(layer >= 0 && layer < model->block_cnt && !model->IsLinearAttentionLayer(layer) &&
-                      segOff + segBytes <= bundleBytes, "qwen4_ssd_import_segment_bounds");
-                const uint8_t *srcBase = reinterpret_cast<const uint8_t *>(bundleBuf.data() + segOff);
+        // Build ~32 MiB windows of Target QSA bundles and pipeline reader->ReadBytes on the main thread
+        // concurrently with 4-rank parallel unpack + coalesced contiguous-page H2D transfers!
+        std::vector<int> qsaLayers;
+        for (int l = 0; l < model->block_cnt; ++l) {
+            if (!model->IsLinearAttentionLayer(l)) qsaLayers.push_back(l);
+        }
+        struct QsaWindowItem {
+            int pBegin = 0;
+            int pCount = 0;
+            std::vector<char> data;
+            // indexed by [layer][side(0=K, 1=V, 2=Idx)]
+            std::vector<std::array<const uint8_t *, 3>> segPtrs;
+        };
+        struct QsaPageRef {
+            int itemIdx = 0;
+            int pageInItem = 0;
+            int globalPage = 0;
+        };
+        struct QsaWindow {
+            std::vector<QsaWindowItem> items;
+            std::vector<QsaPageRef> pages;
+        };
 
-                if (side == 0 || side == 1) {
-                    const size_t expectBytes = size_t(tokCount) * globalKvHeads * headBytes;
-                    Check(segBytes == expectBytes, "qwen4_ssd_import_kv_seg_size");
-                    for (size_t r = 0; r < rankCount; ++r) {
-                        if (!ranks[r]->IsActiveFullAttentionLayer(layer)) continue;
+        std::vector<std::pair<size_t, size_t>> qsaWinRanges;
+        {
+            const size_t kWindowMaxBytes = size_t(32) << 20;
+            size_t bi = 0;
+            while (bi < qsaBundles.size()) {
+                size_t end = bi;
+                size_t acc = 0;
+                while (end < qsaBundles.size()) {
+                    const size_t bBytes = size_t((*qsaBundles[end])["bytes"].number_value());
+                    if (end > bi && acc + bBytes > kWindowMaxBytes) break;
+                    acc += bBytes;
+                    ++end;
+                }
+                qsaWinRanges.push_back({bi, end});
+                bi = end;
+            }
+        }
+
+        auto loadQsaWindow = [&](size_t wIdx, QsaWindow &out) {
+            const auto [bStart, bEnd] = qsaWinRanges[wIdx];
+            const size_t count = bEnd - bStart;
+            out.items.resize(count);
+            out.pages.clear();
+            for (size_t i = 0; i < count; ++i) {
+                const Json &bundle = *qsaBundles[bStart + i];
+                const int tokBegin = bundle["begin"].int_value();
+                const int tokCount = bundle["tokens"].int_value();
+                const size_t bundleBytes = size_t(bundle["bytes"].number_value());
+                auto &item = out.items[i];
+                item.pBegin = tokBegin / pageLen;
+                item.pCount = tokCount / pageLen;
+                item.data.resize(bundleBytes);
+                reader->ReadBytes(bundle["chunks"], bundleBytes, [&](size_t off, const char *p, size_t n) {
+                    std::memcpy(item.data.data() + off, p, n);
+                });
+                item.segPtrs.assign(model->block_cnt, {nullptr, nullptr, nullptr});
+                for (const auto &seg : bundle["segments"].array_items()) {
+                    const int layer = seg["layer"].int_value();
+                    const int side = seg["side"].int_value();
+                    const size_t segOff = size_t(seg["offset"].number_value());
+                    const size_t segBytes = size_t(seg["bytes"].number_value());
+                    Check(layer >= 0 && layer < model->block_cnt && !model->IsLinearAttentionLayer(layer) &&
+                          side >= 0 && side <= 2 && segOff + segBytes <= bundleBytes,
+                          "qwen4_ssd_import_segment_bounds");
+                    if (side == 0 || side == 1) {
+                        const size_t expectBytes = size_t(tokCount) * globalKvHeads * headBytes;
+                        Check(segBytes == expectBytes, "qwen4_ssd_import_kv_seg_size");
+                    } else if (side == 2 && idxBlockBytes > 0) {
+                        const size_t expectBytes = size_t(item.pCount) * rowsPerPage * idxBlockBytes;
+                        Check(segBytes == expectBytes, "qwen4_ssd_import_idx_seg_size");
+                    }
+                    item.segPtrs[layer][side] = reinterpret_cast<const uint8_t *>(item.data.data() + segOff);
+                }
+                for (int pi = 0; pi < item.pCount; ++pi) {
+                    out.pages.push_back({int(i), pi, item.pBegin + pi});
+                }
+            }
+        };
+
+        std::vector<RankH2DRing> rings(rankCount);
+        for (size_t r = 0; r < rankCount; ++r) {
+            rings[r].base = static_cast<uint8_t *>(rankImportPinned[r]);
+            rings[r].halfBytes = kImportRankStagingBytes / 2;
+            rings[r].stream = copyStreams[r];
+            rings[r].events[0] = rankImportEvents[r][0];
+            rings[r].events[1] = rankImportEvents[r][1];
+        }
+
+        if (!qsaWinRanges.empty()) {
+            const size_t maxRunBytes = size_t(2) << 20;
+            QsaWindow winSlots[2];
+            std::mutex winMu;
+            std::condition_variable winCv;
+            int activeGen = 0;
+            int activeSlot = 0;
+            size_t doneWorkers = 0;
+            bool stopWorkers = false;
+            std::exception_ptr workerErr;
+
+            auto processQsaWindowRank = [&](size_t r, const QsaWindow &win) {
+                auto &ring = rings[r];
+                const size_t totalWinPages = win.pages.size();
+                if (totalWinPages == 0) return;
+                for (int layer : qsaLayers) {
+                    if (!ranks[r]->IsActiveFullAttentionLayer(layer)) continue;
+                    // K (side 0) & V (side 1) coalesced contiguous-page H2D runs.
+                    for (int side = 0; side < 2; ++side) {
                         const auto &slot = targetSlots[r][layer][side];
                         const int tokOffInPage = (slot.kvShardHalf == 1) ? (pageLen / 2) : 0;
-                        FastllmCudaSetDevice(slot.device);
-                        for (int pi = 0; pi < pCount; ++pi) {
-                            uint8_t *dstPinned = allocImportSlot(slot.physPageBytes);
-                            for (int tp = 0; tp < slot.physPageLen; ++tp) {
-                                const int logTok = pi * pageLen + tokOffInPage + tp;
-                                const size_t srcOff = (size_t(logTok) * globalKvHeads + slot.kvHeadStart) * headBytes;
-                                const size_t dstOff = size_t(tp) * slot.localKvHeads * headBytes;
-                                std::memcpy(dstPinned + dstOff, srcBase + srcOff,
-                                            size_t(slot.localKvHeads) * headBytes);
+                        const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.physPageBytes));
+                        size_t idx = 0;
+                        while (idx < totalWinPages) {
+                            const int firstPg = slot.ids[win.pages[idx].globalPage];
+                            size_t runEnd = idx + 1;
+                            while (runEnd < totalWinPages && (runEnd - idx) < maxRunPages &&
+                                   slot.ids[win.pages[runEnd].globalPage] == firstPg + int(runEnd - idx)) {
+                                ++runEnd;
                             }
-                            const int pg = slot.ids[pBegin + pi];
+                            const size_t runPages = runEnd - idx;
+                            const size_t runBytes = runPages * slot.physPageBytes;
+                            uint8_t *runPinned = ring.Alloc(runBytes);
+                            for (size_t k = 0; k < runPages; ++k) {
+                                const auto &pr = win.pages[idx + k];
+                                const uint8_t *srcBase = win.items[pr.itemIdx].segPtrs[layer][side];
+                                Check(srcBase != nullptr, "qwen4_ssd_import_missing_kv_seg");
+                                packKvPage(runPinned + k * slot.physPageBytes, srcBase,
+                                           pr.pageInItem, pageLen,
+                                           slot.physPageLen, tokOffInPage,
+                                           slot.kvHeadStart, slot.localKvHeads);
+                            }
                             uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->cudaData) +
-                                              size_t(pg) * slot.physPageBytes;
-                            FastllmCudaSetDevice(slot.device);
-                            FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, slot.physPageBytes, copyStreams[r]);
+                                              size_t(firstPg) * slot.physPageBytes;
+                            FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                            idx = runEnd;
                         }
                     }
-                } else if (side == 2 && idxBlockBytes > 0) {
-                    const size_t expectBytes = size_t(pCount) * rowsPerPage * idxBlockBytes;
-                    Check(segBytes == expectBytes, "qwen4_ssd_import_idx_seg_size");
-                    for (size_t r = 0; r < rankCount; ++r) {
-                        if (!ranks[r]->IsActiveFullAttentionLayer(layer)) continue;
+                    // Indexer auxiliary pages (side 2) coalesced contiguous-page H2D runs.
+                    if (idxBlockBytes > 0) {
                         const auto &slot = targetSlots[r][layer][0];
-                        if (!slot.pool->auxiliaryPages) continue;
-                        FastllmCudaSetDevice(slot.device);
-                        for (int pi = 0; pi < pCount; ++pi) {
-                            uint8_t *dstPinned = allocImportSlot(slot.auxPageBytes);
-                            if (int8Idx) {
-                                ReplanarInt8AuxPage(srcBase + size_t(pi) * rowsPerPage * 132,
-                                                    rowsPerPage, dstPinned);
-                            } else {
-                                std::memcpy(dstPinned, srcBase + size_t(pi) * slot.auxPageBytes,
-                                            slot.auxPageBytes);
+                        if (slot.pool->auxiliaryPages && slot.auxPageBytes > 0) {
+                            const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.auxPageBytes));
+                            size_t idx = 0;
+                            while (idx < totalWinPages) {
+                                const auto &pr0 = win.pages[idx];
+                                if (win.items[pr0.itemIdx].segPtrs[layer][2] == nullptr) {
+                                    ++idx;
+                                    continue;
+                                }
+                                const int firstPg = slot.ids[pr0.globalPage];
+                                size_t runEnd = idx + 1;
+                                while (runEnd < totalWinPages && (runEnd - idx) < maxRunPages &&
+                                       win.items[win.pages[runEnd].itemIdx].segPtrs[layer][2] != nullptr &&
+                                       slot.ids[win.pages[runEnd].globalPage] == firstPg + int(runEnd - idx)) {
+                                    ++runEnd;
+                                }
+                                const size_t runPages = runEnd - idx;
+                                const size_t runBytes = runPages * slot.auxPageBytes;
+                                uint8_t *runPinned = ring.Alloc(runBytes);
+                                for (size_t k = 0; k < runPages; ++k) {
+                                    const auto &pr = win.pages[idx + k];
+                                    const uint8_t *srcBase = win.items[pr.itemIdx].segPtrs[layer][2];
+                                    uint8_t *dstPage = runPinned + k * slot.auxPageBytes;
+                                    if (int8Idx) {
+                                        ReplanarInt8AuxPage(srcBase + size_t(pr.pageInItem) * rowsPerPage * 132,
+                                                            rowsPerPage, dstPage);
+                                    } else {
+                                        std::memcpy(dstPage, srcBase + size_t(pr.pageInItem) * slot.auxPageBytes,
+                                                    slot.auxPageBytes);
+                                    }
+                                }
+                                uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->auxiliaryPages->cudaData) +
+                                                  size_t(firstPg) * slot.auxPageBytes;
+                                FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                                idx = runEnd;
                             }
-                            const int pg = slot.ids[pBegin + pi];
-                            uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->auxiliaryPages->cudaData) +
-                                              size_t(pg) * slot.auxPageBytes;
-                            FastllmCudaSetDevice(slot.device);
-                            FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, slot.auxPageBytes, copyStreams[r]);
                         }
                     }
                 }
+            };
+
+            std::vector<std::thread> workers;
+            workers.reserve(rankCount);
+            for (size_t r = 0; r < rankCount; ++r) {
+                workers.emplace_back([&, r]() {
+                    try {
+                        FastllmCudaSetDevice(copyStreamDevices[r]);
+                        int seenGen = 0;
+                        while (true) {
+                            int slotNow = 0;
+                            {
+                                std::unique_lock<std::mutex> lock(winMu);
+                                winCv.wait(lock, [&]() { return stopWorkers || activeGen != seenGen; });
+                                if (stopWorkers) break;
+                                seenGen = activeGen;
+                                slotNow = activeSlot;
+                            }
+                            processQsaWindowRank(r, winSlots[slotNow]);
+                            {
+                                std::lock_guard<std::mutex> lock(winMu);
+                                ++doneWorkers;
+                                if (doneWorkers == rankCount) winCv.notify_all();
+                            }
+                        }
+                        rings[r].Drain();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(winMu);
+                        if (!workerErr) workerErr = std::current_exception();
+                        ++doneWorkers;
+                        stopWorkers = true;
+                        winCv.notify_all();
+                    }
+                });
             }
-            coveredTokens += tokCount;
+
+            std::exception_ptr mainErr;
+            try {
+                loadQsaWindow(0, winSlots[0]);
+                for (size_t w = 0; w < qsaWinRanges.size(); ++w) {
+                    const int curSlot = int(w & 1);
+                    {
+                        std::lock_guard<std::mutex> lock(winMu);
+                        if (workerErr) break;
+                        activeSlot = curSlot;
+                        doneWorkers = 0;
+                        ++activeGen;
+                    }
+                    winCv.notify_all();
+                    if (w + 1 < qsaWinRanges.size()) {
+                        loadQsaWindow(w + 1, winSlots[(w + 1) & 1]);
+                    }
+                    {
+                        std::unique_lock<std::mutex> lock(winMu);
+                        winCv.wait(lock, [&]() { return doneWorkers >= rankCount || stopWorkers; });
+                        if (workerErr) break;
+                    }
+                }
+            } catch (...) {
+                mainErr = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lock(winMu);
+                stopWorkers = true;
+            }
+            winCv.notify_all();
+            for (auto &t : workers) {
+                if (t.joinable()) t.join();
+            }
+            if (mainErr) std::rethrow_exception(mainErr);
+            if (workerErr) std::rethrow_exception(workerErr);
         }
-        flushImportStreams();
-        Check(coveredTokens == length, "qwen4_ssd_import_kv_incomplete");
-        std::vector<char>().swap(bundleBuf);
 
         // 2. Read fixed linear_chunks (GDN + PLE).
         const size_t linearBytes = size_t(state["linear_bytes"].number_value());
@@ -2290,29 +2893,433 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                 const int kvTok = specObj["kv_tokens"].int_value();
                 Check(kvTok == length - 1 && kvTok > 0, "qwen4_ssd_import_mtp_kv_tokens");
                 const int mtpPages = (kvTok + pageLen - 1) / pageLen;
+                const int fullMtpPages = kvTok / pageLen;
                 const int lastPageLen = kvTok - (mtpPages - 1) * pageLen;
+                const bool mtpIsDeltaV2 = (specObj["format"].string_value() == "delta_v2");
                 const size_t hidOff = size_t(specObj["hidden_offset"].number_value());
                 const size_t hidBytes = size_t(specObj["hidden_bytes"].number_value());
-                const size_t kOff = size_t(specObj["k_offset"].number_value());
-                const size_t kBytes = size_t(specObj["k_bytes"].number_value());
-                const size_t vOff = size_t(specObj["v_offset"].number_value());
-                const size_t vBytes = size_t(specObj["v_bytes"].number_value());
-                const size_t idxOff = size_t(specObj["idx_offset"].number_value());
-                const size_t idxBytes = size_t(specObj["idx_bytes"].number_value());
                 const int tailRows = specObj["tail_rows"].int_value();
                 const size_t tkOff = size_t(specObj["tail_key_offset"].number_value());
                 const size_t tkBytes = size_t(specObj["tail_key_bytes"].number_value());
                 const size_t tpOff = size_t(specObj["tail_pos_offset"].number_value());
                 const size_t tpBytes = size_t(specObj["tail_pos_bytes"].number_value());
                 Check(hidOff + hidBytes <= specBuf.size() &&
-                      kOff + kBytes <= specBuf.size() && vOff + vBytes <= specBuf.size() &&
-                      idxOff + idxBytes <= specBuf.size() &&
                       tkOff + tkBytes <= specBuf.size() && tpOff + tpBytes <= specBuf.size(),
                       "qwen4_ssd_import_mtp_bounds");
                 std::vector<int> tailPosDims;
                 for (const auto &d : specObj["tail_pos_dims"].array_items()) tailPosDims.push_back(d.int_value());
                 if (tailPosDims.empty() && tailRows > 0) tailPosDims = {tailRows};
 
+                // Allocate MTP KV pages across all ranks on the main thread (single-threaded eviction & tracking).
+                std::vector<std::array<TargetSlot, 2>> mtpSlots(rankCount);
+                for (size_t r = 0; r < rankCount; ++r) {
+                    const int rankDev = RankDevice(r, ranks[r]);
+                    for (int side = 0; side < 2; ++side) {
+                        auto *pool = (side == 0) ? ranks[r]->servingCache->mtp.first.get()
+                                                 : ranks[r]->servingCache->mtp.second.get();
+                        auto &slot = mtpSlots[r][side];
+                        slot.pool = pool;
+                        slot.device = rankDev;
+                        ComputeKvHeadSpan(r, rankCount, model->block_cnt, pool, slot.kvHeadStart, slot.localKvHeads);
+                        slot.kvShardHalf = pool->kvShardHalf;
+                        slot.physPageLen = pool->dims[1];
+                        slot.physPageBytes = size_t(slot.physPageLen) * slot.localKvHeads * headBytes;
+                        if (side == 0 && pool->auxiliaryPages) {
+                            slot.auxPageBytes = pool->auxiliaryPages->GetBytes() / pool->maxPages;
+                        }
+                        Check(AllocatePagesWithEviction(ranks[r], pool, mtpPages, slot.ids),
+                              "qwen4_ssd_import_oom_mtp_pages");
+                        allocGuard.Track(pool, slot.ids);
+                    }
+                }
+
+                const size_t maxRunBytes = size_t(2) << 20;
+                if (mtpIsDeltaV2) {
+                    const int expectBundleTok = specObj["kv_bundle_tokens"].int_value();
+                    Check(expectBundleTok == fullMtpPages * pageLen && mtpBundleCoveredTokens == expectBundleTok,
+                          "qwen4_ssd_import_mtp_bundle_coverage");
+                    const int tailBegin = specObj["tail_begin"].int_value();
+                    const int tailTokens = specObj["tail_tokens"].int_value();
+                    const size_t tailKOff = size_t(specObj["tail_k_offset"].number_value());
+                    const size_t tailKBytes = size_t(specObj["tail_k_bytes"].number_value());
+                    const size_t tailVOff = size_t(specObj["tail_v_offset"].number_value());
+                    const size_t tailVBytes = size_t(specObj["tail_v_bytes"].number_value());
+                    const size_t tailIdxOff = size_t(specObj["tail_idx_offset"].number_value());
+                    const size_t tailIdxBytes = size_t(specObj["tail_idx_bytes"].number_value());
+                    Check(tailBegin == expectBundleTok && tailBegin + tailTokens == kvTok &&
+                          tailKOff + tailKBytes <= specBuf.size() &&
+                          tailVOff + tailVBytes <= specBuf.size() &&
+                          tailIdxOff + tailIdxBytes <= specBuf.size(),
+                          "qwen4_ssd_import_mtp_tail_bounds");
+
+                    // 3a. Parallel 4-rank double-buffered coalesced H2D for full MTP bundles.
+                    if (!mtpBundles.empty()) {
+                        struct MtpWindowItem {
+                            int pBegin = 0;
+                            int pCount = 0;
+                            std::vector<char> data;
+                            std::array<const uint8_t *, 3> segPtrs{nullptr, nullptr, nullptr};
+                        };
+                        struct MtpWindow {
+                            std::vector<MtpWindowItem> items;
+                            std::vector<QsaPageRef> pages;
+                        };
+                        std::vector<std::pair<size_t, size_t>> mtpWinRanges;
+                        {
+                            const size_t kWindowMaxBytes = size_t(32) << 20;
+                            size_t bi = 0;
+                            while (bi < mtpBundles.size()) {
+                                size_t end = bi;
+                                size_t acc = 0;
+                                while (end < mtpBundles.size()) {
+                                    const size_t bBytes = size_t((*mtpBundles[end])["bytes"].number_value());
+                                    if (end > bi && acc + bBytes > kWindowMaxBytes) break;
+                                    acc += bBytes;
+                                    ++end;
+                                }
+                                mtpWinRanges.push_back({bi, end});
+                                bi = end;
+                            }
+                        }
+                        auto loadMtpWindow = [&](size_t wIdx, MtpWindow &out) {
+                            const auto [bStart, bEnd] = mtpWinRanges[wIdx];
+                            const size_t count = bEnd - bStart;
+                            out.items.resize(count);
+                            out.pages.clear();
+                            for (size_t i = 0; i < count; ++i) {
+                                const Json &bundle = *mtpBundles[bStart + i];
+                                const int tokBegin = bundle["begin"].int_value();
+                                const int tokCount = bundle["tokens"].int_value();
+                                const size_t bundleBytes = size_t(bundle["bytes"].number_value());
+                                auto &item = out.items[i];
+                                item.pBegin = tokBegin / pageLen;
+                                item.pCount = tokCount / pageLen;
+                                item.data.resize(bundleBytes);
+                                reader->ReadBytes(bundle["chunks"], bundleBytes, [&](size_t off, const char *p, size_t n) {
+                                    std::memcpy(item.data.data() + off, p, n);
+                                });
+                                item.segPtrs = {nullptr, nullptr, nullptr};
+                                for (const auto &seg : bundle["segments"].array_items()) {
+                                    const int side = seg["side"].int_value();
+                                    const size_t segOff = size_t(seg["offset"].number_value());
+                                    const size_t segBytes = size_t(seg["bytes"].number_value());
+                                    Check(side >= 0 && side <= 2 && segOff + segBytes <= bundleBytes,
+                                          "qwen4_ssd_import_mtp_seg_bounds");
+                                    if (side == 0 || side == 1) {
+                                        Check(segBytes == size_t(tokCount) * globalKvHeads * headBytes,
+                                              "qwen4_ssd_import_mtp_kv_seg_size");
+                                    } else if (side == 2 && idxBlockBytes > 0) {
+                                        Check(segBytes == size_t(item.pCount) * rowsPerPage * idxBlockBytes,
+                                              "qwen4_ssd_import_mtp_idx_seg_size");
+                                    }
+                                    item.segPtrs[side] = reinterpret_cast<const uint8_t *>(item.data.data() + segOff);
+                                }
+                                for (int pi = 0; pi < item.pCount; ++pi) {
+                                    out.pages.push_back({int(i), pi, item.pBegin + pi});
+                                }
+                            }
+                        };
+
+                        MtpWindow winSlots[2];
+                        std::mutex winMu;
+                        std::condition_variable winCv;
+                        int activeGen = 0;
+                        int activeSlot = 0;
+                        size_t doneWorkers = 0;
+                        bool stopWorkers = false;
+                        std::exception_ptr workerErr;
+
+                        auto processMtpWindowRank = [&](size_t r, const MtpWindow &win) {
+                            auto &ring = rings[r];
+                            const size_t totalWinPages = win.pages.size();
+                            if (totalWinPages == 0) return;
+                            for (int side = 0; side < 2; ++side) {
+                                const auto &slot = mtpSlots[r][side];
+                                const int tokOffInPage = (slot.kvShardHalf == 1) ? (pageLen / 2) : 0;
+                                const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.physPageBytes));
+                                size_t idx = 0;
+                                while (idx < totalWinPages) {
+                                    const int firstPg = slot.ids[win.pages[idx].globalPage];
+                                    size_t runEnd = idx + 1;
+                                    while (runEnd < totalWinPages && (runEnd - idx) < maxRunPages &&
+                                           slot.ids[win.pages[runEnd].globalPage] == firstPg + int(runEnd - idx)) {
+                                        ++runEnd;
+                                    }
+                                    const size_t runPages = runEnd - idx;
+                                    const size_t runBytes = runPages * slot.physPageBytes;
+                                    uint8_t *runPinned = ring.Alloc(runBytes);
+                                    for (size_t k = 0; k < runPages; ++k) {
+                                        const auto &pr = win.pages[idx + k];
+                                        const uint8_t *srcBase = win.items[pr.itemIdx].segPtrs[side];
+                                        Check(srcBase != nullptr, "qwen4_ssd_import_missing_mtp_kv_seg");
+                                        packKvPage(runPinned + k * slot.physPageBytes, srcBase,
+                                                   pr.pageInItem, pageLen,
+                                                   slot.physPageLen, tokOffInPage,
+                                                   slot.kvHeadStart, slot.localKvHeads);
+                                    }
+                                    uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->cudaData) +
+                                                      size_t(firstPg) * slot.physPageBytes;
+                                    FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                                    idx = runEnd;
+                                }
+                            }
+                            if (idxBlockBytes > 0) {
+                                const auto &slot = mtpSlots[r][0];
+                                if (slot.pool->auxiliaryPages && slot.auxPageBytes > 0) {
+                                    const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.auxPageBytes));
+                                    size_t idx = 0;
+                                    while (idx < totalWinPages) {
+                                        const auto &pr0 = win.pages[idx];
+                                        if (win.items[pr0.itemIdx].segPtrs[2] == nullptr) {
+                                            ++idx;
+                                            continue;
+                                        }
+                                        const int firstPg = slot.ids[pr0.globalPage];
+                                        size_t runEnd = idx + 1;
+                                        while (runEnd < totalWinPages && (runEnd - idx) < maxRunPages &&
+                                               win.items[win.pages[runEnd].itemIdx].segPtrs[2] != nullptr &&
+                                               slot.ids[win.pages[runEnd].globalPage] == firstPg + int(runEnd - idx)) {
+                                            ++runEnd;
+                                        }
+                                        const size_t runPages = runEnd - idx;
+                                        const size_t runBytes = runPages * slot.auxPageBytes;
+                                        uint8_t *runPinned = ring.Alloc(runBytes);
+                                        for (size_t k = 0; k < runPages; ++k) {
+                                            const auto &pr = win.pages[idx + k];
+                                            const uint8_t *srcBase = win.items[pr.itemIdx].segPtrs[2];
+                                            uint8_t *dstPage = runPinned + k * slot.auxPageBytes;
+                                            if (int8Idx) {
+                                                ReplanarInt8AuxPage(srcBase + size_t(pr.pageInItem) * rowsPerPage * 132,
+                                                                    rowsPerPage, dstPage);
+                                            } else {
+                                                std::memcpy(dstPage, srcBase + size_t(pr.pageInItem) * slot.auxPageBytes,
+                                                            slot.auxPageBytes);
+                                            }
+                                        }
+                                        uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->auxiliaryPages->cudaData) +
+                                                          size_t(firstPg) * slot.auxPageBytes;
+                                        FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                                        idx = runEnd;
+                                    }
+                                }
+                            }
+                        };
+
+                        std::vector<std::thread> workers;
+                        workers.reserve(rankCount);
+                        for (size_t r = 0; r < rankCount; ++r) {
+                            workers.emplace_back([&, r]() {
+                                try {
+                                    FastllmCudaSetDevice(copyStreamDevices[r]);
+                                    int seenGen = 0;
+                                    while (true) {
+                                        int slotNow = 0;
+                                        {
+                                            std::unique_lock<std::mutex> lock(winMu);
+                                            winCv.wait(lock, [&]() { return stopWorkers || activeGen != seenGen; });
+                                            if (stopWorkers) break;
+                                            seenGen = activeGen;
+                                            slotNow = activeSlot;
+                                        }
+                                        processMtpWindowRank(r, winSlots[slotNow]);
+                                        {
+                                            std::lock_guard<std::mutex> lock(winMu);
+                                            ++doneWorkers;
+                                            if (doneWorkers == rankCount) winCv.notify_all();
+                                        }
+                                    }
+                                    rings[r].Drain();
+                                } catch (...) {
+                                    std::lock_guard<std::mutex> lock(winMu);
+                                    if (!workerErr) workerErr = std::current_exception();
+                                    ++doneWorkers;
+                                    stopWorkers = true;
+                                    winCv.notify_all();
+                                }
+                            });
+                        }
+
+                        std::exception_ptr mainErr;
+                        try {
+                            loadMtpWindow(0, winSlots[0]);
+                            for (size_t w = 0; w < mtpWinRanges.size(); ++w) {
+                                const int curSlot = int(w & 1);
+                                {
+                                    std::lock_guard<std::mutex> lock(winMu);
+                                    if (workerErr) break;
+                                    activeSlot = curSlot;
+                                    doneWorkers = 0;
+                                    ++activeGen;
+                                }
+                                winCv.notify_all();
+                                if (w + 1 < mtpWinRanges.size()) {
+                                    loadMtpWindow(w + 1, winSlots[(w + 1) & 1]);
+                                }
+                                {
+                                    std::unique_lock<std::mutex> lock(winMu);
+                                    winCv.wait(lock, [&]() { return doneWorkers >= rankCount || stopWorkers; });
+                                    if (workerErr) break;
+                                }
+                            }
+                        } catch (...) {
+                            mainErr = std::current_exception();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(winMu);
+                            stopWorkers = true;
+                        }
+                        winCv.notify_all();
+                        for (auto &t : workers) {
+                            if (t.joinable()) t.join();
+                        }
+                        if (mainErr) std::rethrow_exception(mainErr);
+                        if (workerErr) std::rethrow_exception(workerErr);
+                    }
+
+                    // 3b. Upload tiny partial final MTP page [fullMtpTokens .. kvTok) on each rank.
+                    if (tailTokens > 0) {
+                        std::vector<uint8_t> pageCanon(size_t(rowsPerPage) * std::max<size_t>(1, idxBlockBytes), 0);
+                        for (size_t r = 0; r < rankCount; ++r) {
+                            FastllmCudaSetDevice(copyStreamDevices[r]);
+                            auto &ring = rings[r];
+                            for (int side = 0; side < 2; ++side) {
+                                const auto &slot = mtpSlots[r][side];
+                                const int tokOffInPage = (slot.kvShardHalf == 1) ? (pageLen / 2) : 0;
+                                const uint8_t *srcKV = reinterpret_cast<const uint8_t *>(
+                                    specBuf.data() + (side == 0 ? tailKOff : tailVOff));
+                                uint8_t *dstPinned = ring.Alloc(slot.physPageBytes);
+                                packKvPage(dstPinned, srcKV, 0, tailTokens,
+                                           slot.physPageLen, tokOffInPage,
+                                           slot.kvHeadStart, slot.localKvHeads);
+                                uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->cudaData) +
+                                                  size_t(slot.ids[fullMtpPages]) * slot.physPageBytes;
+                                FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, slot.physPageBytes, ring.stream);
+                            }
+                            if (idxBlockBytes > 0 && tailIdxBytes > 0) {
+                                const auto &slot = mtpSlots[r][0];
+                                if (slot.pool->auxiliaryPages && slot.auxPageBytes > 0) {
+                                    std::memset(pageCanon.data(), 0, pageCanon.size());
+                                    std::memcpy(pageCanon.data(), specBuf.data() + tailIdxOff, tailIdxBytes);
+                                    uint8_t *dstPinned = ring.Alloc(slot.auxPageBytes);
+                                    if (int8Idx) ReplanarInt8AuxPage(pageCanon.data(), rowsPerPage, dstPinned);
+                                    else std::memcpy(dstPinned, pageCanon.data(), slot.auxPageBytes);
+                                    uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->auxiliaryPages->cudaData) +
+                                                      size_t(slot.ids[fullMtpPages]) * slot.auxPageBytes;
+                                    FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, slot.auxPageBytes, ring.stream);
+                                }
+                            }
+                            ring.Drain();
+                        }
+                    }
+                } else {
+                    // Legacy flat MTP checkpoint: parallel 4-rank coalesced H2D directly from specBuf!
+                    const size_t kOff = size_t(specObj["k_offset"].number_value());
+                    const size_t kBytes = size_t(specObj["k_bytes"].number_value());
+                    const size_t vOff = size_t(specObj["v_offset"].number_value());
+                    const size_t vBytes = size_t(specObj["v_bytes"].number_value());
+                    const size_t idxOff = size_t(specObj["idx_offset"].number_value());
+                    const size_t idxBytes = size_t(specObj["idx_bytes"].number_value());
+                    Check(kOff + kBytes <= specBuf.size() && vOff + vBytes <= specBuf.size() &&
+                          idxOff + idxBytes <= specBuf.size(), "qwen4_ssd_import_mtp_bounds");
+
+                    std::mutex errMu;
+                    std::exception_ptr flatErr;
+                    std::vector<std::thread> flatWorkers;
+                    flatWorkers.reserve(rankCount);
+                    for (size_t r = 0; r < rankCount; ++r) {
+                        flatWorkers.emplace_back([&, r]() {
+                            try {
+                                FastllmCudaSetDevice(copyStreamDevices[r]);
+                                auto &ring = rings[r];
+                                for (int side = 0; side < 2; ++side) {
+                                    const auto &slot = mtpSlots[r][side];
+                                    const int tokOffInPage = (slot.kvShardHalf == 1) ? (pageLen / 2) : 0;
+                                    const uint8_t *srcKV = reinterpret_cast<const uint8_t *>(
+                                        specBuf.data() + (side == 0 ? kOff : vOff));
+                                    const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.physPageBytes));
+                                    int pi = 0;
+                                    while (pi < mtpPages) {
+                                        const int firstPg = slot.ids[pi];
+                                        int runEnd = pi + 1;
+                                        while (runEnd < mtpPages && size_t(runEnd - pi) < maxRunPages &&
+                                               slot.ids[runEnd] == firstPg + (runEnd - pi)) {
+                                            ++runEnd;
+                                        }
+                                        const size_t runPages = size_t(runEnd - pi);
+                                        const size_t runBytes = runPages * slot.physPageBytes;
+                                        uint8_t *runPinned = ring.Alloc(runBytes);
+                                        for (size_t k = 0; k < runPages; ++k) {
+                                            const int curPi = pi + int(k);
+                                            const int validPageTok = (curPi + 1 == mtpPages) ? lastPageLen : pageLen;
+                                            packKvPage(runPinned + k * slot.physPageBytes, srcKV,
+                                                       curPi, validPageTok,
+                                                       slot.physPageLen, tokOffInPage,
+                                                       slot.kvHeadStart, slot.localKvHeads);
+                                        }
+                                        uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->cudaData) +
+                                                          size_t(firstPg) * slot.physPageBytes;
+                                        FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                                        pi = runEnd;
+                                    }
+                                }
+                                if (idxBlockBytes > 0 && idxBytes > 0) {
+                                    const auto &slot = mtpSlots[r][0];
+                                    if (slot.pool->auxiliaryPages && slot.auxPageBytes > 0) {
+                                        const int totalBlocks = kvTok / ratio;
+                                        const uint8_t *srcIdx = reinterpret_cast<const uint8_t *>(specBuf.data() + idxOff);
+                                        const size_t maxRunPages = std::max<size_t>(1, maxRunBytes / std::max<size_t>(1, slot.auxPageBytes));
+                                        std::vector<uint8_t> pageCanon(size_t(rowsPerPage) * idxBlockBytes, 0);
+                                        int pi = 0;
+                                        while (pi < mtpPages) {
+                                            const int firstPg = slot.ids[pi];
+                                            int runEnd = pi + 1;
+                                            while (runEnd < mtpPages && size_t(runEnd - pi) < maxRunPages &&
+                                                   slot.ids[runEnd] == firstPg + (runEnd - pi)) {
+                                                ++runEnd;
+                                            }
+                                            const size_t runPages = size_t(runEnd - pi);
+                                            const size_t runBytes = runPages * slot.auxPageBytes;
+                                            uint8_t *runPinned = ring.Alloc(runBytes);
+                                            for (size_t k = 0; k < runPages; ++k) {
+                                                const int curPi = pi + int(k);
+                                                const int cursor = curPi * rowsPerPage;
+                                                const int take = std::min(rowsPerPage, std::max(0, totalBlocks - cursor));
+                                                uint8_t *dstPage = runPinned + k * slot.auxPageBytes;
+                                                if (take == rowsPerPage) {
+                                                    const uint8_t *srcP = srcIdx + size_t(cursor) * idxBlockBytes;
+                                                    if (int8Idx) ReplanarInt8AuxPage(srcP, rowsPerPage, dstPage);
+                                                    else std::memcpy(dstPage, srcP, slot.auxPageBytes);
+                                                } else {
+                                                    std::memset(pageCanon.data(), 0, pageCanon.size());
+                                                    if (take > 0) {
+                                                        std::memcpy(pageCanon.data(), srcIdx + size_t(cursor) * idxBlockBytes,
+                                                                    size_t(take) * idxBlockBytes);
+                                                    }
+                                                    if (int8Idx) ReplanarInt8AuxPage(pageCanon.data(), rowsPerPage, dstPage);
+                                                    else std::memcpy(dstPage, pageCanon.data(), slot.auxPageBytes);
+                                                }
+                                            }
+                                            uint8_t *dstGpu = static_cast<uint8_t *>(slot.pool->auxiliaryPages->cudaData) +
+                                                              size_t(firstPg) * slot.auxPageBytes;
+                                            FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, runPinned, runBytes, ring.stream);
+                                            pi = runEnd;
+                                        }
+                                    }
+                                }
+                                ring.Drain();
+                            } catch (...) {
+                                std::lock_guard<std::mutex> lock(errMu);
+                                if (!flatErr) flatErr = std::current_exception();
+                            }
+                        });
+                    }
+                    for (auto &t : flatWorkers) {
+                        if (t.joinable()) t.join();
+                    }
+                    if (flatErr) std::rethrow_exception(flatErr);
+                }
+
+                // Bind MTP Data wrappers, deferredTargetHidden, and 3-row QSA tail tensors per rank.
                 for (size_t r = 0; r < rankCount; ++r) {
                     const int rankDev = RankDevice(r, ranks[r]);
                     FastllmCudaSetDevice(rankDev);
@@ -2323,91 +3330,31 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     mtp->attentionState.causalServingCache = true;
 
                     for (int side = 0; side < 2; ++side) {
-                        auto *pool = (side == 0) ? ranks[r]->servingCache->mtp.first.get()
-                                                 : ranks[r]->servingCache->mtp.second.get();
-                        std::vector<int> ids;
-                        Check(AllocatePagesWithEviction(ranks[r], pool, mtpPages, ids),
-                              "qwen4_ssd_import_oom_mtp_pages");
-                        allocGuard.Track(pool, ids);
-
-                        int kvHeadStart = 0, localKvHeads = 0;
-                        ComputeKvHeadSpan(r, rankCount, model->block_cnt, pool, kvHeadStart, localKvHeads);
-                        const int physPageLen = pool->dims[1];
-                        const size_t physPageBytes = size_t(physPageLen) * localKvHeads * headBytes;
-                        const int tokOffInPage = (pool->kvShardHalf == 1) ? (pageLen / 2) : 0;
-                        const uint8_t *srcKV = reinterpret_cast<const uint8_t *>(
-                            specBuf.data() + (side == 0 ? kOff : vOff));
-
-                        for (int pi = 0; pi < mtpPages; ++pi) {
-                            uint8_t *dstPinned = allocImportSlot(physPageBytes);
-                            std::memset(dstPinned, 0, physPageBytes);
-                            const int validPageTok = (pi + 1 == mtpPages) ? lastPageLen : pageLen;
-                            for (int tp = 0; tp < physPageLen; ++tp) {
-                                const int inPage = tokOffInPage + tp;
-                                if (inPage >= validPageTok) break;
-                                const int logTok = pi * pageLen + inPage;
-                                const size_t srcOff = (size_t(logTok) * globalKvHeads + kvHeadStart) * headBytes;
-                                const size_t dstOff = size_t(tp) * localKvHeads * headBytes;
-                                std::memcpy(dstPinned + dstOff, srcKV + srcOff, size_t(localKvHeads) * headBytes);
-                            }
-                            uint8_t *dstGpu = static_cast<uint8_t *>(pool->cudaData) +
-                                              size_t(ids[pi]) * physPageBytes;
-                            FastllmCudaSetDevice(rankDev);
-                            FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, physPageBytes, copyStreams[r]);
-                        }
-
-                        // Re-planar MTP indexer blocks into pool->auxiliaryPages.
-                        if (side == 0 && pool->auxiliaryPages && idxBlockBytes > 0 && idxBytes > 0) {
-                            const size_t auxPageBytes = pool->auxiliaryPages->GetBytes() / pool->maxPages;
-                            const int totalBlocks = kvTok / ratio;
-                            const uint8_t *srcIdx = reinterpret_cast<const uint8_t *>(specBuf.data() + idxOff);
-                            std::vector<uint8_t> pageCanon(size_t(rowsPerPage) * idxBlockBytes, 0);
-                            int cursor = 0;
-                            for (int pi = 0; pi < mtpPages; ++pi) {
-                                const int take = std::min(rowsPerPage, std::max(0, totalBlocks - cursor));
-                                std::memset(pageCanon.data(), 0, pageCanon.size());
-                                if (take > 0) {
-                                    std::memcpy(pageCanon.data(), srcIdx + size_t(cursor) * idxBlockBytes,
-                                                size_t(take) * idxBlockBytes);
-                                    cursor += take;
-                                }
-                                uint8_t *dstPinned = allocImportSlot(auxPageBytes);
-                                if (int8Idx) ReplanarInt8AuxPage(pageCanon.data(), rowsPerPage, dstPinned);
-                                else std::memcpy(dstPinned, pageCanon.data(), auxPageBytes);
-                                uint8_t *dstGpu = static_cast<uint8_t *>(pool->auxiliaryPages->cudaData) +
-                                                  size_t(ids[pi]) * auxPageBytes;
-                                FastllmCudaSetDevice(rankDev);
-                                FastllmCudaCopyFromPinnedHostToDeviceAsync(dstGpu, dstPinned, auxPageBytes, copyStreams[r]);
-                            }
-                        }
-                        flushImportStreams();
-                        FastllmCudaSetDevice(rankDev);
-
+                        const auto &slot = mtpSlots[r][side];
                         Data &dst = (side == 0) ? mtp->key : mtp->value;
-                        dst.dataType = pool->dataType;
+                        dst.dataType = slot.pool->dataType;
                         dst.UpdateUnitSize();
                         dst.isFake = false;
                         dst.directMemory = false;
                         dst.isKVCache = true;
                         dst.isPagedKVCache = true;
                         dst.isLinearAttention = false;
-                        dst.pagedKVCacheData = pool;
-                        dst.pageLen = pool->pageLen;
-                        dst.pageIndex = ids;
+                        dst.pagedKVCacheData = slot.pool;
+                        dst.pageLen = slot.pool->pageLen;
+                        dst.pageIndex = slot.ids;
                         dst.lastPageLen = lastPageLen;
                         dst.dataDevice = DataDevice::CUDA;
                         dst.dataDeviceIds = {rankDev};
                         dst.cudaData = nullptr;
                         dst.cudaDataBorrowed = false;
-                        dst.Resize({localKvHeads, pool->maxPages * pool->pageLen, headDim});
+                        dst.Resize({slot.localKvHeads, slot.pool->maxPages * slot.pool->pageLen, headDim});
                         dst.expansionDims = dst.dims;
-                        dst.expansionSize = pool->Count(0);
-                        dst.expansionBytes = pool->GetBytes();
-                        dst.Resize({localKvHeads, kvTok, headDim});
+                        dst.expansionSize = slot.pool->Count(0);
+                        dst.expansionBytes = slot.pool->GetBytes();
+                        dst.Resize({slot.localKvHeads, kvTok, headDim});
                     }
 
                     // deferredTargetHidden [1, 1, hcCount * embed_dim] FP32 on rankDev.
-                    // Never use Data::operator= (shallow-copies raw cpuData); populate in-place!
                     mtp->deferredTargetHidden.FreeSpace();
                     mtp->deferredTargetHidden.dataType = DataType::FLOAT32;
                     mtp->deferredTargetHidden.UpdateUnitSize();
@@ -2497,9 +3444,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         }
 
         // Sync every rank's copy stream and default stream before publishing snapshots.
-        flushImportStreams();
         for (size_t r = 0; r < rankCount; ++r) {
             FastllmCudaSetDevice(RankDevice(r, ranks[r]));
+            rings[r].Drain();
             FastllmCudaSyncCurrentThreadStream();
         }
 
@@ -2523,6 +3470,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
     // ---- Shutdown & Drain ----
     void CloseAdmission() {
         admissionClosed.store(true, std::memory_order_release);
+        writeCv.notify_all();
     }
 
     bool Wait(int timeoutMs) {
@@ -2603,13 +3551,28 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         if (initialized) {
             Qwen4CudaDeviceGuard devGuard;
             for (size_t r = 0; r < copyStreams.size(); ++r) {
-                if (copyStreams[r]) {
+                if (r < copyStreamDevices.size()) {
                     FastllmCudaSetDevice(copyStreamDevices[r]);
+                }
+                if (r < rankImportEvents.size()) {
+                    for (int h = 0; h < 2; ++h) {
+                        if (rankImportEvents[r][h]) {
+                            FastllmCudaEventDestroy(rankImportEvents[r][h]);
+                            rankImportEvents[r][h] = nullptr;
+                        }
+                    }
+                }
+                if (copyStreams[r]) {
                     FastllmCudaStreamDestroy(copyStreams[r]);
                     copyStreams[r] = nullptr;
                 }
             }
+            rankImportEvents.clear();
             copyStreams.clear();
+            for (void *&ptr : rankImportPinned) {
+                if (ptr) { FastllmCudaHostFreeSafe(ptr); ptr = nullptr; }
+            }
+            rankImportPinned.clear();
             if (exportPinned) { FastllmCudaHostFreeSafe(exportPinned); exportPinned = nullptr; }
             if (importPinned) { FastllmCudaHostFreeSafe(importPinned); importPinned = nullptr; }
             std::fprintf(stderr,
@@ -2704,7 +3667,19 @@ void Qwen4ExpModel::NotifyPersistentPrefixCreated(ResponseContext *context) {
 }
 
 void Qwen4ExpModel::NotifyPersistentPrefixRemoved(ResponseContext *context) {
-    if (persistentPrefixCache) persistentPrefixCache->Removed(context);
+    if (persistentPrefixCache) {
+        persistentPrefixCache->Removed(context);
+        if (!threadTpState) {
+            std::lock_guard<std::mutex> guard(stateMutex);
+            if (requestStates.empty()) {
+                persistentPrefixCache->NotifyDecodeActivity(false);
+            }
+        }
+    }
+}
+
+void Qwen4ExpModel::NotifyPersistentPrefixDecodeActivity(bool active) {
+    if (persistentPrefixCache) persistentPrefixCache->NotifyDecodeActivity(active);
 }
 
 void Qwen4ExpModel::ReleaseStalePersistentHold(ResponseContext *context) {
@@ -2752,4 +3727,116 @@ void Qwen4ExpModel::CapturePersistentPrefixSnapshot(
 size_t Qwen4ExpModel::LoadPersistentImageEmbedding(const std::string &, size_t, std::vector<float> &) { return 0; }
 void Qwen4ExpModel::SavePersistentImageEmbedding(const std::string &, const float *, size_t) {}
 bool Qwen4ExpModel::ReclaimPersistentPrefixWriteLeases() { return false; }
+void Qwen4ExpModel::NotifyPersistentPrefixDecodeActivity(bool) {}
 #endif
+
+std::map<std::string, std::string> Qwen4ExpModel::GetCacheCapacityObservation() {
+    RequestStatusFields fields;
+    const auto stampBegin = [&](const std::string &tier) {
+        fields[tier + "_sample_begin_ns"] = std::to_string(RequestStatusNowNs());
+    };
+    const auto stampEnd = [&](const std::string &tier) {
+        fields[tier + "_sample_end_ns"] = std::to_string(RequestStatusNowNs());
+        fields[tier + "_sample_unix_ns"] = std::to_string(RequestStatusWallNs());
+    };
+    fields["capacity_scope"] = "shared_model_pools";
+    fields["capacity_consistency"] = "independent_tier_samples";
+
+    // L1 GPU paged KV pool capacity across active TP ranks & full-attention layers.
+    stampBegin("l1");
+    std::vector<Qwen4ExpModel *> ranks;
+    if (threadTpState && !threadTpState->ranks.empty()) {
+        for (const auto &r : threadTpState->ranks) {
+            if (r) ranks.push_back(r.get());
+        }
+    } else {
+        ranks.push_back(this);
+    }
+    std::vector<PagedCacheManager *> managers;
+    std::set<PagedCacheManager *> seen;
+    bool layoutReady = !ranks.empty();
+    for (int l = 0; l < block_cnt && layoutReady; ++l) {
+        if (IsLinearAttentionLayer(l)) continue;
+        for (auto *r : ranks) {
+            if (!r->IsActiveFullAttentionLayer(l)) continue;
+            if (!r->servingCache || l >= int(r->servingCache->layers.size()) ||
+                !r->servingCache->layers[l].first || !r->servingCache->layers[l].second) {
+                layoutReady = false;
+                break;
+            }
+            for (PagedCacheManager *mgr : {r->servingCache->layers[l].first.get(),
+                                           r->servingCache->layers[l].second.get()}) {
+                if (mgr && seen.insert(mgr).second) managers.push_back(mgr);
+            }
+        }
+    }
+    if (!layoutReady || managers.empty()) {
+        fields["l1_capacity_state"] = "unavailable";
+    } else {
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(managers.size());
+        bool busy = false;
+        for (auto *mgr : managers) {
+            locks.emplace_back(mgr->pageIndexLocker, std::try_to_lock);
+            if (!locks.back().owns_lock()) {
+                busy = true;
+                break;
+            }
+        }
+        if (busy) {
+            fields["l1_capacity_state"] = "busy";
+        } else {
+            std::vector<L1CapacityPageSample> samples;
+            samples.reserve(managers.size());
+            for (auto *mgr : managers) {
+                L1CapacityPageSample sample;
+                sample.total = std::max(0, mgr->maxPages);
+                sample.ready = std::max(0, mgr->FreePageCount());
+                sample.empty = mgr->freePages.size();
+                sample.pageLen = std::max(0, mgr->pageLen);
+                sample.bytes = mgr->GetBytes();
+                samples.push_back(sample);
+            }
+            const auto capacity = L1CapacityFields(samples);
+            fields.insert(capacity.begin(), capacity.end());
+            fields["l1_snapshot_consistency"] = "all_required_pool_locks_held";
+            fields["l1_used_scope"] = "allocated_or_retained_including_reserve";
+            fields["l1_available_scope"] = "empty_pages_only";
+        }
+    }
+    stampEnd("l1");
+
+    // Qwen4 uses direct GPU L1 + persistent SSD V5 (no host L2 spill pool).
+    stampBegin("l2");
+    fields["l2_capacity_state"] = "disabled";
+    stampEnd("l2");
+
+    // SSD persistent prefix cache quota & real V5 physical usage.
+    stampBegin("ssd");
+#if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
+    if (!persistentPrefixCache) {
+        fields["ssd_capacity_state"] = "disabled";
+    } else if (!persistentPrefixCache->initialized || !persistentPrefixCache->store) {
+        fields["ssd_capacity_state"] = "initializing";
+    } else {
+        try {
+            const auto capacity = persistentPrefixCache->store->CapacityObservation();
+            fields["ssd_capacity_state"] = capacity["state"].string_value();
+            if (fields["ssd_capacity_state"] == "ready" ||
+                fields["ssd_capacity_state"] == "capacity_unavailable") {
+                const uint64_t physical = std::stoull(capacity["physical_bytes"].string_value());
+                const uint64_t limit = std::stoull(capacity["limit_bytes"].string_value());
+                ByteCapacityFields(fields, "ssd", physical, limit);
+                fields["ssd_accounting"] = capacity["accounting"].string_value();
+                fields["ssd_inflight_bytes"] = capacity["inflight_bytes"].string_value();
+            }
+        } catch (const std::exception &) {
+            fields["ssd_capacity_state"] = "unavailable";
+        }
+    }
+#else
+    fields["ssd_capacity_state"] = "disabled";
+#endif
+    stampEnd("ssd");
+    return fields;
+}

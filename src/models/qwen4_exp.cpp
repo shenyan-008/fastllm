@@ -172,6 +172,7 @@ thread_local Qwen4SpHcPipeHook *g_qwen4SpHcPipe = nullptr;
 #include "utils/prefix_cache_logging.h"
 #include <sys/stat.h>
 #endif
+#include "utils/request_status.h"
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"

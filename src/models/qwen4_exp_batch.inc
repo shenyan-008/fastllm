@@ -535,6 +535,10 @@ std::vector<int> Qwen4ExpModel::ForwardBatch(int batch, const Data &inputIds,
     AssertInFastLLM(batch > 0 && batch == int(seqLens.size()) &&
         pastKeyValues.size() == size_t(batch) * block_cnt,
         "Qwen4 batched cache pointer count is invalid.");
+    if (persistentPrefixCache != nullptr && !autoWarmupRunning.load() &&
+        std::all_of(seqLens.begin(), seqLens.end(), [](int l) { return l == 1; })) {
+        NotifyPersistentPrefixDecodeActivity(true);
+    }
     std::vector<std::vector<std::pair<Data, Data>>*> owners;
     {
         std::lock_guard<std::mutex> guard(stateMutex);

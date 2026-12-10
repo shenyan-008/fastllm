@@ -1520,6 +1520,11 @@ namespace fastllm {
             }
         }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        if (persistentPrefixCache != nullptr && !autoWarmupRunning.load() &&
+            batch == 1 && !precomputedEmbedding && !hasVisualPatch &&
+            inputIds.dims.size() >= 2 && inputIds.dims[1] == 1) {
+            NotifyPersistentPrefixDecodeActivity(true);
+        }
         // Prefix lookup also takes this mutex: publish the rank vector only
         // after its weights and workers are fully initialized.
         PrepareThreadTp();
@@ -1937,6 +1942,7 @@ namespace fastllm {
         tp.caches.erase(found);
         if (tp.caches.empty()) {
             for (auto &rankModel : tp.ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
+            NotifyPersistentPrefixDecodeActivity(false);
         }
     }
 } // namespace fastllm

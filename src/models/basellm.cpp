@@ -4844,6 +4844,17 @@ namespace fastllm {
                                 pastKeyValue1 = &singleContext->pastKeyValues;
                                 isSingleText = singleContext->multimodalInput.empty();
                             }
+                            const uint64_t nativeVisionBeforeNs = singleContext
+                                ? singleContext->nativeGeneration.visionElapsedNs : 0;
+                            if (prefillTokens > 0 && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+                                for (int h : handles) {
+                                    auto itCtx = model->responseContextDict.dicts.find(h);
+                                    if (itCtx != model->responseContextDict.dicts.end() && itCtx->second->curTokens == 0) {
+                                        BeginRequestPrefillStatus(itCtx->second->requestId,
+                                            std::max(0, itCtx->second->inputTokens - itCtx->second->cacheLen));
+                                    }
+                                }
+                            }
                             diagnosticSelect.Finish();
                             if (trace) trace->Mark("batch_finalize_ms");
                             dictLocker.unlock();
@@ -4870,6 +4881,9 @@ namespace fastllm {
                                 ClearProfiler();
                             }
                             auto prefillStartTime = std::chrono::steady_clock::now();
+                            const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off
+                                ? 0 : FastllmObservationTimestampNs();
+                            uint64_t nativeStepEndNs = 0;
                             if (trace) trace->Mark("pre_forward_ms");
 #ifdef USE_CUDA
                             try {
@@ -4914,6 +4928,7 @@ namespace fastllm {
                                     }
                                     for (int st = 0; st < len; ) {
                                         auto chunkStartTime = std::chrono::steady_clock::now();
+                                        const uint64_t chunkObsBeginNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                                         int curLen = std::min(st == 0 ? first : part, len - st);
                                         Data curInput, curPositionIds;
                                         SplitPrefillInput(inputIds, st, curLen, curInput);
@@ -4922,6 +4937,12 @@ namespace fastllm {
                                         ret = std::vector <int> {model->Forward(curInput, Data(), curPositionIds,
                                             *pastKeyValue1, generationConfigs[0], tokensManager, logits[0])};
                                         st += curLen;
+                                        if (chunkObsBeginNs && singleContext != nullptr) {
+                                            const uint64_t chunkObsEndNs = FastllmObservationTimestampNs();
+                                            RecordRequestDiagnosticProgress(singleContext->requestId, chunkObsEndNs);
+                                            RecordRequestPrefillStatus(singleContext->requestId, uint64_t(st),
+                                                                       chunkObsBeginNs, chunkObsEndNs);
+                                        }
                                         if (model->verbose) {
                                             double spend = std::chrono::duration<double>(
                                                 std::chrono::steady_clock::now() - chunkStartTime).count();
@@ -4934,21 +4955,25 @@ namespace fastllm {
                                     if (!singleContext->multimodalInput.empty()) {
                                         const auto multimodalForwardBegin =
                                             std::chrono::steady_clock::now();
-                                        FastllmEvent(
-                                            "prefill", singleContext->requestId,
-                                            "multimodal_forward_begin",
-                                            "input_tokens=%d", (int)inputIds.Count(0));
+                                        if (prefillTokens > 0) {
+                                            FastllmEvent(
+                                                "prefill", singleContext->requestId,
+                                                "multimodal_forward_begin",
+                                                "input_tokens=%d", (int)inputIds.Count(0));
+                                        }
                                         ret = model->ForwardMultimodal(inputIds,
                                                             attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                                                             *positionIds[0], *pastKeyValue1, singleContext->multimodalInput,
                                                             generationConfigs[0], tokensManager, &logits);
-                                        FastllmEvent(
-                                            "prefill", singleContext->requestId,
-                                            "multimodal_forward_end",
-                                            "elapsed_ms=%.3f output_rows=%zu",
-                                            std::chrono::duration<double, std::milli>(
-                                                std::chrono::steady_clock::now() - multimodalForwardBegin).count(),
-                                            ret.size());
+                                        if (prefillTokens > 0) {
+                                            FastllmEvent(
+                                                "prefill", singleContext->requestId,
+                                                "multimodal_forward_end",
+                                                "elapsed_ms=%.3f output_rows=%zu",
+                                                std::chrono::duration<double, std::milli>(
+                                                    std::chrono::steady_clock::now() - multimodalForwardBegin).count(),
+                                                ret.size());
+                                        }
                                     } else {
                                         if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
                                             model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
@@ -4960,6 +4985,7 @@ namespace fastllm {
                                     }
                                 }
                             }
+                            nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                             decodeBudget.Update(prefillTokens > 0, std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - prefillStartTime).count(),
                                 activeDecode >= std::max(1, model->prefillBatchPolicy.minDecodeRequests), scheduling.fairnessMs);
@@ -5040,20 +5066,30 @@ namespace fastllm {
                             for (int i = 0; i < handles.size(); i++) {
                                 inference_trace::DetailSpan tokenTrace("lookup", detail);
                                 auto &it = *model->responseContextDict.dicts.find(handles[i]);
+                                const bool nativePrompt = it.second->curTokens == 0;
+                                const uint64_t visionDeltaNs = (singleContext == it.second)
+                                    ? (it.second->nativeGeneration.visionElapsedNs - nativeVisionBeforeNs) : 0;
                                 tokenTrace.Next("stop_check_and_record");
                                 if (generationConfigs[i].prefill_chunk_remaining > 0) {
                                     it.second->prefillOffset += seqLens[i];
                                     it.second->prefillQueuedAt = PrefillBatchPolicy::Clock::now();
+                                    RecordRequestNativeStep(it.second, true, true, seqLens[i],
+                                                            nativeStepBeginNs, nativeStepEndNs, visionDeltaNs);
+                                    ReportRequestProgress(it.second, "prefill", false);
                                     continue; // No sampling, output, EOS, grammar or output-limit update.
                                 }
                                 it.second->prefillOffset = 0;
                                 it.second->replayingKV = false;
                                 int curRet = ret[i];
                                 size_t suffixIndex = 0;
+                                bool commitPrompt = nativePrompt;
                                 do {
                                     tokenTrace.Next("token_state_and_queue");
-                                    if (model->CommitGeneratedToken(*it.second, curRet, maxTotalLens))
+                                    if (model->CommitGeneratedToken(*it.second, curRet, maxTotalLens)) {
                                         QueueGeneratedResultLogits(it.second, logits, i);
+                                        RecordRequestNativeCommit(it.second, commitPrompt);
+                                        commitPrompt = false;
+                                    }
                                     if (it.second->isEnding) break;
                                     if (haveSuffixes) {
                                         if (suffixIndex == verifiedSuffixes[i].size()) break;
@@ -5063,6 +5099,9 @@ namespace fastllm {
                                     ++it.second->preTokens;
                                     if (model->verbose) ++genTokens;
                                 } while (true);
+                                RecordRequestNativeStep(it.second, nativePrompt, false, nativePrompt ? seqLens[i] : 0,
+                                                        nativeStepBeginNs, nativeStepEndNs, visionDeltaNs);
+                                ReportRequestProgress(it.second, nativePrompt ? "prefill" : "decode", it.second->isEnding);
                             }
                             {
                                 inference_trace::DetailSpan notifyTrace("notify_consumers", detail);

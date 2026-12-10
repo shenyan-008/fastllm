@@ -147,6 +147,7 @@ namespace fastllm {
         bool WaitPersistentPrefixCache(int timeoutMs) override;
         void ClosePersistentPrefixAdmission() override;
         std::string PersistentPrefixCacheStatistics() const override;
+        std::map<std::string, std::string> GetCacheCapacityObservation() override;
 
     private:
         friend struct Qwen4PrefixCacheTestAccess;
@@ -638,6 +639,7 @@ namespace fastllm {
             std::vector<float> &output);
         void SavePersistentImageEmbedding(const std::string &key, const float *data, size_t count);
         bool ReclaimPersistentPrefixWriteLeases();
+        void NotifyPersistentPrefixDecodeActivity(bool active);
 
         std::vector<uint64_t> pleMultipliers;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
