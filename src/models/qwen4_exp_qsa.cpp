@@ -13,6 +13,12 @@ bool FastllmCudaQwen4PrepareIndexerVec8(
         const fastllm::Data &packed, const fastllm::Data &weight, const fastllm::Data &positions,
         int heads, int channels, int rotary, float eps, float theta,
         fastllm::Data &query, fastllm::Data &key);
+bool FastllmCudaQwen4SplitIndexQkProjTp4(
+        int rank, const int *devices4, int queryStart,
+        const fastllm::Data &typedInput, const fastllm::Data &indexProjWeight,
+        const fastllm::Data &qNormWeight, const fastllm::Data &positions,
+        int heads, int channels, int rotary, float eps, float theta,
+        fastllm::Data &query, fastllm::Data &key);
 struct Qwen4MtpPrecomputedKv {
     fastllm::Data *key = nullptr;
     fastllm::Data *value = nullptr;
@@ -362,12 +368,30 @@ namespace fastllm {
 #endif
         {
             Qwen4AttentionInput(input, typedInput, this->dataType);
+            Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
+            bool splitPrepared = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (!skipSelection && deviceCompatibleMask && state.causalServingCache &&
+                sequence >= 256 && threadTpRank >= 0 && threadTpOwner != nullptr &&
+                threadTpOwner->devices.size() == 4 && !qsaLayerSplitTp4 &&
+                this->indexerKvHeads == 1 && this->indexerHeads == 4 && this->indexerHeadDim == 128 &&
+                ((previousLength + sequence) / this->indexerCompressRatio) >
+                    (this->indexerBudget / this->indexerCompressRatio)) {
+                Qwen4CudaDeviceGuard guard(typedInput.dataDeviceIds);
+                splitPrepared = FastllmCudaQwen4SplitIndexQkProjTp4(
+                    threadTpRank, threadTpOwner->devices.data(), previousLength,
+                    typedInput, this->weight[indexer + "index_qk_proj.weight"],
+                    indexNorm, positionIds,
+                    this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                    this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+            }
+#endif
+            if (!splitPrepared) {
             Linear(typedInput,
                    this->weight[indexer + "index_qk_proj.weight"],
                    Data(), projected);
             const int queryColumns =
                 this->indexerHeads * this->indexerHeadDim;
-            Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
             if (skipSelection) {
                 Split(projected, -1, queryColumns,
                       queryColumns +
@@ -405,6 +429,7 @@ namespace fastllm {
                             this->rms_norm_eps, query);
                     ApplyTextRotary(query, positionIds);
                 }
+            }
             }
         }
 

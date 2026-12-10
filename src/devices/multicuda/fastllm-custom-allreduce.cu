@@ -1299,6 +1299,17 @@ struct CustomArSparseSampleCtrl {
     int32_t _pad;
 };
 
+struct CustomArSparseSampleCtrl4 {
+    int32_t *rank0SparseIds;   // row bi at + bi * 64
+    float *rank0SparseProbs;   // row bi at + bi * 64
+    int32_t *rank0TokOut;      // row bi at + bi
+    float temperature[4];
+    float topP[4];
+    int32_t topK[4];
+    int32_t batchSize;
+    int32_t _pad;
+};
+
 __device__ __forceinline__ float CustomArSplitMixUniform(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -1467,6 +1478,178 @@ void FastllmCustomPushTop64SampleMergeKernel4(
             *reinterpret_cast<int32_t *>(peers.buf[p] + base) = winner;
             CustomArStoreRelease(&allFlags.flag[p]->arrive[frame][0][0], tag);
         }
+    }
+}
+
+// Phase 4: 4-GPU 1-CTA CUDA-graph-safe Exact (top_k, top_p) Sparse Sampled MTP Draft Merge for batch=1..4.
+// Single-CTA invariant preserves selfFlag->step[0] frame synchronization across all hcPushFlags kernels.
+__global__ __launch_bounds__(256, 2)
+void FastllmCustomPushTop64SampleMergeBatchKernel4(
+        const uint2 * __restrict__ localTop64, int vocabOffset,
+        const CustomArSparseSampleCtrl4 * __restrict__ ctrl,
+        int32_t * __restrict__ outTokenId, float * __restrict__ outTokenFloat,
+        char * __restrict__ localBuf, CustomArPush16BFlagPtrs4 allFlags,
+        CustomArPush16BFlag4 * __restrict__ selfFlag,
+        int rank, CustomArPush16BPtrs4 peers, uint64_t rngSeed, int rows) {
+    const int tid = threadIdx.x;
+    __shared__ uint32_t sTag;
+    if (tid == 0) {
+        sTag = selfFlag->step[0] + 1;
+        selfFlag->step[0] = sTag;
+    }
+    __syncthreads();
+    const uint32_t tag = sTag;
+    const int frame = int(tag % 3);
+    const size_t base = size_t(frame) * kCustomArPush16BFrameBytes;
+
+    if (rank != 0) {
+        const int totalCand = rows * 64;
+        if (tid < totalCand) {
+            const int row = tid >> 6;
+            const float T = ctrl ? ctrl->temperature[row] : 1.0f;
+            const float invT = (T > 0.0f) ? (1.0f / T) : 1.0f;
+            const uint2 raw = localTop64[tid];
+            const float rawScore = __uint_as_float(raw.x);
+            const int32_t localTok = static_cast<int32_t>(raw.y);
+            const int32_t gTok = (localTok >= 0 && isfinite(rawScore)) ? (vocabOffset + localTok) : -1;
+            const float sc = (gTok >= 0) ? (rawScore * invT) : -INFINITY;
+            reinterpret_cast<uint2 *>(peers.buf[0] + base + size_t(rank) * kCustomArPush16BSlotBytes)[tid] =
+                make_uint2(__float_as_uint(sc), static_cast<uint32_t>(gTok));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            CustomArStoreRelease(&allFlags.flag[0]->arrive[frame][0][rank], tag);
+            while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][0]) != tag) {}
+        }
+        __syncthreads();
+        if (tid < rows) {
+            const int32_t winner = __ldcg(reinterpret_cast<const int32_t *>(localBuf + base) + tid);
+            if (outTokenId) outTokenId[tid] = winner;
+            if (outTokenFloat) outTokenFloat[tid] = static_cast<float>(winner);
+        }
+        return;
+    }
+
+    __shared__ float sScore[256];
+    __shared__ int32_t sTok[256];
+    __shared__ float sProbs[64];
+    __shared__ int32_t sWinners[4];
+
+    if (tid >= 1 && tid <= 3) {
+        while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][tid]) != tag) {}
+    }
+    __syncthreads();
+
+    for (int row = 0; row < rows; ++row) {
+        if (tid < 64) {
+            const float T = ctrl ? ctrl->temperature[row] : 1.0f;
+            const float invT = (T > 0.0f) ? (1.0f / T) : 1.0f;
+            const uint2 raw = localTop64[row * 64 + tid];
+            const float rawScore = __uint_as_float(raw.x);
+            const int32_t localTok = static_cast<int32_t>(raw.y);
+            const int32_t gTok = (localTok >= 0 && isfinite(rawScore)) ? (vocabOffset + localTok) : -1;
+            sScore[tid] = (gTok >= 0) ? (rawScore * invT) : -INFINITY;
+            sTok[tid] = gTok;
+        } else {
+            const int r = tid >> 6;
+            const int j = tid & 63;
+            const uint2 raw = __ldcg(reinterpret_cast<const uint2 *>(
+                localBuf + base + size_t(r) * kCustomArPush16BSlotBytes) + row * 64 + j);
+            sScore[tid] = __uint_as_float(raw.x);
+            sTok[tid] = static_cast<int32_t>(raw.y);
+        }
+        __syncthreads();
+
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                if (tid < 128) {
+                    const int lowMask = j - 1;
+                    const int lo = ((tid & ~lowMask) << 1) | (tid & lowMask);
+                    const int hi = lo | j;
+                    const bool desc = ((lo & k) == 0);
+                    const float sa = sScore[lo], sb = sScore[hi];
+                    const int32_t ta = sTok[lo], tb = sTok[hi];
+                    const bool swap = desc ? CustomArTopCandBetter(sb, tb, sa, ta)
+                                           : CustomArTopCandBetter(sa, ta, sb, tb);
+                    if (swap) {
+                        sScore[lo] = sb; sTok[lo] = tb;
+                        sScore[hi] = sa; sTok[hi] = ta;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0) {
+            int validN = 0;
+            while (validN < 64 && sTok[validN] >= 0 && isfinite(sScore[validN])) ++validN;
+            int32_t winner = -1;
+            int keep = 0;
+            if (validN > 0) {
+                int reqK = ctrl ? ctrl->topK[row] : 64;
+                if (reqK <= 0 || reqK > 64) reqK = 64;
+                const int k = min(reqK, validN);
+                const float cutS = sScore[k - 1];
+                int validK = k;
+                while (validK < validN && sScore[validK] == cutS) ++validK;
+                const float maxS = sScore[0];
+                float sum = 0.0f;
+                for (int i = 0; i < validK; ++i) {
+                    const float w = expf(sScore[i] - maxS);
+                    sProbs[i] = w;
+                    sum += w;
+                }
+                if (sum > 0.0f && isfinite(sum)) {
+                    const float invSum = 1.0f / sum;
+                    for (int i = 0; i < validK; ++i) sProbs[i] *= invSum;
+                    const float topP = ctrl ? fmaxf(1.0e-6f, fminf(1.0f, ctrl->topP[row])) : 1.0f;
+                    if (topP < 1.0f) {
+                        float mass = 0.0f;
+                        do { mass += sProbs[keep++]; } while (keep < validK && mass < topP);
+                        const float boundary = sProbs[keep - 1];
+                        while (keep < validK && sProbs[keep] == boundary) mass += sProbs[keep++];
+                        const float invMass = 1.0f / mass;
+                        for (int i = 0; i < keep; ++i) sProbs[i] *= invMass;
+                    } else {
+                        keep = validK;
+                    }
+                    const uint64_t rKey = rngSeed ^ (uint64_t(tag) * 0x9e3779b97f4a7c15ULL) ^
+                                          (uint64_t(row) * 0xbf58476d1ce4e5b9ULL);
+                    const float u = CustomArSplitMixUniform(rKey);
+                    float cum = 0.0f;
+                    winner = sTok[keep - 1];
+                    for (int i = 0; i < keep; ++i) {
+                        cum += sProbs[i];
+                        if (u < cum) { winner = sTok[i]; break; }
+                    }
+                }
+            }
+            if (ctrl && ctrl->rank0SparseIds && ctrl->rank0SparseProbs) {
+                int32_t *dstIds = ctrl->rank0SparseIds + row * 64;
+                float *dstProbs = ctrl->rank0SparseProbs + row * 64;
+                for (int i = 0; i < 64; ++i) {
+                    dstIds[i] = (i < keep) ? sTok[i] : -1;
+                    dstProbs[i] = (i < keep) ? sProbs[i] : 0.0f;
+                }
+            }
+            sWinners[row] = winner;
+        }
+        __syncthreads();
+    }
+
+    if (tid < rows) {
+        const int32_t winner = sWinners[tid];
+        if (ctrl && ctrl->rank0TokOut) ctrl->rank0TokOut[tid] = winner;
+        if (outTokenId) outTokenId[tid] = winner;
+        if (outTokenFloat) outTokenFloat[tid] = static_cast<float>(winner);
+#pragma unroll
+        for (int p = 1; p < 4; ++p) {
+            reinterpret_cast<int32_t *>(peers.buf[p] + base)[tid] = winner;
+        }
+    }
+    __syncthreads();
+    if (tid >= 1 && tid <= 3) {
+        CustomArStoreRelease(&allFlags.flag[tid]->arrive[frame][0][0], tag);
     }
 }
 
@@ -5762,8 +5945,8 @@ bool FastllmCudaCustomPushSampleMerge4(const void *localPartial16B, const void *
 
 bool FastllmCudaCustomPushTop64SampleMerge4(
         const void *localTop64, int vocabOffset, const void *ctrlDevice,
-        void *outTokenId, void *outTokenFloat, int deviceId) {
-    if (!localTop64 || !ctrlDevice || (!outTokenId && !outTokenFloat)) return false;
+        void *outTokenId, void *outTokenFloat, int deviceId, int rows) {
+    if (!localTop64 || !ctrlDevice || (!outTokenId && !outTokenFloat) || rows < 1 || rows > 4) return false;
     CustomArState &state = GetCustomArState();
     if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
         return false;
@@ -5777,15 +5960,27 @@ bool FastllmCudaCustomPushTop64SampleMerge4(
         std::random_device rd;
         return (uint64_t(rd()) << 32) ^ uint64_t(rd()) ^ 0xd2b74407b1ce6e93ULL;
     }();
-    FastllmCustomPushTop64SampleMergeKernel4<<<1, 256, 0, cudaStreamPerThread>>>(
-        reinterpret_cast<const uint2 *>(localTop64), vocabOffset,
-        reinterpret_cast<const CustomArSparseSampleCtrl *>(ctrlDevice),
-        reinterpret_cast<int32_t *>(outTokenId),
-        reinterpret_cast<float *>(outTokenFloat),
-        state.hcPushPtrs.buf[rank],
-        state.hcPushFlags,
-        state.hcPushFlags.flag[rank],
-        rank, state.hcPushPtrs, sSeed);
+    if (rows == 1) {
+        FastllmCustomPushTop64SampleMergeKernel4<<<1, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint2 *>(localTop64), vocabOffset,
+            reinterpret_cast<const CustomArSparseSampleCtrl *>(ctrlDevice),
+            reinterpret_cast<int32_t *>(outTokenId),
+            reinterpret_cast<float *>(outTokenFloat),
+            state.hcPushPtrs.buf[rank],
+            state.hcPushFlags,
+            state.hcPushFlags.flag[rank],
+            rank, state.hcPushPtrs, sSeed);
+    } else {
+        FastllmCustomPushTop64SampleMergeBatchKernel4<<<1, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint2 *>(localTop64), vocabOffset,
+            reinterpret_cast<const CustomArSparseSampleCtrl4 *>(ctrlDevice),
+            reinterpret_cast<int32_t *>(outTokenId),
+            reinterpret_cast<float *>(outTokenFloat),
+            state.hcPushPtrs.buf[rank],
+            state.hcPushFlags,
+            state.hcPushFlags.flag[rank],
+            rank, state.hcPushPtrs, sSeed, rows);
+    }
     if (cudaGetLastError() != cudaSuccess) {
         FastllmCudaSetThreadError();
         return false;

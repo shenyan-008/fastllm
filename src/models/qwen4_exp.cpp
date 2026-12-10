@@ -94,7 +94,7 @@ bool FastllmCudaCustomPushSampleMerge4(const void *localPartial16B, const void *
                                        void *outTokenId, void *outTokenFloat, int deviceId);
 bool FastllmCudaCustomPushTop64SampleMerge4(const void *localTop64, int vocabOffset,
                                             const void *ctrlDevice, void *outTokenId,
-                                            void *outTokenFloat, int deviceId);
+                                            void *outTokenFloat, int deviceId, int rows = 1);
 bool FastllmCudaMtpReserveDraftCounter();
 bool FastllmCudaMtpSampleDraftShard(const float *logits, const void *ctrlDevice,
                                     void *scratchPartials, void *outPartial16B,
@@ -6625,9 +6625,9 @@ namespace fastllm {
             return cloned;
         }
         if (!Qwen4CopyCompactCacheTensor(
-                source.key, cloned->key, true) ||
+                source.key, cloned->key, true, source.attentionState.causalServingCache) ||
             !Qwen4CopyCompactCacheTensor(
-                source.value, cloned->value, true)) {
+                source.value, cloned->value, true, source.attentionState.causalServingCache)) {
             return nullptr;
         }
         cloned->deferredTargetHidden.CopyFrom(
@@ -14932,6 +14932,12 @@ namespace fastllm {
                 Data hostLse(FLOAT32, {drafts}, zeroLse);
                 q.proposalLogits.CopyFrom(hostLogits);
                 q.proposalLogsumexp.CopyFrom(hostLse);
+                if (q.proposals.size() == size_t(drafts)) {
+                    Data hostToks(INT32, {drafts});
+                    hostToks.Allocate();
+                    std::memcpy(hostToks.cpuData, q.proposals.data(), size_t(drafts) * sizeof(int));
+                    q.sampledTokenIds.CopyFrom(hostToks);
+                }
             }
             AssertInFastLLM(q.sampleProposal && q.proposalCount == drafts &&
                 int(q.proposals.size()) == drafts && f->hostInputTokens && int(f->hostInputTokens->size()) == rows &&
@@ -15228,7 +15234,7 @@ namespace fastllm {
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         const int tpGraphMaxBs = (isTp && threadTpState->devices.size() == 4 && embed_dim > 0)
-            ? std::max(1, 8192 / (verifyRows * embed_dim)) : maxPrecap;
+            ? std::max(1, 32768 / (verifyRows * embed_dim)) : maxPrecap;
         const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, tpGraphMaxBs, qwen4::BatchQsaPackCapacity()});
         if (maxBs < 1 || verifyRows > 8) return;
         if (hasDraft) {
@@ -15569,14 +15575,18 @@ namespace fastllm {
         const int chunkRows = GetChunkedPrefillSize();
         if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && Qwen4PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
-            // The first warm chunk has no retained prefix checkpoints. Later
-            // chunks coexist with recurrent snapshots and the next draft's inputs.
+            // Retain continuedPrefill capacity for TakeIdleCudaPrefillWorkspace() so 12K prefill
+            // chunks never overflow CudaWorkspace into cudaMalloc/RetryMallocAfterReleasingIdle.
             const long long records = RecurrentPrefixMaxRecords(linearSlots);
             const long long limit = Qwen4PrefixSnapshotByteLimit(targets.size());
+            const long long extraGraphPrefillWs =
+                (targets.size() == 4 && maxBatch > 1 && FastllmCudaRuntimeArch() == 75)
+                    ? (96LL * 1024LL * 1024LL) : 0LL;
             for (auto &entry : budgets) {
                 const auto &budget = entry.second;
                 const long long perSnapshot = budget.fixed / linearSlots - lookahead * budget.kv;
-                entry.second.continuedPrefill = std::min(limit, perSnapshot * (records + 1));
+                entry.second.continuedPrefill =
+                    std::min(limit, perSnapshot * (records + 1)) + extraGraphPrefillWs;
             }
             auto &root = *targets.front().first;
             if (root.dflash && !shapes.front().empty()) {
@@ -15655,7 +15665,12 @@ namespace fastllm {
             // fixed states and delayed token-growing caches independently.
             const long long configuredReserve =
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
-            const long long rawAvailable = freeBytes[device] - configuredReserve - prefillWsReserve;
+            const long long graphPrecapReserve =
+                (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() &&
+                 targets.size() == 4 && maxBatch > 1 && FastllmCudaRuntimeArch() == 75)
+                    ? (96LL * 1024LL * 1024LL) : 0LL;
+            const long long rawAvailable =
+                freeBytes[device] - configuredReserve - prefillWsReserve - graphPrecapReserve;
             long long runtimeHeadroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
             if (const char *hrEnv = std::getenv("FASTLLM_QWEN4_RUNTIME_HEADROOM_MB")) {
                 if (hrEnv[0] != '\0') {

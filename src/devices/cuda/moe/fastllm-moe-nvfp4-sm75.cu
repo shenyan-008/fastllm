@@ -1416,12 +1416,13 @@ __global__ __launch_bounds__(256, 2) void Sm75W4A16DownBM64_2CtaKernel(
         const int32_t * __restrict__ numBlocksQuad,
         int32_t * __restrict__ workCounter,
         const float * __restrict__ routeScores,
-        int hidden, int topk, int nTileStart, int nTileEnd) {
+        int hidden, int topk, int nTileStart, int nTileEnd, int bandWidth = 0) {
     const int totalTiles = numBlocksQuad[4];
     const int numNTiles = hidden >> 7;
-    const int nBegin = max(0, nTileStart);
-    const int nStop = min(numNTiles, nTileEnd);
-    if (totalTiles <= 0 || nBegin >= nStop) return;
+    if (totalTiles <= 0 || numNTiles <= 0) return;
+    const int numBands = (bandWidth > 0) ? ((numNTiles + bandWidth - 1) / bandWidth) : 1;
+    const int totalWork = numBands * totalTiles;
+    if (bandWidth <= 0 && max(0, nTileStart) >= min(numNTiles, nTileEnd)) return;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1460,8 +1461,17 @@ __global__ __launch_bounds__(256, 2) void Sm75W4A16DownBM64_2CtaKernel(
     while (true) {
         if (tid == 0) sTileIdx = atomicAdd(workCounter, 1);
         __syncthreads();
-        const int tileIdx = sTileIdx;
-        if (tileIdx >= totalTiles) break;
+        const int workIdx = sTileIdx;
+        if (workIdx >= totalWork) break;
+        int tileIdx = workIdx;
+        int nBegin = max(0, nTileStart);
+        int nStop = min(numNTiles, nTileEnd);
+        if (bandWidth > 0) {
+            const int band = workIdx / totalTiles;
+            tileIdx = workIdx - band * totalTiles;
+            nBegin = band * bandWidth;
+            nStop = min(numNTiles, nBegin + bandWidth);
+        }
 
         const int expert = tileExperts64[tileIdx];
         const int curBase = tileStarts64[tileIdx];
@@ -1919,15 +1929,28 @@ bool FastllmCudaSm75Nvfp4TensorCoreMoeAddShared(
     }
     if (doMoeProf) cudaEventRecord(ev2b, stream);
 
-    for (int b = 0; b < numDownBands; ++b) {
-        const int nSt = b * effBand;
-        const int nEn = std::min(numDownNTiles, nSt + effBand);
+    static const bool downSingleLaunch = []() {
+        const char *e = std::getenv("FASTLLM_SM75_NVFP4_DOWN_SINGLE_LAUNCH");
+        return e && e[0] == '1';
+    }();
+    if (downSingleLaunch && numDownBands > 1) {
         Sm75W4A16DownBM64_2CtaKernel<<<s_smCount * 2, 256, 0, stream>>>(
             scratch->act, view.downWeight, view.downScale, view.downGlobalScale,
             cudaOutput, scratch->sortedTasks,
             scratch->tileExperts64, scratch->tileStarts64, scratch->tileLens64,
-            scratch->numBlocksQuad, scratch->workCounters + 2 + b, cudaScore,
-            hidden, topk, nSt, nEn);
+            scratch->numBlocksQuad, scratch->workCounters + 2, cudaScore,
+            hidden, topk, 0, numDownNTiles, effBand);
+    } else {
+        for (int b = 0; b < numDownBands; ++b) {
+            const int nSt = b * effBand;
+            const int nEn = std::min(numDownNTiles, nSt + effBand);
+            Sm75W4A16DownBM64_2CtaKernel<<<s_smCount * 2, 256, 0, stream>>>(
+                scratch->act, view.downWeight, view.downScale, view.downGlobalScale,
+                cudaOutput, scratch->sortedTasks,
+                scratch->tileExperts64, scratch->tileStarts64, scratch->tileLens64,
+                scratch->numBlocksQuad, scratch->workCounters + 2 + b, cudaScore,
+                hidden, topk, nSt, nEn, 0);
+        }
     }
 
     if (doMoeProf) {

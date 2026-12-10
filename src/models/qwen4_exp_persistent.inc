@@ -303,7 +303,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         restoreTimeoutMs = EnvInt("FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS", 100000);
         const std::string yieldEnv = Env("FASTLLM_PREFIX_EXPORT_YIELD_DECODE", "1");
         exportYieldDecode = (yieldEnv != "0" && yieldEnv != "false" && yieldEnv != "off");
-        exportYieldMaxMs = EnvInt("FASTLLM_PREFIX_EXPORT_YIELD_MAX_MS", 30000);
+        exportYieldMaxMs = EnvInt("FASTLLM_PREFIX_EXPORT_YIELD_MAX_MS", 180000);
     }
 
     void NotifyDecodeActivity(bool active) {
@@ -1248,7 +1248,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             st.mtpIssued = origMtpIssued;
             st.kv.resize(origKvSize);
         };
-        const int bundlePages = std::max(1, 512 / pageLen);
+        const int bundlePages = std::max(1, 2048 / pageLen);
         std::vector<uint8_t> tmpPage;
         for (int pBegin = startPage; pBegin < endPage; pBegin += bundlePages) {
             WaitForDecodeIdle(exportWaitStart);

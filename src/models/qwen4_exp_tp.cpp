@@ -1651,8 +1651,8 @@ namespace fastllm {
         }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
         if (persistentPrefixCache != nullptr && !autoWarmupRunning.load() &&
-            batch == 1 && !precomputedEmbedding && !hasVisualPatch &&
-            inputIds.dims.size() >= 2 && inputIds.dims[1] == 1) {
+            !precomputedEmbedding && !hasVisualPatch &&
+            inputIds.dims.size() >= 2 && inputIds.dims[1] >= 1) {
             NotifyPersistentPrefixDecodeActivity(true);
         }
         // Prefix lookup also takes this mutex: publish the rank vector only

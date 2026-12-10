@@ -230,15 +230,25 @@ void *CudaWorkspace::Allocate(size_t bytes) {
         const std::thread::id callerTid = std::this_thread::get_id();
         auto &waited = waitedFenceSeq[callerTid];
         if (waited.size() < streamFences.size()) waited.resize(streamFences.size(), 0);
+        int previous = -1;
+        bool switched = false;
         for (size_t i = 0; i < streamFences.size(); ++i) {
             const auto &fence = streamFences[i];
             if (fence.seq == 0) continue;
             if (fence.isCurrentThread && fence.threadId == callerTid) continue;
             if (waited[i] < fence.seq) {
+                if (!switched) {
+                    previous = FastllmCudaGetDevice();
+                    if (previous != device) {
+                        FastllmCudaSetDevice(device);
+                        switched = true;
+                    }
+                }
                 FastllmCudaCurrentThreadStreamWaitEvent(fence.event);
                 waited[i] = fence.seq;
             }
         }
+        if (switched) FastllmCudaSetDevice(previous);
     }
     auto best = available.end();
     for (auto it = available.begin(); it != available.end(); ++it) {
@@ -273,20 +283,20 @@ void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThr
             break;
         }
     }
+    const int previous = FastllmCudaGetDevice();
+    if (previous != device) FastllmCudaSetDevice(device);
     if (idx == streamFences.size()) {
-        const int previous = FastllmCudaGetDevice();
-        if (previous != device) FastllmCudaSetDevice(device);
         StreamFence fence;
         fence.isCurrentThread = currentThread;
         fence.threadId = tid;
         fence.stream = keyStream;
         fence.event = FastllmCudaEventCreate();
-        if (previous != device) FastllmCudaSetDevice(previous);
         streamFences.push_back(fence);
     }
     StreamFence &fence = streamFences[idx];
     if (currentThread) FastllmCudaEventRecordCurrentThread(fence.event);
     else FastllmCudaEventRecord(fence.event, stream);
+    if (previous != device) FastllmCudaSetDevice(previous);
     ++fence.seq;
 }
 

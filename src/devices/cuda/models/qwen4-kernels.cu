@@ -7696,6 +7696,72 @@ namespace {
         }
     }
 
+    // Phase 4C-2B: In-place RMSNorm + RoPE on ONLY this TP4 rank's [sliceStart, sliceStart+myRows) query slice!
+    __global__ __launch_bounds__(256, 4) void Qwen4PrepareIndexerQuerySliceInPlaceKernel(
+            half * __restrict__ querySlice, const float * __restrict__ weight,
+            const float * __restrict__ positionsSlice, int myRows,
+            int heads, int rotary, float eps, float theta) {
+        constexpr int CH = 128;
+        __shared__ float shInvFreq[64];
+        __shared__ float shWeight[CH];
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int halfRot = rotary >> 1;
+        if (tid < halfRot) {
+            shInvFreq[tid] = static_cast<float>(1.0 / ::pow(static_cast<double>(theta),
+                                                            static_cast<double>(2 * tid) / static_cast<double>(rotary)));
+        }
+        if (tid < CH) {
+            shWeight[tid] = weight[tid];
+        }
+        __syncthreads();
+
+        const int token = blockIdx.x * 8 + warp;
+        if (token >= myRows) return;
+
+        const float pos = float(int(__ldg(&positionsSlice[token])));
+        float c0 = 1.0f, s0 = 0.0f;
+        if (lane < halfRot) {
+            __sincosf(pos * shInvFreq[lane], &s0, &c0);
+        }
+
+        __shared__ half shNorm[8][CH];
+        half *myNorm = shNorm[warp];
+        half2 *myNorm2 = reinterpret_cast<half2 *>(myNorm);
+        half *tokPtr = querySlice + size_t(token) * heads * CH;
+        for (int h = 0; h < heads; ++h) {
+            half *outH = tokPtr + size_t(h) * CH;
+            const half2 *in2 = reinterpret_cast<const half2 *>(outH);
+            const float2 v0 = __half22float2(__ldg(&in2[lane]));
+            const float2 v1 = __half22float2(__ldg(&in2[lane + 32]));
+            float sum0 = v0.x * v0.x + v0.y * v0.y;
+            float sum1 = v1.x * v1.x + v1.y * v1.y;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum0 += __shfl_down_sync(0xffffffffu, sum0, off);
+                sum1 += __shfl_down_sync(0xffffffffu, sum1, off);
+            }
+            float sc = (lane == 0) ? rsqrtf((sum0 + sum1) * (1.0f / 128.0f) + eps) : 0.0f;
+            sc = __shfl_sync(0xffffffffu, sc, 0);
+            myNorm2[lane] = __floats2half2_rn(v0.x * sc * shWeight[lane * 2],
+                                             v0.y * sc * shWeight[lane * 2 + 1]);
+            myNorm2[lane + 32] = __floats2half2_rn(v1.x * sc * shWeight[(lane + 32) * 2],
+                                                   v1.y * sc * shWeight[(lane + 32) * 2 + 1]);
+            __syncwarp();
+            if (lane < halfRot) {
+                const float x = __half2float(myNorm[lane]);
+                const float y = __half2float(myNorm[lane + halfRot]);
+                outH[lane] = __float2half_rn(__fmaf_rn(x, c0, -__fmul_rn(y, s0)));
+                outH[lane + halfRot] = __float2half_rn(__fmaf_rn(x, s0, __fmul_rn(y, c0)));
+            }
+            for (int col = rotary + lane; col < CH; col += 32) {
+                outH[col] = myNorm[col];
+            }
+            __syncwarp();
+        }
+    }
+
     // SM75 WMMA FP16 QSA score prefill: 16 queries (64 head-rows) x 64 keys, 4 warps.
     // Exploits SM75 m16n16k16 accumulator layout where lanes differing by xor 4 & xor 8
     // hold the 4 heads of the same query and key column, enabling register-only ReLU+sum.
@@ -10903,10 +10969,18 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
     }();
     static const bool sparseStats = (std::getenv("FASTLLM_QWEN4_QSA_SPARSE_STATS") != nullptr);
     if (runImma && completeBlocks >= (useSparseEmit ? cfgSparseMinBlocks : 24576) && selectedK <= 512) {
-        constexpr int kInitChunk = 8192;
+        static const int cfgInitChunk = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_QSA_INIT_CHUNK");
+            int v = (e && e[0] != '\0') ? atoi(e) : 8192;
+            if (v < 2048) v = 2048;
+            if (v > 8192) v = 8192;
+            return (v / 64) * 64;
+        }();
+        const int kInitChunk = cfgInitChunk;
         const int kSuperChunk = cfgSuperChunk;
-        constexpr int maxCand = 4096; // 4096 * 4 B == 8192 * 2 B -> exact alias of scoresH!
+        constexpr int maxCand = 4096; // 4096 * 4 B = 16 KiB/row (aliases scoresH!)
         const int scoreStride = kInitChunk;
+        const size_t scoreRowBytes = std::max(size_t(scoreStride) * sizeof(half), size_t(maxCand) * sizeof(uint32_t));
         int tileRows = 0;
         half *scoresH = nullptr;
         int8_t *qInt8 = nullptr;
@@ -10915,13 +10989,44 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
         int32_t *carryIdx = nullptr;
         uint16_t *rowMinCarry = nullptr;
         uint32_t *candCount = nullptr;
+        void *borrowedSlab = nullptr;
+        bool ownSlab = false;
         const size_t carryBufMult = useSparseEmit ? 1u : 2u;
+        auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
         const int tryTiles[] = {4096, 3072, 2304, 2048, 1024, 512, 256, 128};
         for (int cand : tryTiles) {
             const int tr = std::min(myRows, cand);
             if (tr <= 0 || tr == tileRows) continue;
             tileRows = tr;
-            scoresH = (half *)FastllmCudaMalloc(size_t(tileRows) * scoreStride * sizeof(half));
+            const size_t bScores = align256(size_t(tileRows) * scoreRowBytes);
+            const size_t bQInt8 = align256(size_t(tileRows) * heads * headDim);
+            const size_t bQScale = align256(size_t(tileRows) * heads * sizeof(float));
+            const size_t bCarryS = align256(carryBufMult * tileRows * selectedK * sizeof(uint16_t));
+            const size_t bCarryI = align256(carryBufMult * tileRows * selectedK * sizeof(int32_t));
+            const size_t bRowMin = useSparseEmit ? align256(size_t(tileRows) * sizeof(uint16_t)) : 0u;
+            const size_t bCandC = useSparseEmit ? align256(size_t(tileRows) * sizeof(uint32_t)) : 0u;
+            const size_t totalBytes = bScores + bQInt8 + bQScale + bCarryS + bCarryI + bRowMin + bCandC;
+            size_t availBytes = 0;
+            borrowedSlab = FastllmBorrowCudaTempBuffer(totalBytes, &availBytes, &ownSlab);
+            if (borrowedSlab && availBytes >= totalBytes) {
+                uint8_t *p = static_cast<uint8_t *>(borrowedSlab);
+                scoresH = reinterpret_cast<half *>(p); p += bScores;
+                qInt8 = reinterpret_cast<int8_t *>(p); p += bQInt8;
+                qScale = reinterpret_cast<float *>(p); p += bQScale;
+                carryScores = reinterpret_cast<uint16_t *>(p); p += bCarryS;
+                carryIdx = reinterpret_cast<int32_t *>(p); p += bCarryI;
+                if (useSparseEmit) {
+                    rowMinCarry = reinterpret_cast<uint16_t *>(p); p += bRowMin;
+                    candCount = reinterpret_cast<uint32_t *>(p); p += bCandC;
+                }
+                break;
+            }
+            if (borrowedSlab) {
+                FastllmReleaseCudaTempBuffer(borrowedSlab, ownSlab);
+                borrowedSlab = nullptr;
+                ownSlab = false;
+            }
+            scoresH = (half *)FastllmCudaMalloc(size_t(tileRows) * scoreRowBytes);
             qInt8 = scoresH ? (int8_t *)FastllmCudaMalloc(size_t(tileRows) * heads * headDim) : nullptr;
             qScale = qInt8 ? (float *)FastllmCudaMalloc(size_t(tileRows) * heads * sizeof(float)) : nullptr;
             carryScores = qScale ? (uint16_t *)FastllmCudaMalloc(carryBufMult * tileRows * selectedK * sizeof(uint16_t)) : nullptr;
@@ -11089,13 +11194,17 @@ static bool FastllmCudaQwen4QSASelectHalfSm75Slice(
                 }
             }
         }
-        if (candCount) FastllmCudaFree(candCount);
-        if (rowMinCarry) FastllmCudaFree(rowMinCarry);
-        FastllmCudaFree(carryIdx);
-        FastllmCudaFree(carryScores);
-        FastllmCudaFree(qScale);
-        FastllmCudaFree(qInt8);
-        FastllmCudaFree(scoresH);
+        if (borrowedSlab) {
+            FastllmReleaseCudaTempBuffer(borrowedSlab, ownSlab);
+        } else {
+            if (candCount) FastllmCudaFree(candCount);
+            if (rowMinCarry) FastllmCudaFree(rowMinCarry);
+            FastllmCudaFree(carryIdx);
+            FastllmCudaFree(carryScores);
+            FastllmCudaFree(qScale);
+            FastllmCudaFree(qInt8);
+            FastllmCudaFree(scoresH);
+        }
         return ok;
     }
 
@@ -18054,6 +18163,36 @@ bool FastllmCudaQwen4Tp4PushPleHaloTwoHalf(
     return err == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
 }
 
+static void Qwen4ComputeTp4QsaSlice(int rank, int rows, int queryStart, int *sliceStartOut, int *myRowsOut) {
+    int rowStarts[4], rowCounts[4];
+    if (queryStart >= 8 * rows && (rows % 4) == 0) {
+        const int per = rows / 4;
+        for (int r = 0; r < 4; ++r) {
+            rowStarts[r] = r * per;
+            rowCounts[r] = per;
+        }
+    } else {
+        const double p = double(queryStart);
+        const double totalWork = double(rows) * (2.0 * p + double(rows));
+        int prevCut = 0;
+        for (int r = 0; r < 4; ++r) {
+            int cut = rows;
+            if (r + 1 < 4) {
+                const double frac = double(r + 1) / 4.0;
+                double m = std::sqrt(p * p + frac * totalWork) - p;
+                cut = int(std::llround(m));
+                if (rows >= 256) cut = ((cut + 8) / 16) * 16;
+                cut = std::max(prevCut + 1, std::min(rows - (3 - r), cut));
+            }
+            rowStarts[r] = prevCut;
+            rowCounts[r] = cut - prevCut;
+            prevCut = cut;
+        }
+    }
+    *sliceStartOut = rowStarts[rank];
+    *myRowsOut = rowCounts[rank];
+}
+
 // M12C-2 Async QSA AllGather Overlap: Begin computes local slice + pushes dQsaSel on dmaStream;
 // Finish runs barrier + wait evQsaPush + ExpandIndices after ProjectFullAttention + AttentionPrepare!
 bool FastllmCudaQwen4QSASelectTp4Begin(
@@ -18891,6 +19030,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         const char *e = std::getenv("FASTLLM_QWEN4_PAIR_DIRECT_BQ4");
         return e && e[0] == '1';
     }();
+    static const bool enableDirectBq2Ptx = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_PAIR_DIRECT_BQ2_PTX");
+        return e && e[0] == '1';
+    }();
     if (!enableDirectBq2 || !devices4 || !tp4BarrierFn || !pairBarrierFn ||
         rank < 0 || rank >= 4 || compressRatio != 4 || tokenBudget <= 0 ||
         (tokenBudget % 4) != 0 || queryStart < 0 || rows < 2048 || (rows % 8) != 0) {
@@ -18926,10 +19069,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         cudaFuncSetAttribute(Qwen4SparsePage4PlanDirectBq4, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Sm75G8Bq4DbKvSmem)));
-        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Sm75G8Bq4DbKvSmem)));
-        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32Ptx<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq2Bn32Ptx<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32Ptx<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm75G8Bq4Bn32Ptx<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         pairDirectBq2Dev = dev;
     }
@@ -19050,7 +19193,7 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
         cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairQPush[q][peer], 0);
         if (useBq4) {
             if (address.fp8) {
-                Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<true><<<dim3(qGroups, 1), 512, sizeof(Sm75G8Bq4DbKvSmem), stream>>>(
+                Qwen4SparseFlashPage4Sm75G8Bq4Bn32Ptx<true><<<dim3(qGroups, 1), 256, 0, stream>>>(
                     static_cast<const half *>(query.cudaData), keyData, valueData,
                     planPages, planMasks16, planCounts,
                     static_cast<half *>(localO.cudaData),
@@ -19059,7 +19202,7 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
                     reinterpret_cast<float2 *>(localLse.cudaData),
                     static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
             } else {
-                Qwen4SparseFlashPage4Sm75G8Bq4Bn32DbKv<false><<<dim3(qGroups, 1), 512, sizeof(Sm75G8Bq4DbKvSmem), stream>>>(
+                Qwen4SparseFlashPage4Sm75G8Bq4Bn32Ptx<false><<<dim3(qGroups, 1), 256, 0, stream>>>(
                     static_cast<const half *>(query.cudaData), keyData, valueData,
                     planPages, planMasks16, planCounts,
                     static_cast<half *>(localO.cudaData),
@@ -19069,23 +19212,45 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
                     static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
             }
         } else if (address.fp8) {
-            Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
-                static_cast<const half *>(query.cudaData), keyData, valueData,
-                planPages, masksAsU32, planCounts,
-                static_cast<half *>(localO.cudaData),
-                rows, 8, keyLength, maxPlanPages,
-                key.strides[0], value.strides[0], roundedScale, address, nullptr,
-                reinterpret_cast<float2 *>(localLse.cudaData),
-                static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            if (enableDirectBq2Ptx) {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32Ptx<true, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, masksAsU32, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            } else {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32<true, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, masksAsU32, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            }
         } else {
-            Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
-                static_cast<const half *>(query.cudaData), keyData, valueData,
-                planPages, masksAsU32, planCounts,
-                static_cast<half *>(localO.cudaData),
-                rows, 8, keyLength, maxPlanPages,
-                key.strides[0], value.strides[0], roundedScale, address, nullptr,
-                reinterpret_cast<float2 *>(localLse.cudaData),
-                static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            if (enableDirectBq2Ptx) {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32Ptx<false, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, masksAsU32, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            } else {
+                Qwen4SparseFlashPage4Sm75G8Bq2Bn32<false, true><<<dim3(qGroups, 1), 256, 0, stream>>>(
+                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    planPages, masksAsU32, planCounts,
+                    static_cast<half *>(localO.cudaData),
+                    rows, 8, keyLength, maxPlanPages,
+                    key.strides[0], value.strides[0], roundedScale, address, nullptr,
+                    reinterpret_cast<float2 *>(localLse.cudaData),
+                    static_cast<const half *>(peerQ.cudaData), localHalf, q * qGroups);
+            }
         }
         cudaEventRecord(g_qwen4Tp4P2P.evPairOReady[q][rank], stream);
         cudaStreamWaitEvent(dmaOStream, g_qwen4Tp4P2P.evPairOReady[q][rank], 0);
@@ -19316,6 +19481,97 @@ bool FastllmCudaQwen4PrepareIndexerVec8(
         static_cast<half *>(query.cudaData),
         static_cast<half *>(key.cudaData),
         seq, positions.dims[1], heads, rotary, eps, theta);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+extern const void *FastllmCudaLookupDualFp16Weight(int dev, const void *fp8Src, int k, int m);
+
+// Phase 4C-2B: TP4 Split index_qk_proj (K_all [128, H] x seq + Q_slice [512, H] x myRows) using Dual-FP16 cache.
+// Cuts index_qk_proj FLOPs by 60.0% and PrepareIndexerVec8 Q norm+RoPE by 75.0% with ZERO P2P!
+bool FastllmCudaQwen4SplitIndexQkProjTp4(
+        int rank, const int *devices4, int queryStart,
+        const fastllm::Data &typedInput, const fastllm::Data &indexProjWeight,
+        const fastllm::Data &qNormWeight, const fastllm::Data &positions,
+        int heads, int channels, int rotary, float eps, float theta,
+        fastllm::Data &query, fastllm::Data &key) {
+    static const bool enabled = []() {
+        const char *e = std::getenv("FASTLLM_QWEN4_SPLIT_INDEX_QK");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled || rank < 0 || rank >= 4 || !devices4 || queryStart < 0 ||
+        FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast() ||
+        typedInput.dataDevice != fastllm::DataDevice::CUDA ||
+        indexProjWeight.dataDevice != fastllm::DataDevice::CUDA ||
+        qNormWeight.dataDevice != fastllm::DataDevice::CUDA ||
+        positions.dataDevice != fastllm::DataDevice::CUDA ||
+        typedInput.dataType != fastllm::DataType::FLOAT16 ||
+        indexProjWeight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+        qNormWeight.dataType != fastllm::DataType::FLOAT32 ||
+        positions.dataType != fastllm::DataType::FLOAT32 ||
+        typedInput.dims.size() != 3 || typedInput.dims[0] != 1 || typedInput.dims[1] < 256 ||
+        indexProjWeight.dims.size() != 2 ||
+        heads != 4 || channels != 128 || rotary <= 0 || rotary > 64 || (rotary & 1) != 0 ||
+        indexProjWeight.dims[0] != (heads + 1) * channels ||
+        indexProjWeight.dims[1] != typedInput.dims[2] ||
+        positions.dims.size() != 2 || positions.dims[0] != 1 || positions.dims[1] < typedInput.dims[1] ||
+        !typedInput.cudaData || !indexProjWeight.cudaData || !qNormWeight.cudaData || !positions.cudaData) {
+        return false;
+    }
+    const int dev = devices4[rank];
+    const int seq = typedInput.dims[1];
+    const int hidden = typedInput.dims[2];
+    const int qCols = heads * channels;
+    const int totalCols = (heads + 1) * channels;
+    const half *persistW = reinterpret_cast<const half *>(
+        FastllmCudaLookupDualFp16Weight(dev, indexProjWeight.cudaData, totalCols, hidden));
+    if (!persistW) return false;
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+
+    int sliceStart = 0, myRows = 0;
+    Qwen4ComputeTp4QsaSlice(rank, seq, queryStart, &sliceStart, &myRows);
+    if (myRows <= 0 || sliceStart < 0 || sliceStart + myRows > seq) return false;
+
+    cudaSetDevice(dev);
+    auto prep = [&](fastllm::Data &d, const std::vector<int> &dims) {
+        d.dataType = fastllm::DataType::FLOAT16;
+        d.UpdateUnitSize();
+        d.dataDevice = fastllm::DataDevice::CUDA;
+        d.dataDeviceIds = {dev};
+        d.Resize(dims);
+        d.Allocate(false);
+    };
+    prep(query, {1, seq, heads, channels});
+    prep(key, {1, seq, channels});
+
+    auto handle = getFastllmCublasHandle();
+    const __half hAlpha = __float2half_rn(1.0f);
+    const __half hBeta = __float2half_rn(0.0f);
+    const half *inPtr = static_cast<const half *>(typedInput.cudaData);
+    // 1. K_all: [128, hidden] x [seq, hidden]^T -> [seq, 128]
+    cublasStatus_t stK = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        channels, seq, hidden, &hAlpha,
+        persistW + size_t(qCols) * hidden, CUDA_R_16F, hidden,
+        inPtr, CUDA_R_16F, hidden, &hBeta,
+        static_cast<half *>(key.cudaData), CUDA_R_16F, channels,
+        CUDA_R_16F, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (stK != CUBLAS_STATUS_SUCCESS) return false;
+    // 2. Q_slice: [512, hidden] x [myRows, hidden]^T -> query[sliceStart : sliceStart + myRows, 512]
+    half *qSliceDst = static_cast<half *>(query.cudaData) + size_t(sliceStart) * qCols;
+    cublasStatus_t stQ = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        qCols, myRows, hidden, &hAlpha,
+        persistW, CUDA_R_16F, hidden,
+        inPtr + size_t(sliceStart) * hidden, CUDA_R_16F, hidden, &hBeta,
+        qSliceDst, CUDA_R_16F, qCols,
+        CUDA_R_16F, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (stQ != CUBLAS_STATUS_SUCCESS) return false;
+    // 3. In-place RMSNorm + RoPE on ONLY this rank's myRows query slice!
+    Qwen4PrepareIndexerQuerySliceInPlaceKernel<<<(myRows + 7) / 8, 256, 0, cudaStreamPerThread>>>(
+        qSliceDst,
+        static_cast<const float *>(qNormWeight.cudaData),
+        static_cast<const float *>(positions.cudaData) + sliceStart,
+        myRows, heads, rotary, eps, theta);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
