@@ -1631,6 +1631,7 @@ struct DiskPrefixCache::ReadSession::State {
     // 而不是抛出含义模糊的 invalid_chunk_reference（见 ReadMany 的守卫）。
     bool manifestOnly = false;
     std::shared_ptr<void> v5Pin;   // keeps the V5 file chain/slot of the last Load alive
+    std::shared_ptr<DiskPrefixV5Store::StreamSession> v5Stream;
     uint64_t read=0;
     Refs allowed;
     // The lifecycle lease makes these bytes immutable. Keep at most four
@@ -2101,6 +2102,7 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         (void)publishedOnly;
         state->v4Objects.clear();
         state->manifestOnly = manifestOnly;
+        state->v5Stream.reset();
         state->v5Pin.reset();
         Json value; std::string v5Error;
         if (!state->owner->v5->Load(key,id,manifestOnly,value,&state->v4Objects,state->v5Pin,v5Error,progress))
@@ -2209,8 +2211,79 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
     const auto value=state->owner->LoadRecord(*state->database,id,key);
     Refs refs; CollectRefs(value,refs); state->allowed.insert(refs.begin(),refs.end()); return value;
 }
+bool DiskPrefixCache::ReadSession::OpenV5Stream(const std::string &key, const std::string &sourceIdentity, Json &outState) {
+    Check(state && IsDigest(key), "closed_read_session");
+    if (!state->owner->v5Mode || !state->owner->v5) return false;
+    const auto id = sourceIdentity.empty() ? state->owner->identity : sourceIdentity;
+    Check(IsDigest(id), "invalid_checkpoint_identity");
+    state->v4Objects.clear();
+    state->manifestOnly = false;
+    state->v5Stream.reset();
+    state->v5Pin.reset();
+    std::string v5Error;
+    if (!state->owner->v5->OpenStream(key, id, outState, state->v5Stream, state->v5Pin, v5Error)) {
+        Check(false, v5Error.empty() ? "v4_root_missing" : v5Error.c_str());
+    }
+    return true;
+}
+bool DiskPrefixCache::ReadSession::IsV5Stream() const {
+    return state && state->v5Stream != nullptr;
+}
+void DiskPrefixCache::ReadSession::FinishV5Stream() {
+    if (state && state->v5Stream) {
+        state->v5Stream->Finish();
+    }
+}
+void DiskPrefixCache::ReadSession::ReadManyDirect(const std::vector<DirectRequest> &requests) {
+    Check(bool(state), "closed_read_session");
+    if (state->v5Stream) {
+        std::vector<DiskPrefixV5Store::StreamSession::BlobRead> blobs;
+        uint64_t batchBytes = 0;
+        for (const auto &req : requests) {
+            Check(req.chunks.is_array(), "invalid_chunk_manifest");
+            size_t offset = 0;
+            const auto &chunkItems = req.chunks.array_items();
+            for (size_t ci = 0; ci < chunkItems.size(); ++ci) {
+                const auto &chunk = chunkItems[ci];
+                const std::string hash = chunk["sha256"].string_value();
+                const uint64_t count = JsonBytes(chunk["bytes"], ChunkBytes);
+                Check(offset <= req.expected && count <= req.expected - offset, "cache_chunk_coverage");
+                const size_t remCap = (req.dstCapacity > offset) ? (req.dstCapacity - offset) : 0;
+                const size_t chunkCap = (ci + 1 == chunkItems.size()) ? remCap : std::min<size_t>(remCap, size_t(count));
+                blobs.push_back({hash, count, req.dst ? (req.dst + offset) : nullptr, chunkCap});
+                offset += size_t(count);
+                batchBytes += count;
+            }
+            Check(offset == req.expected, "cache_chunk_coverage");
+        }
+        std::string err;
+        if (!state->v5Stream->ReadBatch(blobs, err)) {
+            Check(false, err.empty() ? "cache_short_read" : err.c_str());
+        }
+        state->read += batchBytes;
+        return;
+    }
+    std::vector<Request> fallback;
+    fallback.reserve(requests.size());
+    for (const auto &req : requests) {
+        char *dst = req.dst;
+        fallback.push_back(Request{req.chunks, req.expected, [dst](size_t off, const char *p, size_t n) {
+            std::memcpy(dst + off, p, n);
+        }});
+    }
+    ReadMany(fallback);
+}
 void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
         const std::function<void(size_t,const char *,size_t)> &write) {
+    if (state && state->v5Stream) {
+        const size_t alignedCap = ((std::max<size_t>(4096, expected) + 4095u) & ~size_t(4095u));
+        void *mem = nullptr;
+        Check(posix_memalign(&mem, 4096, alignedCap) == 0 && mem != nullptr, "cache_aligned_alloc");
+        std::unique_ptr<void, decltype(&std::free)> guard(mem, &std::free);
+        ReadManyDirect({DirectRequest{chunks, expected, static_cast<char *>(mem), alignedCap}});
+        if (expected > 0) write(0, static_cast<const char *>(mem), expected);
+        return;
+    }
     ReadMany({Request{chunks,expected,write}});
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
@@ -2437,7 +2510,10 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
 uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }
 uint64_t DiskPrefixCache::ReadSession::LoadedBytesCount() const {
     uint64_t bytes = 0;
-    if (state) for (const auto &object : state->v4Objects) bytes += object.second.size();
+    if (state) {
+        if (state->v5Stream) return state->v5Stream->TotalBytes();
+        for (const auto &object : state->v4Objects) bytes += object.second.size();
+    }
     return bytes;
 }
 

@@ -80,6 +80,36 @@ public:
     bool Load(const std::string &key, const std::string &identity, bool manifestOnly, Json &value,
               std::map<std::string, std::string> *objects, std::shared_ptr<void> &pin,
               std::string &error, const ReadProgress &progress = {});
+
+    // Streaming O_DIRECT reader: OpenStream resolves manifest, pins chain/slot, opens O_DIRECT fds,
+    // and pre-validates every blob location without reading payload into host RAM upfront.
+    // ReadBatch reads & CRC32C-verifies each requested window directly into caller-owned 4 KiB-aligned buffers.
+    class StreamSession {
+    public:
+        struct BlobRead {
+            std::string digest;
+            uint64_t expectedBytes = 0;
+            char *dst = nullptr;
+            size_t dstCapacity = 0;
+        };
+        struct Impl;
+        explicit StreamSession(std::unique_ptr<Impl> impl);
+        ~StreamSession();
+        StreamSession(StreamSession &&) noexcept;
+        StreamSession &operator=(StreamSession &&) noexcept;
+        StreamSession(const StreamSession &) = delete;
+        StreamSession &operator=(const StreamSession &) = delete;
+
+        bool ReadBatch(const std::vector<BlobRead> &reqs, std::string &error);
+        uint64_t TotalBytes() const;
+        uint64_t ReadBytes() const;
+        void Finish();
+    private:
+        std::unique_ptr<Impl> impl;
+    };
+    bool OpenStream(const std::string &key, const std::string &identity, Json &value,
+                    std::shared_ptr<StreamSession> &session, std::shared_ptr<void> &pin,
+                    std::string &error);
     std::vector<int> CheckpointLengths(const std::string &family, int maximum,
                                        const std::string &kind) const;
     std::vector<Row> ListCheckpoints(const std::string &exact, const std::string &family, int maximum,

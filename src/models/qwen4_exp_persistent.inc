@@ -138,6 +138,45 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         void Commit() { committed = true; }
     };
 
+    // 4 KiB-aligned reusable buffer for zero-copy O_DIRECT V5 streaming reads (avoids zero-init).
+    struct AlignedBuf {
+        char *ptr = nullptr;
+        size_t cap = 0;
+        size_t sz = 0;
+        AlignedBuf() = default;
+        ~AlignedBuf() { Reset(); }
+        AlignedBuf(const AlignedBuf &) = delete;
+        AlignedBuf &operator=(const AlignedBuf &) = delete;
+        AlignedBuf(AlignedBuf &&o) noexcept : ptr(o.ptr), cap(o.cap), sz(o.sz) {
+            o.ptr = nullptr; o.cap = 0; o.sz = 0;
+        }
+        AlignedBuf &operator=(AlignedBuf &&o) noexcept {
+            if (this != &o) { Reset(); ptr = o.ptr; cap = o.cap; sz = o.sz; o.ptr = nullptr; o.cap = 0; o.sz = 0; }
+            return *this;
+        }
+        void Reset() {
+            if (ptr) std::free(ptr);
+            ptr = nullptr; cap = 0; sz = 0;
+        }
+        void Ensure(size_t bytes) {
+            sz = bytes;
+            if (bytes == 0) return;
+            const size_t need = (bytes + 4095u) & ~size_t(4095u);
+            if (need <= cap && ptr) return;
+            void *mem = nullptr;
+            if (posix_memalign(&mem, 4096, need) != 0 || !mem) {
+                throw std::bad_alloc();
+            }
+            if (ptr) std::free(ptr);
+            ptr = static_cast<char *>(mem);
+            cap = need;
+        }
+        char *data() { return ptr; }
+        const char *data() const { return ptr; }
+        size_t size() const { return sz; }
+        size_t capacity() const { return cap; }
+    };
+
     struct ExportState {
         int issued = 0;
         int mtpIssued = 0;
@@ -179,6 +218,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         std::string error;
         Clock::time_point startedAt;
         double readMs = 0.0;
+        bool streaming = false;
     };
 
     Qwen4ExpModel *model = nullptr;
@@ -1091,6 +1131,23 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             st.parentAdopted = false;
             st.failed.store(false, std::memory_order_release);
         }
+        if (!st.parentAdopted && st.issued == 0 && !st.parentKey.empty() && st.parentLen > 0 &&
+            commitsInflight.load(std::memory_order_acquire) > 0) {
+            const int waitParentMs = EnvInt("FASTLLM_PREFIX_PARENT_WAIT_MS", 5000);
+            const auto parentDeadline = Clock::now() + std::chrono::milliseconds(waitParentMs);
+            while (commitsInflight.load(std::memory_order_acquire) > 0 && Clock::now() < parentDeadline) {
+                if (checkAborted()) {
+                    writesSkipped.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                std::unique_lock<std::mutex> lock(writeMutex);
+                writeIdleCv.wait_for(lock, std::chrono::milliseconds(25), [this]() {
+                    return commitsInflight.load(std::memory_order_acquire) == 0 ||
+                           abortExport.load(std::memory_order_acquire) ||
+                           stopping.load(std::memory_order_acquire);
+                });
+            }
+        }
         TryAdoptParent(st);
 
         const auto ranks = Ranks();
@@ -1921,15 +1978,24 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             const auto t0 = Clock::now();
             try {
                 auto reader = std::make_shared<DiskPrefixCache::ReadSession>(store->BeginRead());
-                auto progress = [ticket](uint64_t, uint64_t) -> bool {
-                    return !ticket->cancelled.load(std::memory_order_acquire);
-                };
-                Json state = reader->Load(ticket->candidate.key, ticket->candidate.identity, true, progress);
+                const bool wantStream = DiskPrefixV5Enabled() && (Env("FASTLLM_PREFIX_V5_STREAM", "1") != "0");
+                Json state;
+                bool usedStream = false;
+                if (wantStream && reader->OpenV5Stream(ticket->candidate.key, ticket->candidate.identity, state)) {
+                    usedStream = true;
+                } else {
+                    auto progress = [ticket](uint64_t, uint64_t) -> bool {
+                        return !ticket->cancelled.load(std::memory_order_acquire);
+                    };
+                    state = reader->Load(ticket->candidate.key, ticket->candidate.identity, true, progress);
+                }
                 if (ticket->cancelled.load(std::memory_order_acquire)) {
+                    if (usedStream) reader->FinishV5Stream();
                     ticket->state.store(int(ReadTicket::State::Failed), std::memory_order_release);
                 } else {
                     ticket->reader = std::move(reader);
                     ticket->loadedState = std::move(state);
+                    ticket->streaming = usedStream;
                     ticket->readMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                     ticket->state.store(int(ReadTicket::State::Ready), std::memory_order_release);
                 }
@@ -2079,9 +2145,17 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     ctx->prefixRestore.readMs = ticket->readMs;
                     ctx->prefixRestore.restoreMs = impMs;
                     ctx->prefixRestore.totalMs = ticket->readMs + impMs;
-                    PrefixCacheInfo("[Prefix SSD] Qwen4 SSD prefix HIT: tokens=%d read=%.1f ms import=%.1f ms (%.2f MiB).\n",
-                                    ticket->candidate.length, ticket->readMs, impMs,
-                                    readBytesNow / 1048576.0);
+                    const double totalMs = ticket->readMs + impMs;
+                    const double mib = readBytesNow / 1048576.0;
+                    const double mibPerSec = (totalMs > 0.0) ? (mib / (totalMs / 1000.0)) : 0.0;
+                    const double tokPerSec = (totalMs > 0.0) ? (double(ticket->candidate.length) / (totalMs / 1000.0)) : 0.0;
+                    if (ticket->streaming) {
+                        PrefixCacheInfo("[Prefix SSD] Qwen4 SSD prefix HIT (stream): tokens=%d open=%.1f ms stream_import=%.1f ms (%.2f MiB, %.1f MiB/s, %.0f tok/s).\n",
+                                        ticket->candidate.length, ticket->readMs, impMs, mib, mibPerSec, tokPerSec);
+                    } else {
+                        PrefixCacheInfo("[Prefix SSD] Qwen4 SSD prefix HIT: tokens=%d read=%.1f ms import=%.1f ms (%.2f MiB, %.1f MiB/s, %.0f tok/s).\n",
+                                        ticket->candidate.length, ticket->readMs, impMs, mib, mibPerSec, tokPerSec);
+                    }
                 } else {
                     if (!importErr.empty() && DiskPrefixCache::ClassifyRestoreFailure(importErr) ==
                         DiskPrefixCache::RestoreFailureClass::STORED_REPRESENTATION) {
@@ -2227,6 +2301,10 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         const Json &state = ticket.loadedState;
         auto *reader = ticket.reader.get();
         Check(reader != nullptr && state.is_object(), "qwen4_ssd_import_empty_state");
+        struct StreamFinishGuard {
+            DiskPrefixCache::ReadSession *r = nullptr;
+            ~StreamFinishGuard() { if (r && r->IsV5Stream()) r->FinishV5Stream(); }
+        } streamFinishGuard{reader};
         const int length = state["length"].int_value();
         const int pageLen = std::max(1, GetPageLen());
         Check(length > 0 && (length % pageLen) == 0 && length < int(ctx->allTokens.size()),
@@ -2303,6 +2381,8 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                     }
                     Check(AllocatePagesWithEviction(ranks[r], slot.pool, totalPages, slot.ids),
                           "qwen4_ssd_import_oom_kv_pages");
+                    // freePages pops LIFO in descending order; sort ascending so coalesced H2D merges 2 MiB runs!
+                    std::sort(slot.ids.begin(), slot.ids.end());
                     allocGuard.Track(slot.pool, slot.ids);
                 }
             }
@@ -2413,8 +2493,8 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         }
         Check(coveredTokens == length, "qwen4_ssd_import_kv_incomplete");
 
-        // Build ~32 MiB windows of Target QSA bundles and pipeline reader->ReadBytes on the main thread
-        // concurrently with 4-rank parallel unpack + coalesced contiguous-page H2D transfers!
+        // Build 16-bundle (~80 MiB, balanced 2 bundles/thread across 8 NVMe O_DIRECT workers) windows
+        // and pipeline streaming ReadManyDirect concurrently with 4-rank coalesced contiguous-page H2D!
         std::vector<int> qsaLayers;
         for (int l = 0; l < model->block_cnt; ++l) {
             if (!model->IsLinearAttentionLayer(l)) qsaLayers.push_back(l);
@@ -2422,7 +2502,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         struct QsaWindowItem {
             int pBegin = 0;
             int pCount = 0;
-            std::vector<char> data;
+            AlignedBuf data;
             // indexed by [layer][side(0=K, 1=V, 2=Idx)]
             std::vector<std::array<const uint8_t *, 3>> segPtrs;
         };
@@ -2438,12 +2518,13 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
 
         std::vector<std::pair<size_t, size_t>> qsaWinRanges;
         {
-            const size_t kWindowMaxBytes = size_t(32) << 20;
+            const size_t kWindowMaxBytes = size_t(88) << 20;
+            const size_t kWindowMaxBundles = 16;
             size_t bi = 0;
             while (bi < qsaBundles.size()) {
                 size_t end = bi;
                 size_t acc = 0;
-                while (end < qsaBundles.size()) {
+                while (end < qsaBundles.size() && (end - bi) < kWindowMaxBundles) {
                     const size_t bBytes = size_t((*qsaBundles[end])["bytes"].number_value());
                     if (end > bi && acc + bBytes > kWindowMaxBytes) break;
                     acc += bBytes;
@@ -2455,10 +2536,14 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
         }
 
         auto loadQsaWindow = [&](size_t wIdx, QsaWindow &out) {
+            Check(!ticket.cancelled.load(std::memory_order_acquire) && !stopping.load(std::memory_order_acquire),
+                  "qwen4_ssd_read_cancelled");
             const auto [bStart, bEnd] = qsaWinRanges[wIdx];
             const size_t count = bEnd - bStart;
-            out.items.resize(count);
+            if (out.items.size() < count) out.items.resize(count);
             out.pages.clear();
+            std::vector<DiskPrefixCache::ReadSession::DirectRequest> directReqs;
+            directReqs.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 const Json &bundle = *qsaBundles[bStart + i];
                 const int tokBegin = bundle["begin"].int_value();
@@ -2467,10 +2552,15 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                 auto &item = out.items[i];
                 item.pBegin = tokBegin / pageLen;
                 item.pCount = tokCount / pageLen;
-                item.data.resize(bundleBytes);
-                reader->ReadBytes(bundle["chunks"], bundleBytes, [&](size_t off, const char *p, size_t n) {
-                    std::memcpy(item.data.data() + off, p, n);
-                });
+                item.data.Ensure(bundleBytes);
+                directReqs.push_back({bundle["chunks"], bundleBytes, item.data.data(), item.data.capacity()});
+            }
+            reader->ReadManyDirect(directReqs);
+            for (size_t i = 0; i < count; ++i) {
+                const Json &bundle = *qsaBundles[bStart + i];
+                const int tokCount = bundle["tokens"].int_value();
+                const size_t bundleBytes = size_t(bundle["bytes"].number_value());
+                auto &item = out.items[i];
                 item.segPtrs.assign(model->block_cnt, {nullptr, nullptr, nullptr});
                 for (const auto &seg : bundle["segments"].array_items()) {
                     const int layer = seg["layer"].int_value();
@@ -2667,13 +2757,13 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             if (workerErr) std::rethrow_exception(workerErr);
         }
 
-        // 2. Read fixed linear_chunks (GDN + PLE).
+        // 2. Read fixed linear_chunks (GDN + PLE) via zero-copy O_DIRECT batch.
         const size_t linearBytes = size_t(state["linear_bytes"].number_value());
-        std::vector<char> linearBuf(linearBytes);
+        AlignedBuf linearBuf;
         if (linearBytes > 0) {
-            reader->ReadBytes(state["linear_chunks"], linearBytes, [&](size_t off, const char *p, size_t n) {
-                std::memcpy(linearBuf.data() + off, p, n);
-            });
+            linearBuf.Ensure(linearBytes);
+            reader->ReadManyDirect({DiskPrefixCache::ReadSession::DirectRequest{
+                state["linear_chunks"], linearBytes, linearBuf.data(), linearBuf.capacity()}});
         }
 
         // Build per-rank PrefixSnapshot objects.
@@ -2867,7 +2957,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             snap->stateBytes = stateBytes;
             rankSnaps[r] = std::move(snap);
         }
-        std::vector<char>().swap(linearBuf);
+        linearBuf.Reset();
 
         // 3. Import speculative state (MTP or DFlash2) if compatible with current server mode.
         const Json &specObj = state["speculative"];
@@ -2886,10 +2976,10 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                 }
             }
             if (allPoolsReady) {
-                std::vector<char> specBuf(specBytes);
-                reader->ReadBytes(state["speculative_chunks"], specBytes, [&](size_t off, const char *p, size_t n) {
-                    std::memcpy(specBuf.data() + off, p, n);
-                });
+                AlignedBuf specBuf;
+                specBuf.Ensure(specBytes);
+                reader->ReadManyDirect({DiskPrefixCache::ReadSession::DirectRequest{
+                    state["speculative_chunks"], specBytes, specBuf.data(), specBuf.capacity()}});
                 const int kvTok = specObj["kv_tokens"].int_value();
                 Check(kvTok == length - 1 && kvTok > 0, "qwen4_ssd_import_mtp_kv_tokens");
                 const int mtpPages = (kvTok + pageLen - 1) / pageLen;
@@ -2929,6 +3019,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                         }
                         Check(AllocatePagesWithEviction(ranks[r], pool, mtpPages, slot.ids),
                               "qwen4_ssd_import_oom_mtp_pages");
+                        std::sort(slot.ids.begin(), slot.ids.end());
                         allocGuard.Track(pool, slot.ids);
                     }
                 }
@@ -2957,7 +3048,7 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                         struct MtpWindowItem {
                             int pBegin = 0;
                             int pCount = 0;
-                            std::vector<char> data;
+                            AlignedBuf data;
                             std::array<const uint8_t *, 3> segPtrs{nullptr, nullptr, nullptr};
                         };
                         struct MtpWindow {
@@ -2966,12 +3057,13 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                         };
                         std::vector<std::pair<size_t, size_t>> mtpWinRanges;
                         {
-                            const size_t kWindowMaxBytes = size_t(32) << 20;
+                            const size_t kWindowMaxBytes = size_t(88) << 20;
+                            const size_t kWindowMaxBundles = 16;
                             size_t bi = 0;
                             while (bi < mtpBundles.size()) {
                                 size_t end = bi;
                                 size_t acc = 0;
-                                while (end < mtpBundles.size()) {
+                                while (end < mtpBundles.size() && (end - bi) < kWindowMaxBundles) {
                                     const size_t bBytes = size_t((*mtpBundles[end])["bytes"].number_value());
                                     if (end > bi && acc + bBytes > kWindowMaxBytes) break;
                                     acc += bBytes;
@@ -2982,10 +3074,14 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                             }
                         }
                         auto loadMtpWindow = [&](size_t wIdx, MtpWindow &out) {
+                            Check(!ticket.cancelled.load(std::memory_order_acquire) && !stopping.load(std::memory_order_acquire),
+                                  "qwen4_ssd_read_cancelled");
                             const auto [bStart, bEnd] = mtpWinRanges[wIdx];
                             const size_t count = bEnd - bStart;
-                            out.items.resize(count);
+                            if (out.items.size() < count) out.items.resize(count);
                             out.pages.clear();
+                            std::vector<DiskPrefixCache::ReadSession::DirectRequest> directReqs;
+                            directReqs.reserve(count);
                             for (size_t i = 0; i < count; ++i) {
                                 const Json &bundle = *mtpBundles[bStart + i];
                                 const int tokBegin = bundle["begin"].int_value();
@@ -2994,10 +3090,15 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                                 auto &item = out.items[i];
                                 item.pBegin = tokBegin / pageLen;
                                 item.pCount = tokCount / pageLen;
-                                item.data.resize(bundleBytes);
-                                reader->ReadBytes(bundle["chunks"], bundleBytes, [&](size_t off, const char *p, size_t n) {
-                                    std::memcpy(item.data.data() + off, p, n);
-                                });
+                                item.data.Ensure(bundleBytes);
+                                directReqs.push_back({bundle["chunks"], bundleBytes, item.data.data(), item.data.capacity()});
+                            }
+                            reader->ReadManyDirect(directReqs);
+                            for (size_t i = 0; i < count; ++i) {
+                                const Json &bundle = *mtpBundles[bStart + i];
+                                const int tokCount = bundle["tokens"].int_value();
+                                const size_t bundleBytes = size_t(bundle["bytes"].number_value());
+                                auto &item = out.items[i];
                                 item.segPtrs = {nullptr, nullptr, nullptr};
                                 for (const auto &seg : bundle["segments"].array_items()) {
                                     const int side = seg["side"].int_value();
@@ -3394,10 +3495,10 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
                    specObj["draft_identity"].string_value() == draftIdentity) {
             auto *dflashRt = ranks[0]->dflash.get();
             if (dflashRt && dflashRt->BoundDevice() >= 0) {
-                std::vector<char> specBuf(specBytes);
-                reader->ReadBytes(state["speculative_chunks"], specBytes, [&](size_t off, const char *p, size_t n) {
-                    std::memcpy(specBuf.data() + off, p, n);
-                });
+                AlignedBuf specBuf;
+                specBuf.Ensure(specBytes);
+                reader->ReadManyDirect({DiskPrefixCache::ReadSession::DirectRequest{
+                    state["speculative_chunks"], specBytes, specBuf.data(), specBuf.capacity()}});
                 const int dDev = dflashRt->BoundDevice();
                 const int dLayers = specObj["layers"].int_value();
                 const int dKvHeads = specObj["kv_heads"].int_value();
@@ -3449,6 +3550,9 @@ struct Qwen4ExpModel::Qwen4PersistentCache {
             rings[r].Drain();
             FastllmCudaSyncCurrentThreadStream();
         }
+
+        // Release V5 stream workers/FDs and log stream read throughput before publishing.
+        if (reader->IsV5Stream()) reader->FinishV5Stream();
 
         // Commit page ownership (no rollback beyond this point) and publish atomically.
         allocGuard.Commit();

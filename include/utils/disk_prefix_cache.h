@@ -111,6 +111,12 @@ public:
             size_t expected = 0;
             std::function<void(size_t, const char *, size_t)> write;
         };
+        struct DirectRequest {
+            Json chunks;
+            size_t expected = 0;
+            char *dst = nullptr;
+            size_t dstCapacity = 0;
+        };
         ReadSession(ReadSession &&) noexcept;
         ReadSession &operator=(ReadSession &&) noexcept;
         ~ReadSession();
@@ -118,6 +124,12 @@ public:
         ReadSession &operator=(const ReadSession &) = delete;
         Json Load(const std::string &key, const std::string &sourceIdentity = "",
                   bool publishedOnly = false, const ReadProgress &progress = {});
+        // V5 streaming O_DIRECT session: pins file chain & validates blob locations without pre-reading payload.
+        // Returns true on V5 mode (caller uses ReadManyDirect / ReadBytes + FinishV5Stream); false on V4/V3.
+        bool OpenV5Stream(const std::string &key, const std::string &sourceIdentity, Json &outState);
+        bool IsV5Stream() const;
+        void ReadManyDirect(const std::vector<DirectRequest> &requests);
+        void FinishV5Stream();
         // B1：**清单-only 加载**。只取「状态对象 + 块对象」——
         // 也就是合成 state["kv"] 所需的全部 JSON 元数据 —— 而**跳过块所引用的 KV 分片载荷**
         // （T0 实测：一次 Load 共 520 个对象，其中 463 个是载荷、共 566.2 MiB）。

@@ -184,6 +184,58 @@ bool PreadAll(int fd, void *out, size_t n, uint64_t offset) {
     }
     return true;
 }
+bool PreadAtLeast(int fd, void *out, size_t minBytes, size_t wantBytes, uint64_t offset) {
+    char *p = static_cast<char *>(out);
+    size_t got = 0;
+    while (got < wantBytes) {
+        const ssize_t r = pread(fd, p + got, wantBytes - got, off_t(offset + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return false;
+        if (r == 0) break;
+        got += size_t(r);
+        if (got >= minBytes && got == wantBytes) break;
+    }
+    return got >= minBytes;
+}
+bool V5DirectReadEnabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("FASTLLM_PREFIX_CACHE_DIRECT_IO");
+        if (!v || !v[0]) return true;
+        std::string s(v);
+        return s != "0" && s != "false" && s != "off";
+    }();
+    return enabled;
+}
+int OpenReadFd(const fs::path &p, bool &usedDirect) {
+    usedDirect = false;
+#ifdef O_DIRECT
+    if (V5DirectReadEnabled()) {
+        int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        if (fd >= 0) {
+            usedDirect = true;
+            return fd;
+        }
+    }
+#endif
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    return fd;
+}
+struct AlignedScratch {
+    char *ptr = nullptr;
+    size_t cap = 0;
+    ~AlignedScratch() { if (ptr) std::free(ptr); }
+    char *Ensure(size_t need) {
+        const size_t want = size_t(RoundUp(std::max<uint64_t>(kBlock, need)));
+        if (want <= cap && ptr) return ptr;
+        void *mem = nullptr;
+        if (posix_memalign(&mem, kBlock, want) != 0 || !mem) return nullptr;
+        if (ptr) std::free(ptr);
+        ptr = static_cast<char *>(mem);
+        cap = want;
+        return ptr;
+    }
+};
 bool SyncDir(const fs::path &dir) {
     Fd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     return fd.fd >= 0 && fsync(fd.fd) == 0;
@@ -1589,10 +1641,12 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
     if (!error.empty()) return fail(error);
     if (manifestOnly) { pin = std::move(held); return true; }
     std::vector<Fd> fds;
+    std::vector<bool> fdDirect;
     for (const auto &p : paths) {
-        fds.emplace_back(open(p.c_str(), O_RDONLY | O_CLOEXEC));
+        bool direct = false;
+        fds.emplace_back(OpenReadFd(p, direct));
+        fdDirect.push_back(direct);
         if (fds.back().fd < 0) return fail("cache_short_read");
-        posix_fadvise(fds.back().fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
     std::sort(pieces.begin(), pieces.end(), [](const Piece &a, const Piece &b) {
         return std::tie(a.fileIndex, a.offset) < std::tie(b.fileIndex, b.offset);
@@ -1612,16 +1666,35 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
         std::lock_guard<std::mutex> g(errorMutex); if (firstError.empty()) firstError = why;
         failed = true;
     };
-    // Workers never throw: pread/crc only; buffers were sized before they start.
+    // Workers use per-thread 4 KiB-aligned O_DIRECT scratch to bypass page cache & double-copy.
     auto work = [&](size_t from, size_t to) {
+        AlignedScratch scratch;
         for (size_t i = from; i < to && !failed.load(); ++i) {
             const Piece &p = pieces[i];
-            p.out->resize(size_t(p.bytes));
-            if (!PreadAll(fds[size_t(p.fileIndex)].fd, &(*p.out)[0], size_t(p.bytes), p.offset)) { setError("cache_short_read"); break; }
-            const uint64_t t = NowNs();
-            const bool good = Crc32c(p.out->data(), p.out->size()) == p.crc;
-            crcNs += NowNs() - t;
-            if (!good) { setError("cache_object_checksum"); break; }
+            const int fd = fds[size_t(p.fileIndex)].fd;
+            const bool isDirect = fdDirect[size_t(p.fileIndex)];
+            if (isDirect) {
+                const uint64_t alignedOff = p.offset & ~(kBlock - 1);
+                const size_t headPad = size_t(p.offset - alignedOff);
+                const size_t alignedLen = size_t(RoundUp(headPad + p.bytes));
+                char *buf = scratch.Ensure(alignedLen);
+                if (!buf || !PreadAtLeast(fd, buf, headPad + size_t(p.bytes), alignedLen, alignedOff)) {
+                    setError("cache_short_read"); break;
+                }
+                const char *payload = buf + headPad;
+                const uint64_t t = NowNs();
+                const bool good = Crc32c(payload, size_t(p.bytes)) == p.crc;
+                crcNs += NowNs() - t;
+                if (!good) { setError("cache_object_checksum"); break; }
+                p.out->assign(payload, size_t(p.bytes));
+            } else {
+                p.out->resize(size_t(p.bytes));
+                if (!PreadAll(fd, &(*p.out)[0], size_t(p.bytes), p.offset)) { setError("cache_short_read"); break; }
+                const uint64_t t = NowNs();
+                const bool good = Crc32c(p.out->data(), p.out->size()) == p.crc;
+                crcNs += NowNs() - t;
+                if (!good) { setError("cache_object_checksum"); break; }
+            }
             verified += p.bytes;
         }
         running--;
@@ -1657,6 +1730,280 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
     std::fprintf(stderr, "[Prefix SSD V5] load: key=%s tokens=%d bytes=%llu files=%zu threads=%d ms=%.3f MiB_s=%.1f.\n",
                  key.c_str(), c->length, (unsigned long long)total, paths.size(), threads, Ms(ns),
                  ns ? double(total) / 1048576.0 / (double(ns) / 1e9) : 0.0);
+    return true;
+}
+
+// ---- Streaming O_DIRECT Reader (OpenStream + StreamSession) ----
+struct DiskPrefixV5Store::StreamSession::Impl {
+    struct Entry {
+        int fileIndex = 0;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+        uint32_t crc = 0;
+    };
+    std::shared_ptr<DiskPrefixV5Store::Impl> owner;
+    std::string key;
+    int length = 0;
+    std::vector<Fd> fds;
+    std::vector<bool> fdDirect;
+    std::unordered_map<std::string, Entry> blobs;
+    uint64_t totalBytes = 0;
+    int readThreads = 4;
+
+    // Persistent thread pool for zero-overhead batched O_DIRECT reads across streaming windows.
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable doneCv;
+    bool stopping = false;
+    uint64_t batchGen = 0;
+    size_t workersDone = 0;
+    const std::vector<BlobRead> *curReqs = nullptr;
+    std::vector<std::pair<size_t, Entry>> curPlan;
+    std::atomic<size_t> nextIdx{0};
+    std::atomic<bool> batchFailed{false};
+    std::mutex errMu;
+    std::string batchErr;
+    std::vector<std::thread> pool;
+
+    std::atomic<uint64_t> readBytes{0};
+    std::atomic<uint64_t> readNs{0};
+    std::atomic<uint64_t> crcNs{0};
+    bool finished = false;
+
+    void StartPool() {
+        const int n = std::max(1, readThreads);
+        pool.reserve(size_t(n));
+        for (int tid = 0; tid < n; ++tid) {
+            pool.emplace_back([this]() { WorkerLoop(); });
+        }
+    }
+
+    void WorkerLoop() {
+        AlignedScratch scratch;
+        uint64_t seenGen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [this, seenGen]() { return stopping || batchGen != seenGen; });
+                if (stopping) break;
+                seenGen = batchGen;
+            }
+            const size_t count = curPlan.size();
+            while (!batchFailed.load(std::memory_order_acquire)) {
+                const size_t pos = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                if (pos >= count) break;
+                const auto &[reqIdx, e] = curPlan[pos];
+                const BlobRead &req = (*curReqs)[reqIdx];
+                const int fd = fds[size_t(e.fileIndex)].fd;
+                const bool isDirect = fdDirect[size_t(e.fileIndex)];
+                const bool zeroCopyDirect = isDirect &&
+                    (e.offset % kBlock == 0) &&
+                    ((uintptr_t(req.dst) % kBlock) == 0) &&
+                    req.dstCapacity >= size_t(RoundUp(e.bytes));
+                bool ok = false;
+                if (zeroCopyDirect) {
+                    ok = PreadAtLeast(fd, req.dst, size_t(e.bytes), size_t(RoundUp(e.bytes)), e.offset);
+                } else if (isDirect) {
+                    const uint64_t alignedOff = e.offset & ~(kBlock - 1);
+                    const size_t headPad = size_t(e.offset - alignedOff);
+                    const size_t alignedLen = size_t(RoundUp(headPad + e.bytes));
+                    char *buf = scratch.Ensure(alignedLen);
+                    if (buf && PreadAtLeast(fd, buf, headPad + size_t(e.bytes), alignedLen, alignedOff)) {
+                        std::memcpy(req.dst, buf + headPad, size_t(e.bytes));
+                        ok = true;
+                    }
+                } else {
+                    ok = PreadAll(fd, req.dst, size_t(e.bytes), e.offset);
+                }
+                if (!ok) {
+                    std::lock_guard<std::mutex> el(errMu);
+                    if (batchErr.empty()) batchErr = "cache_short_read";
+                    batchFailed.store(true, std::memory_order_release);
+                    break;
+                }
+                const uint64_t t0 = NowNs();
+                const bool crcOk = (Crc32c(req.dst, size_t(e.bytes)) == e.crc);
+                crcNs.fetch_add(NowNs() - t0, std::memory_order_relaxed);
+                if (!crcOk) {
+                    std::lock_guard<std::mutex> el(errMu);
+                    if (batchErr.empty()) batchErr = "cache_object_checksum";
+                    batchFailed.store(true, std::memory_order_release);
+                    break;
+                }
+                readBytes.fetch_add(e.bytes, std::memory_order_relaxed);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                ++workersDone;
+                if (workersDone == pool.size()) doneCv.notify_one();
+            }
+        }
+    }
+
+    void StopPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stopping = true;
+        }
+        cv.notify_all();
+        for (auto &t : pool) {
+            if (t.joinable()) t.join();
+        }
+        pool.clear();
+    }
+
+    ~Impl() {
+        StopPool();
+        Finish();
+    }
+
+    void Finish() {
+        if (finished) return;
+        finished = true;
+        StopPool();
+        const uint64_t bytes = readBytes.load(std::memory_order_relaxed);
+        const uint64_t ns = readNs.load(std::memory_order_relaxed);
+        const uint64_t cns = crcNs.load(std::memory_order_relaxed);
+        if (bytes > 0 && owner) {
+            {
+                std::lock_guard<std::mutex> lock(owner->mu);
+                ++owner->counters.loads;
+                owner->counters.loadBytes += bytes;
+                owner->counters.loadNs += ns;
+                owner->counters.readCrcNs += cns;
+            }
+            const bool anyDirect = std::any_of(fdDirect.begin(), fdDirect.end(), [](bool d) { return d; });
+            std::fprintf(stderr,
+                "[Prefix SSD V5] stream: key=%s tokens=%d bytes=%llu files=%zu threads=%d direct=%d read_ms=%.3f MiB_s=%.1f.\n",
+                key.c_str(), length, (unsigned long long)bytes, fds.size(), readThreads, anyDirect ? 1 : 0,
+                Ms(ns), ns ? double(bytes) / 1048576.0 / (double(ns) / 1e9) : 0.0);
+        }
+        fds.clear();
+        fdDirect.clear();
+        blobs.clear();
+    }
+};
+
+DiskPrefixV5Store::StreamSession::StreamSession(std::unique_ptr<Impl> impl_) : impl(std::move(impl_)) {}
+DiskPrefixV5Store::StreamSession::~StreamSession() = default;
+DiskPrefixV5Store::StreamSession::StreamSession(StreamSession &&) noexcept = default;
+DiskPrefixV5Store::StreamSession &DiskPrefixV5Store::StreamSession::operator=(StreamSession &&) noexcept = default;
+
+uint64_t DiskPrefixV5Store::StreamSession::TotalBytes() const { return impl ? impl->totalBytes : 0; }
+uint64_t DiskPrefixV5Store::StreamSession::ReadBytes() const { return impl ? impl->readBytes.load(std::memory_order_relaxed) : 0; }
+void DiskPrefixV5Store::StreamSession::Finish() { if (impl) impl->Finish(); }
+
+bool DiskPrefixV5Store::StreamSession::ReadBatch(const std::vector<BlobRead> &reqs, std::string &error) {
+    error.clear();
+    if (!impl || reqs.empty()) return true;
+    if (impl->finished) { error = "v5_stream_finished"; return false; }
+    const uint64_t tStart = NowNs();
+    std::vector<std::pair<size_t, Impl::Entry>> plan;
+    plan.reserve(reqs.size());
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        auto it = impl->blobs.find(reqs[i].digest);
+        if (it == impl->blobs.end()) { error = "invalid_chunk_reference"; return false; }
+        if (it->second.bytes != reqs[i].expectedBytes) { error = "cache_object_checksum"; return false; }
+        if (!reqs[i].dst && reqs[i].expectedBytes > 0) { error = "cache_null_dst"; return false; }
+        plan.push_back({i, it->second});
+    }
+    // Sort by (fileIndex, offset) so NVMe sees sequential LBA order.
+    std::sort(plan.begin(), plan.end(), [](const auto &a, const auto &b) {
+        return std::tie(a.second.fileIndex, a.second.offset) < std::tie(b.second.fileIndex, b.second.offset);
+    });
+    {
+        std::lock_guard<std::mutex> lock(impl->mu);
+        impl->curReqs = &reqs;
+        impl->curPlan = std::move(plan);
+        impl->nextIdx.store(0, std::memory_order_relaxed);
+        impl->batchFailed.store(false, std::memory_order_relaxed);
+        impl->batchErr.clear();
+        impl->workersDone = 0;
+        ++impl->batchGen;
+    }
+    impl->cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(impl->mu);
+        impl->doneCv.wait(lock, [this]() { return impl->workersDone >= impl->pool.size(); });
+        impl->curReqs = nullptr;
+        impl->curPlan.clear();
+    }
+    impl->readNs.fetch_add(NowNs() - tStart, std::memory_order_relaxed);
+    if (impl->batchFailed.load(std::memory_order_acquire)) {
+        error = impl->batchErr.empty() ? "cache_short_read" : impl->batchErr;
+        return false;
+    }
+    return true;
+}
+
+bool DiskPrefixV5Store::OpenStream(const std::string &key, const std::string &identity, Json &value,
+                                   std::shared_ptr<StreamSession> &session, std::shared_ptr<void> &pin,
+                                   std::string &error) {
+    error.clear();
+    session.reset();
+    std::vector<fs::path> paths;
+    auto st = std::make_unique<StreamSession::Impl>();
+    st->owner = impl;
+    st->key = key;
+    st->readThreads = std::max(1, impl->readThreads);
+    std::shared_ptr<void> held;
+    {
+        std::lock_guard<std::mutex> lock(impl->mu);
+        auto c = impl->FindCkpt(identity, key);
+        if (!c) { error = "v4_root_missing"; return false; }
+        st->length = c->length;
+        Json::array kv; impl->AssembleKv(c->file, c->kvCount, kv);
+        Json::object fields = c->value.object_items();
+        fields["kv"] = Json(kv);
+        value = Json(fields);
+        if (c->slot >= 0 && c->file->slotWriting[c->slot]) { error = "v5_slot_being_overwritten"; return false; }
+        std::vector<Impl::File *> chain;
+        for (Impl::File *f = c->file; f; f = f->parent) { f->pins++; chain.push_back(f); }
+        const auto extents = impl->PinExtents(*c, value);
+        for (const auto &e : extents) e.first->pinExtents.insert(e.second);
+        const int slot = c->slot;
+        if (slot >= 0) c->file->slotPins[slot]++;
+        std::weak_ptr<Impl> weak = impl;
+        Impl::File *home = c->file;
+        held = std::shared_ptr<void>(nullptr, [weak, chain, extents, slot, home](void *) {
+            auto owner = weak.lock();
+            if (!owner) return;
+            std::lock_guard<std::mutex> guard(owner->mu);
+            for (auto *f : chain) f->pins--;
+            for (const auto &e : extents) {
+                auto it = e.first->pinExtents.find(e.second);
+                if (it != e.first->pinExtents.end()) e.first->pinExtents.erase(it);
+            }
+            if (slot >= 0) home->slotPins[slot]--;
+        });
+        impl->Touch(c->file);
+
+        std::vector<std::pair<std::string, uint64_t>> refs; CollectRefs(value, refs);
+        std::map<const Impl::File *, int> fileIndex;
+        st->blobs.reserve(refs.size());
+        for (const auto &r : refs) {
+            if (st->blobs.count(r.first)) continue;
+            const Impl::File *ownerFile = nullptr;
+            const BlobLoc *loc = impl->FindBlobFor(c->file, c->slot, r.first, r.second, &ownerFile);
+            if (!loc) { error = "missing_cache_record"; break; }
+            auto fi = fileIndex.find(ownerFile);
+            int index;
+            if (fi == fileIndex.end()) { index = int(paths.size()); fileIndex[ownerFile] = index; paths.push_back(ownerFile->path); }
+            else index = fi->second;
+            st->blobs.emplace(r.first, StreamSession::Impl::Entry{index, loc->offset, loc->bytes, loc->crc});
+            st->totalBytes += loc->bytes;
+        }
+    }
+    if (!error.empty()) { held.reset(); return false; }
+    for (const auto &p : paths) {
+        bool direct = false;
+        st->fds.emplace_back(OpenReadFd(p, direct));
+        st->fdDirect.push_back(direct);
+        if (st->fds.back().fd < 0) { error = "cache_short_read"; held.reset(); return false; }
+    }
+    st->StartPool();
+    pin = std::move(held);
+    session = std::make_shared<StreamSession>(std::move(st));
     return true;
 }
 
