@@ -9951,6 +9951,12 @@ namespace fastllm {
             }
             snapshot->timestamp = ++prefixSnapshotTimestamp;
             const bool promptEnd = cachedLen == promptLength;
+            const int pageLen = std::max(1, GetPageLen());
+            const bool persistentActive = persistentPrefixCache != nullptr ||
+                (threadTpOwner != nullptr && threadTpOwner->hasPersistentPrefixCache);
+            const bool finalAlignedForSsd = persistentActive && promptLength > 0 &&
+                (cachedLen % pageLen) == 0 && (promptLength - cachedLen) <= pageLen;
+            const bool canEvictOldPrompts = promptEnd || finalAlignedForSsd;
             const size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
             const int maxPerRequest = RecurrentPrefixMaxPerRequest();
             int owned = 1;
@@ -9974,7 +9980,7 @@ namespace fastllm {
                     // An exact retry needs a strictly shorter checkpoint to compute
                     // logits. Keep the preceding turn ahead of disposable snapshots.
                     const auto priority = promptEnd && ancestor ? entry->PriorityAfterExtension() : entry->priority;
-                    if (!promptEnd && priority != Priority::Intermediate) continue;
+                    if (!canEvictOldPrompts && priority != Priority::Intermediate) continue;
                     victims.push_back({i, priority, !ancestor, entry->timestamp});
                 }
                 std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
