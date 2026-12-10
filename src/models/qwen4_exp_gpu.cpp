@@ -199,7 +199,9 @@ namespace fastllm {
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
             if (fp16Reduction && gpuPrefill && flattened.dims[0] > 64 && FastllmCudaRuntimeArch() == 75) {
                 if (output.cudaDataBorrowed && output.cudaData && output.dataType == FLOAT16 &&
-                    output.Count(0) == flattened.Count(0)) {
+                    output.Count(0) == flattened.Count(0) &&
+                    moeWeights.size() >= 4 && moeWeights[2] != nullptr &&
+                    moeWeights[2]->dataType == DataType::FP8_E4M3) {
                     output.Resize(flattened.dims);
                     sharedTarget = &output;
                 } else {
@@ -389,11 +391,24 @@ namespace fastllm {
             return;
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
+            moeWeights.size() >= 4 && moeWeights[2] != nullptr &&
+            moeWeights[2]->dataType == DataType::FP8_E4M3 &&
             (sharedTarget->dataType == FLOAT32 || sharedTarget->dataType == FLOAT16)) {
             const bool swapInPlace = (sharedTarget == &sharedOutput && sharedOutput.dataType == FLOAT16 &&
+                                      output.cudaData == nullptr && output.cpuData == nullptr &&
+                                      output.deviceData == nullptr && !output.multiDeviceData &&
                                       !output.isFake && !output.cudaDataBorrowed &&
                                       !sharedOutput.isFake && !sharedOutput.cudaDataBorrowed);
-            if (swapInPlace) std::swap(output, sharedOutput);
+            auto moveOwnedData = [](Data &dst, Data &src) {
+                dst = src;
+                src.cudaData = nullptr;
+                src.cpuData = nullptr;
+                src.deviceData = nullptr;
+                src.expansionSize = 0;
+                src.expansionBytes = 0;
+                src.cudaDataBorrowed = false;
+            };
+            if (swapInPlace) moveOwnedData(output, sharedOutput);
             const Data &sharedArg = (sharedTarget == &output || swapInPlace) ? output : *sharedTarget;
             if (FastllmCudaSm75TensorCoreMoeAddShared(expertInput, index, score, sharedArg,
                                                       output, moeWeights.data(),
@@ -421,7 +436,7 @@ namespace fastllm {
                 }
                 return;
             }
-            if (swapInPlace) std::swap(output, sharedOutput);
+            if (swapInPlace) moveOwnedData(sharedOutput, output);
         }
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
             sharedOutput.dataType == FLOAT32 &&
@@ -474,11 +489,17 @@ namespace fastllm {
         if (bf16Reduction) {
             if (localOutput.dataType == FLOAT32 && sharedOutput.dataType == FLOAT32) {
                 const int device = threadTpOwner->devices[threadTpRank];
-                AssertInFastLLM(localOutput.Count(0) <= std::numeric_limits<int>::max() &&
-                    qwen4::PrepareOutput(output, BFLOAT16, localOutput.dims, device) &&
-                    FastllmCudaDeepSeekV41MoeJoinBFloat16(static_cast<const float *>(localOutput.cudaData),
-                        static_cast<const float *>(sharedOutput.cudaData), output.cudaData, localOutput.Count(0)),
-                    "Qwen TP could not pack the local MoE sum.");
+                const bool countOk = localOutput.Count(0) <= std::numeric_limits<int>::max();
+                const bool preparedOk = countOk &&
+                    qwen4::PrepareOutput(output, BFLOAT16, localOutput.dims, device);
+                const bool captureFailed = FastllmCudaGraphIsCapturingFast() &&
+                    (FastllmCudaGetThreadError() || FastllmCudaGetGraphError());
+                if (!captureFailed) {
+                    AssertInFastLLM(preparedOk &&
+                        FastllmCudaDeepSeekV41MoeJoinBFloat16(static_cast<const float *>(localOutput.cudaData),
+                            static_cast<const float *>(sharedOutput.cudaData), output.cudaData, localOutput.Count(0)),
+                        "Qwen TP could not pack the local MoE sum.");
+                }
             } else {
                 ToDataType(localOutput, output, BFLOAT16);
                 ToDataType(sharedOutput, BFLOAT16);
@@ -490,11 +511,17 @@ namespace fastllm {
         if (fp16Reduction) {
             if (localOutput.dataType == FLOAT32 && sharedOutput.dataType == FLOAT32) {
                 const int device = threadTpOwner->devices[threadTpRank];
-                AssertInFastLLM(localOutput.Count(0) <= std::numeric_limits<int>::max() &&
-                    qwen4::PrepareOutput(output, FLOAT16, localOutput.dims, device) &&
-                    FastllmCudaQwen4MoeJoinFloat16(static_cast<const float *>(localOutput.cudaData),
-                        static_cast<const float *>(sharedOutput.cudaData), output.cudaData, localOutput.Count(0)),
-                    "Qwen TP could not pack the FP16 local MoE sum.");
+                const bool countOk = localOutput.Count(0) <= std::numeric_limits<int>::max();
+                const bool preparedOk = countOk &&
+                    qwen4::PrepareOutput(output, FLOAT16, localOutput.dims, device);
+                const bool captureFailed = FastllmCudaGraphIsCapturingFast() &&
+                    (FastllmCudaGetThreadError() || FastllmCudaGetGraphError());
+                if (!captureFailed) {
+                    AssertInFastLLM(preparedOk &&
+                        FastllmCudaQwen4MoeJoinFloat16(static_cast<const float *>(localOutput.cudaData),
+                            static_cast<const float *>(sharedOutput.cudaData), output.cudaData, localOutput.Count(0)),
+                        "Qwen TP could not pack the FP16 local MoE sum.");
+                }
             } else {
                 ToDataType(localOutput, output, FLOAT16);
                 ToDataType(sharedOutput, FLOAT16);

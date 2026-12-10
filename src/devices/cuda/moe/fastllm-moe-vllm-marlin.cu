@@ -4565,6 +4565,7 @@ static bool RunNvfp4E4M3MarlinMoe(
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
     }
     gateOutput.dataType = bf16 ? fastllm::DataType::BFLOAT16 : fastllm::DataType::FLOAT16;
+    gateOutput.UpdateUnitSize();
     gateOutput.dataDevice = fastllm::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     constexpr int contigMaxBatch = 2;
@@ -4582,6 +4583,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                        : std::max(cache->hidden, cache->intermediate * 2)});
     gateOutput.Allocate(false);
     activation.dataType = gateOutput.dataType;
+    activation.UpdateUnitSize();
     activation.dataDevice = fastllm::DataDevice::CUDA;
     activation.dataDeviceIds = input.dataDeviceIds;
     const int inputElements = batch * cache->hidden;
@@ -4597,6 +4599,7 @@ static bool RunNvfp4E4M3MarlinMoe(
          ((shared || customActivation) ? fastllm::FLOAT32 : input.dataType));
     if (output.cudaData && output.dataType != outputType) output.FreeSpace();
     output.dataType = outputType;
+    output.UpdateUnitSize();
     output.dataDevice = fastllm::DataDevice::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
     output.Resize(input.dims);
