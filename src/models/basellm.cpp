@@ -4738,6 +4738,10 @@ namespace fastllm {
         }
         mainLoopLocker.unlock();
 
+        if (!multimodalInput.empty()) {
+            this->PreencodeMultimodalInput(multimodalInput);
+        }
+
         dictLocker.lock();
         int handleId = responseContextDict.CreateHandle();
         ResponseContext *context = responseContextDict.GetHandle(handleId);
