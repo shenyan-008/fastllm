@@ -1495,10 +1495,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->usePinnedPle = true;
                 independentPinnedPle = true;
             }
-            if (graph->usePinnedPle != graph->capturedPinnedPle) {
+            const bool indPinnedChanged = graph->usePinnedPle != graph->capturedPinnedPle;
+            if (indPinnedChanged) {
                 if (!graph->changed) graph->Reset();
                 graph->capturedPinnedPle = graph->usePinnedPle;
             }
+            if (threadTpRank == 0) {
+                ThreadTpAttnAllTrue(!indPinnedChanged);
+            }
+        } else if (graph && pleLayer >= firstLayer && pleLayer < endLayer &&
+                   independentDecode && threadTpRank > 0) {
+            if (!ThreadTpAttnAllTrue(true) && !graph->changed) graph->Reset();
         }
 #endif
         if (graph && pleLayer >= firstLayer && pleLayer < endLayer && !independentPinnedPle &&
@@ -1640,9 +1647,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     hasPendingDiskPle = true;
                 }
             }
-            if (graph->usePackedDiskPle != graph->capturedPackedDiskPle) {
+            const bool packedDiskPleChanged = graph->usePackedDiskPle != graph->capturedPackedDiskPle;
+            if (packedDiskPleChanged) {
                 if (!graph->changed) graph->Reset();
                 graph->capturedPackedDiskPle = graph->usePackedDiskPle;
+            }
+            if (!independentDecode && threadTpRank >= 0) {
+                if (!ThreadTpAttnAllTrue(!packedDiskPleChanged) && !graph->changed) graph->Reset();
             }
             if (!batchPinnedPle && !hasPendingDiskPle) for (size_t i = 0; i < frames.size(); ++i) {
                 auto &f = *frames[i]->work;
@@ -2276,7 +2287,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (runHead && endLayer == block_cnt) head();
     };
 #ifdef USE_CUDA
-    const bool splitFlatPle = flatWholeGraph && !dpWave && !sp5Target && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
+    const bool splitFlatPle = flatWholeGraph && !dpWave && !sp5Target && threadTpRank < 0 && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
     auto embedGraphTokens = [&] {
         if (decodeEmbedding.weight)
             AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
@@ -3599,7 +3610,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         // M10C: Prefetch next verify step's disk-backed PLE ngram rows asynchronously while
         // the scheduler prepares the next batch (same overlap as DFlash!).
-        if (pleDiskReader != nullptr && pleLayer >= 0 &&
+        if (threadTpRank <= 0 && pleDiskReader != nullptr && pleLayer >= 0 &&
             pleNgramDiskWeight.isDiskWeight && pleNgramDiskWeight.dataType == DataType::FP8_E4M3) {
             std::vector<int32_t> prefetchRows;
             size_t totalToks = 0;
